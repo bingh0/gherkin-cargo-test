@@ -1171,11 +1171,13 @@ adds nothing against deliberate deception.
   `Features` of the same process is refused too, a second `run_with` or
   `build_trials` unwinds with no message, and no manifest of the process is
   placed.
-- With `panic = "abort"`, or during another panic, a refusal at a definition
-  or a declaration aborts the process that raised it. Under `run()` the exit
-  status is still 101, with a `copy-stopped` line that names a signal and not
-  the refusal; the refusal stands in the output above it. Under `run_with` and
-  `build_trials` the signal ends the caller, and the exit status is not 101.
+- With `panic = "abort"`, or during another panic, a refusal at a definition or
+  a declaration aborts the process that raised it. Under `run()` the run is red,
+  with a `copy-stopped` line that does not name the refusal; the refusal stands
+  in the output above it. On Unix the abort is a signal: the line names it, and
+  the exit status is still 101. On Windows it is a code: the line reads "ended
+  with code", and the exit status is that code. Under `run_with` and
+  `build_trials` the abort ends the caller, and the exit status is not 101.
 - A refusal raised by a thread that a definer started and did not join can
   come after the runner looked.
 - In a folder whose names collide, a refused feature file is not reported in
@@ -1239,19 +1241,21 @@ adds nothing against deliberate deception.
 - A feature folder given by a link that stands outside the project and leads
   into it keeps the link's name in places and rows
   (`../../outside/link/a.feature`).
-- Two runs that place one manifest at the same time are both green. The
-  manifest is that of the run that placed last. On Windows, where a file that
-  another program has open cannot be replaced, a run tries again, each time it
-  meets one, for about 2 seconds; a file that stays open longer makes it red
-  (`manifest-placing-failed`).
+- Two runs that place one manifest at the same time are both green. The manifest
+  is that of the run that placed last. On Windows, where a file that another
+  program holds open without sharing it cannot be replaced, a run tries again,
+  each time it meets one, for about 2 seconds; a file that stays open longer
+  makes it red (`manifest-placing-failed`).
 - When the copy cannot report a passed scenario (a full disk), its test fails
   and the run is red, but the row in the pending file says `passed`.
 - A `main` that returns before it calls `run()` is green, with no manifest.
 
 **Not run.** On Windows and on macOS 0.13.0 has run only in this repository's
-CI, never in another project. On Windows the place of a path in the verbatim form
-(`\\?\C:\...`) or relative to a drive (`C:folder`) is not proved, and a
-stopped copy has a code and not a signal, so its line reads "ended with code".
+CI (every test target, and the targets that start processes or race ten times
+each), never in another project. On Windows the place of a path in the verbatim
+form (`\\?\C:\...`) or relative to a drive (`C:folder`) is not proved. A killed
+process there has a code, 1, and no signal: a killed copy ends the run with exit
+status 1, and its line reads "ended with code 1".
 cargo-nextest was not installed where this release was built: its case was
 imitated by setting its variable and passing `--exact`.
 

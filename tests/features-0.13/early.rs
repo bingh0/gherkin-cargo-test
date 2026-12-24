@@ -125,8 +125,8 @@ fn cannot_start(p: &Project) -> Ran {
     Ran::of(cmd.output().expect("run"))
 }
 
-/// Stop the copy, and it alone. UNPROVEN HERE: the Windows form (`taskkill`)
-/// is compiled, not run; it knows one way of stopping, for all three rows.
+/// Stop the copy, and it alone. The Windows form (`taskkill`) knows one way of
+/// stopping, for all three rows.
 fn stop_the_copy(how: &str, pid: &str) {
     if cfg!(windows) {
         let done = Command::new("taskkill").args(["/F", "/PID", pid]).status();
@@ -362,8 +362,12 @@ pub fn manifest_steps(reg: &mut StepRegistry<W>) {
     );
     reg.define_exact("the run ends", |ctx, _, _| {
         ctx.world.run();
-        // Each run these scenarios stage was broken, and says so.
-        assert_eq!(ctx.world.ran().code, Some(101));
+        // Each run these scenarios stage was broken, and says so. A held run
+        // here is one whose copy was killed: on Windows a killed process has a
+        // code, 1, and no signal, and the runner keeps a copy's failure code.
+        let kept = cfg!(windows) && ctx.world.how == How::Held;
+        let owed = if kept { 1 } else { 101 };
+        assert_eq!(ctx.world.ran().code, Some(owed));
     });
     reg.define_exact(
         "a reader of the manifest finds the earlier manifest byte-for-byte as it was",

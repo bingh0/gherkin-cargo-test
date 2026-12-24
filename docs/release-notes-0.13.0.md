@@ -316,8 +316,11 @@ here are held in its register, each under the reason.
 
 Not run:
 
-- **Windows and macOS.** 0.13.0 has run there only in this repository's CI,
-  never in another project.
+- **Windows and macOS.** 0.13.0 has run there only in this repository's CI
+  (every test target, and the targets that start processes or race ten times
+  each), never in another project. On Windows a killed process has a code, 1,
+  and no signal: a killed copy ends the run with exit status 1, and its line
+  reads "ended with code 1".
 - **cargo-nextest.** It was not installed on the build machine. Its case was
   imitated by setting its variable and passing `--exact`.
 - The suites of other projects, apart from the one named in the upgrade
