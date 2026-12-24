@@ -132,8 +132,15 @@ fn an_exit_with_0_between_scenarios() {
     let p = Project::new(&[("saved", "later 0")]).with_a_long_last_check();
     let ledger = p.read("features/ledger.feature").replace("  @skip\n", "");
     p.write("features/ledger.feature", &ledger);
-    until_the_exit_came_first(&p, "manifest", Some(OLDER))
-        .is(101, &[&stopped("ended with code 0", "")]);
+    // The thread's sleep can take several times what it asks for (a loaded
+    // macOS runner: CI round 4, three runs of ten). The exit then comes after
+    // the check trial, while the second scenario runs: that try shows another
+    // case, the one of "an exit with 0 while scenarios run", and is taken again.
+    let between = (0..10)
+        .map(|_| until_the_exit_came_first(&p, "manifest", Some(OLDER)))
+        .find(|ran| !ran.stdout.contains("test The ledger :: parked"))
+        .expect("in ten tries the exit never came between the two scenarios");
+    between.is(101, &[&stopped("ended with code 0", "")]);
     assert_eq!(p.read(MANIFEST), OLDER);
 }
 
