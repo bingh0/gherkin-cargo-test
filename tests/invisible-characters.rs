@@ -17,9 +17,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{exit, Command};
+use std::process::exit;
 
 use gherkin_cargo_test::{decode_feature, lint_feature, parse_feature, LintRule, LintSeverity};
+
+#[path = "evidence/evidence.rs"]
+mod evidence;
+
+use evidence::Command;
 
 const CHILD_VAR: &str = "GCT_INVISIBLE_CHARACTERS_CHILD";
 const DIR: &str = concat!(
@@ -397,6 +402,7 @@ fn scratch(name: &str) -> PathBuf {
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("gct-invisible-{}-{n}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
+    evidence::folder(&dir);
     fs::create_dir_all(&dir).expect("create the scratch folder");
     dir
 }
@@ -1185,6 +1191,7 @@ fn the_lint_command_agrees() -> Result<String, String> {
 
 fn main() {
     child_mode();
+    evidence::on_panic();
     let cases: [(&str, Case); 14] = [
         (
             "the tables are the vendored copies",
@@ -1236,11 +1243,12 @@ fn main() {
     ];
     let mut failed = 0;
     for (name, case) in cases {
+        evidence::begin();
         match case() {
             Ok(note) => println!("ok   {name}: {note}"),
             Err(e) => {
                 failed += 1;
-                println!("FAIL {name}: {e}");
+                println!("FAIL {name}: {e}{}", evidence::tell());
             }
         }
     }

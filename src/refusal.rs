@@ -284,16 +284,17 @@ pub(crate) fn caller_place(loc: &Location<'_>, subject: &'static str) -> Place {
 }
 
 /// `file` (as `Location::file()` gives it) relative to `cwd`, with `/`, or
-/// None when it names no existing file. Reads the filesystem only through
-/// `exists` (and the working directory, when `lexical_absolute` is given a
-/// relative path).
+/// None when it names no existing file. Looks for the file only through
+/// `exists`; `absolute_beside` reads where the links on the way to an absolute
+/// `file` lead.
 pub(crate) fn place_file(file: &str, cwd: &Path, exists: &dyn Fn(&Path) -> bool) -> Option<String> {
     let given = Path::new(file);
     let found: PathBuf = if given.is_absolute() {
         if !exists(given) {
             return None;
         }
-        crate::lexical_absolute(given)
+        // A dependency's file, given by whatever name cargo knows its folder.
+        crate::absolute_beside(cwd, given)
     } else {
         cwd.ancestors()
             .map(|dir| dir.join(given))

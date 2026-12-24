@@ -18,6 +18,12 @@
 //! `M.pending` as the record of what the run saw. Nothing here removes,
 //! truncates or writes into `M` itself: `M` changes only by the rename of a
 //! whole file over it.
+//!
+//! Two runs of one manifest at once are both green. On Windows a call on a
+//! file that the other run has open, or is replacing or removing, is refused:
+//! the calls on the files both use (`M`, `M.pending`) are tried again for a
+//! bounded time (`when_free`), and a transient file in use is left to its run
+//! (`clear_leftovers`).
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
@@ -25,6 +31,7 @@ use std::fs;
 use std::hash::BuildHasher;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::sha256;
 
@@ -136,21 +143,49 @@ fn file_head(path: &Path) -> std::io::Result<Vec<u8>> {
 
 pub(crate) fn pending_state(real: &Path) -> Result<Pending, Fault> {
     let path = pending_path(real);
-    // Nothing there; or (two runs at once) another run removed its pending
-    // file between the two looks.
-    let gone = |e: std::io::Error| match e.kind() {
-        ErrorKind::NotFound => Ok(Pending::Nothing),
-        _ => Err(io_fault("read", &path)(e)),
-    };
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.is_file() => return Ok(Pending::Foreign),
-        Ok(_) => {}
-        Err(e) => return gone(e),
+    when_free(|| pending_look(&path)).map_err(io_fault("read", &path))
+}
+
+/// One look at the pending file.
+fn pending_look(path: &Path) -> std::io::Result<Pending> {
+    let look = fs::symlink_metadata(path).and_then(|meta| {
+        Ok(if meta.is_file() {
+            mark_run_id(&file_head(path)?).map_or(Pending::Foreign, Pending::Ours)
+        } else {
+            Pending::Foreign
+        })
+    });
+    match look {
+        // Nothing there; or (two runs at once) another run removed its pending
+        // file between the two calls.
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Pending::Nothing),
+        other => other,
     }
-    match file_head(&path) {
-        Ok(head) => Ok(mark_run_id(&head).map_or(Pending::Foreign, Pending::Ours)),
-        Err(e) => gone(e),
-    }
+}
+
+/// Remove a leftover by its name.
+#[cfg(not(windows))]
+fn remove_leftover(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)
+}
+
+/// Remove a leftover, and only while nobody else has it open. On Windows a
+/// removal is of the file that was opened, whatever its name is by then: with
+/// `fs::remove_file`, which lets others rename the file in between, a live
+/// run could move this very file into the manifest's place just before it is
+/// removed, and the manifest would be gone. So the file is opened for nobody
+/// else and goes when it is closed. NOT RUN where this was built.
+#[cfg(windows)]
+fn remove_leftover(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)
+        .map(drop)
 }
 
 /// Clear the transient files an earlier run of this manifest left (D132): a
@@ -158,7 +193,9 @@ pub(crate) fn pending_state(real: &Path) -> Result<Pending, Fault> {
 /// file whose bytes are empty or begin as the runner's transient files begin
 /// (the sibling's rule: name and first bytes together, so that a file cut
 /// short while it was written is still recognised). Every other file, the
-/// pending file included, is left as it is.
+/// pending file included, is left as it is. So is a leftover that is in use
+/// (`in_use`): it is a live run's, or another run is clearing it at this
+/// instant. A later run clears it if it is still there.
 fn clear_leftovers(real: &Path) -> Result<(), Fault> {
     let pending = pending_path(real);
     let (Some(folder), Some(name)) = (pending.parent(), pending.file_name()) else {
@@ -183,43 +220,60 @@ fn clear_leftovers(real: &Path) -> Result<(), Fault> {
             let mut head = file_head(&path)?;
             head.truncate(TRANSIENT_HEAD.len());
             if TRANSIENT_HEAD.starts_with(&head) {
-                fs::remove_file(&path)?;
+                remove_leftover(&path)?;
             }
             Ok(())
         });
         match cleared {
             // Another run cleared it first, or placed it (two runs at once).
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound || in_use(&e) => {}
             other => other.map_err(io_fault("clear", &path))?,
         }
     }
     Ok(())
 }
 
-/// The one rename of a whole file onto its final name. On Windows a rename
-/// over a file another process holds open fails for a moment, so it is tried
-/// again with a doubling wait for about 2 s, as the sibling does (D171).
-/// Elsewhere the first error is the answer. UNPROVEN HERE: the Windows branch
-/// is compiled, not run.
-fn rename_whole(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::time::{Duration, Instant};
+/// Whether an answer of the file system says that another process has the file
+/// in use, or is removing or replacing it at this instant. Only Windows gives
+/// such an answer: elsewhere an "access denied" is a true fault (D171).
+fn in_use(e: &std::io::Error) -> bool {
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
-    const BUSY: [i32; 3] = [5, 32, 33];
+    const IN_USE: [i32; 3] = [5, 32, 33];
+    #[cfg(all(test, unix))]
+    if tests::staged_in_use(e) {
+        return true;
+    }
+    cfg!(windows) && e.raw_os_error().is_some_and(|c| IN_USE.contains(&c))
+}
+
+/// How long a call that finds its file in use is tried again (D171).
+const IN_USE_BOUND: Duration = Duration::from_secs(2);
+
+/// One call on a file that another run of the same manifest may have in use:
+/// tried again while it is (`in_use`), after 10 ms, then after twice the wait
+/// before, for about 2 s in all; then its last error is the answer. Any other
+/// error is the answer at once.
+fn when_free<T>(mut call: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let began = Instant::now();
-    let bound = Duration::from_secs(2);
     let mut wait = Duration::from_millis(10);
     loop {
-        let Err(e) = fs::rename(from, to) else {
-            return Ok(());
+        let e = match call() {
+            Ok(done) => return Ok(done),
+            Err(e) => e,
         };
-        let busy = cfg!(windows) && e.raw_os_error().is_some_and(|c| BUSY.contains(&c));
-        let left = bound.saturating_sub(began.elapsed());
-        if !busy || left.is_zero() {
+        let left = IN_USE_BOUND.saturating_sub(began.elapsed());
+        if !in_use(&e) || left.is_zero() {
             return Err(e);
         }
         std::thread::sleep(wait.min(left));
         wait *= 2;
     }
+}
+
+/// The one rename of a whole file onto its final name. Windows refuses it
+/// while another process has either file in use (D171).
+fn rename_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+    when_free(|| fs::rename(from, to))
 }
 
 /// How often a transient file that vanished before its rename is written
@@ -267,13 +321,13 @@ pub(crate) fn real_place(manifest: &Path) -> Result<PathBuf, Fault> {
     // A chain of links that never ends is the system's own error (a link that
     // exists is resolved by it); the bound stops a chain of dangling ones.
     for _ in 0..40 {
-        match fs::symlink_metadata(&place) {
+        match when_free(|| fs::symlink_metadata(&place)) {
             Ok(meta) if meta.file_type().is_symlink() => {}
             Ok(_) => return Ok(place),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(place),
             Err(e) => return Err(io_fault("read", &place)(e)),
         }
-        match fs::canonicalize(&place) {
+        match when_free(|| fs::canonicalize(&place)) {
             Ok(real) => return Ok(real),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(io_fault("follow the link", &place)(e)),
@@ -312,15 +366,28 @@ pub(crate) fn place(real: &Path, manifest: &str, run_id: &str) -> Result<(), Fau
         return Err(Fault::Foreign(pending_path(real)));
     }
     write_whole(real, manifest, &transient_path(real, run_id))?;
-    if pending_state(real)? == Pending::Ours(run_id.to_string()) {
-        let pending = pending_path(real);
-        match fs::remove_file(&pending) {
-            // Another run replaced and removed it in between.
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            other => other.map_err(io_fault("remove", &pending))?,
+    remove_own_pending(real, run_id)
+}
+
+/// Remove the pending file if it still carries this run's id, which is asked
+/// again before each try: a file that was in use may be another run's by then.
+/// THIS DEPARTS FROM D171, as `VANISHED_TRIES` does: the ruling does not try
+/// this removal again, and a correct run then ends red because another run
+/// looked at the file (hand-over of CI round 1).
+fn remove_own_pending(real: &Path, run_id: &str) -> Result<(), Fault> {
+    let pending = pending_path(real);
+    let own = Pending::Ours(run_id.to_string());
+    let removed = when_free(|| {
+        if pending_look(&pending)? == own {
+            fs::remove_file(&pending)?;
         }
+        Ok(())
+    });
+    match removed {
+        // Another run replaced and removed it in between.
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        other => other.map_err(io_fault("remove", &pending)),
     }
-    Ok(())
 }
 
 #[cfg(test)]

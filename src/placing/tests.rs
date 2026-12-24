@@ -22,6 +22,191 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+// --- A file in use ---------------------------------------------------------------
+//
+// Windows refuses a call on a file that another process has open without
+// leave, or that is being removed or replaced at that instant. On Windows the
+// tests below make that state itself. On Unix no such state exists, so they
+// take the leave away by permission bits and have `in_use` read the answer
+// (EACCES) as Windows' own: what the runner DOES in that state is proved there,
+// and that Windows gives these answers is proved on Windows only.
+
+#[cfg(unix)]
+thread_local! {
+    static STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(unix)]
+pub(super) fn staged_in_use(e: &std::io::Error) -> bool {
+    const EACCES: i32 = 13;
+    STAGED.get() && e.raw_os_error() == Some(EACCES)
+}
+
+/// Another process's hold on a file, until it is dropped.
+struct Held {
+    #[cfg(windows)]
+    _file: fs::File,
+    #[cfg(unix)]
+    path: PathBuf,
+}
+
+impl Held {
+    /// The file can be neither read nor removed.
+    fn from_reading(path: &Path) -> Held {
+        #[cfg(windows)]
+        return Held::sharing(path, 0);
+        #[cfg(unix)]
+        return Held::with_mode(path, 0o000);
+    }
+
+    /// The file can be read, and neither removed nor replaced.
+    fn from_removing(path: &Path) -> Held {
+        // FILE_SHARE_READ
+        #[cfg(windows)]
+        return Held::sharing(path, 1);
+        #[cfg(unix)]
+        return Held::with_mode(path.parent().unwrap(), 0o500);
+    }
+
+    #[cfg(windows)]
+    fn sharing(path: &Path, mode: u32) -> Held {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut how = fs::OpenOptions::new();
+        let _file = how.read(true).share_mode(mode).open(path).unwrap();
+        Held { _file }
+    }
+
+    #[cfg(unix)]
+    fn with_mode(path: &Path, mode: u32) -> Held {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        STAGED.set(true);
+        Held {
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// Let go after a moment, on another thread.
+    fn for_a_moment(self) {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(self);
+        });
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// A leftover that is in use is another live run's: it is left, the run goes
+/// on, and a later run clears it when it is free.
+#[test]
+fn a_leftover_that_is_in_use_is_left_to_a_later_run() {
+    let dir = folder("in-use");
+    let real = dir.join("m.ndjson");
+    let left = transient_path(&real, OTHER);
+    fs::write(&left, pending_text(MANIFEST, OTHER)).unwrap();
+    let held = Held::from_reading(&left);
+    write_pending(&real, MANIFEST, ID).unwrap();
+    assert!(left.exists());
+    drop(held);
+    let held = Held::from_removing(&left);
+    clear_leftovers(&real).unwrap();
+    assert!(left.exists());
+    drop(held);
+    write_pending(&real, MANIFEST, ID).unwrap();
+    assert_eq!(names(&dir), ["m.ndjson.pending"]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The file a live run is writing at this instant is left too. That run opens
+/// it as `write_whole` does, which lets others remove it: `fs::remove_file`
+/// in the place of the Windows `remove_leftover` takes it away, and this test
+/// is then red. Only Windows can show that; Linux only compiles it.
+#[cfg(windows)]
+#[test]
+fn a_file_a_live_run_is_writing_is_left_to_it() {
+    let dir = folder("writing");
+    let real = dir.join("m.ndjson");
+    let theirs = transient_path(&real, OTHER);
+    let mut how = fs::OpenOptions::new();
+    let mut file = how.write(true).create_new(true).open(&theirs).unwrap();
+    file.write_all(TRANSIENT_HEAD).unwrap();
+    clear_leftovers(&real).unwrap();
+    assert!(theirs.exists());
+    drop(file);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The calls of the sequence on a file that all runs share wait until it is
+/// free: the look at the pending file, its removal, and the rename.
+#[test]
+fn a_file_in_use_for_a_moment_is_waited_for() {
+    let dir = folder("moment");
+    let real = dir.join("m.ndjson");
+    let pending = pending_path(&real);
+    write_pending(&real, MANIFEST, ID).unwrap();
+    Held::from_reading(&pending).for_a_moment();
+    let state = pending_state(&real).unwrap();
+    assert_eq!(state, Pending::Ours(ID.to_string()));
+    Held::from_removing(&pending).for_a_moment();
+    remove_own_pending(&real, ID).unwrap();
+    assert!(!pending.exists());
+    fs::write(&real, "older").unwrap();
+    let whole = transient_path(&real, ID);
+    fs::write(&whole, MANIFEST).unwrap();
+    Held::from_removing(&real).for_a_moment();
+    rename_whole(&whole, &real).unwrap();
+    assert_eq!(fs::read_to_string(&real).unwrap(), MANIFEST);
+    assert_eq!(names(&dir), ["m.ndjson"]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A file that stays in use is a fault that names it, after the bound.
+#[test]
+fn a_file_that_stays_in_use_is_a_fault_after_the_bound() {
+    let dir = folder("stays");
+    let real = dir.join("m.ndjson");
+    write_pending(&real, MANIFEST, ID).unwrap();
+    let held = Held::from_reading(&pending_path(&real));
+    let began = Instant::now();
+    let Err(Fault::Io(text)) = place(&real, MANIFEST, ID) else {
+        panic!("a pending file that cannot be read must fail");
+    };
+    assert!(began.elapsed() >= IN_USE_BOUND, "{:?}", began.elapsed());
+    assert!(text.contains("m.ndjson.pending"), "{text}");
+    drop(held);
+    assert_eq!(names(&dir), ["m.ndjson.pending"]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// On Unix the same answer is a true fault: said at once, a leftover's too.
+#[cfg(unix)]
+#[test]
+fn on_unix_a_denied_file_is_a_fault_at_once() {
+    let dir = folder("denied");
+    let real = dir.join("m.ndjson");
+    let left = transient_path(&real, OTHER);
+    fs::write(&left, "").unwrap();
+    let held = Held::from_reading(&left);
+    STAGED.set(false);
+    let mut asked = 0;
+    let answer = when_free(|| {
+        asked += 1;
+        file_head(&left)
+    });
+    assert_eq!(answer.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(asked, 1);
+    assert!(matches!(clear_leftovers(&real), Err(Fault::Io(_))));
+    drop(held);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The bytes the sibling's own `pendingText` gave for these rows and this id
 /// (run once with node on its `index.js`; the hash is node's).
 #[test]
@@ -181,8 +366,11 @@ fn runs_at_once_never_fail_and_never_show_a_fragment() {
             })
             .collect();
         // A reader for as long as anything is written.
+        // (Windows can refuse an open at the instant of a replacement: that
+        // reader has read nothing, and asks again.)
         while !writers.iter().all(|w| w.is_finished()) {
-            assert!(fs::read_to_string(&real).unwrap() == long, "a fragment");
+            let read = when_free(|| fs::read_to_string(&real)).unwrap();
+            assert!(read == long, "a fragment");
         }
     });
     assert_eq!(names(&dir), ["m.ndjson"]);

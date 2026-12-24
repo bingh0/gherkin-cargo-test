@@ -12,12 +12,13 @@
 // tests/invisible-characters.rs.
 
 use std::fs;
-use std::process::Command;
 
 use gherkin_cargo_test::{
     decode_feature, lint_feature, parse_feature, DataTable, Features, GherkinSyntaxError,
     LintFinding, LintRule, ParsedFeature, StepRegistry,
 };
+
+use crate::evidence::{Command, Folder};
 
 pub const CHILD_VAR: &str = "GCT_CHARACTERS_013_CHILD";
 const TABLE: &str = concat!(
@@ -68,6 +69,8 @@ struct Door {
     code: Option<i32>,
     out: String,
     manifest_kept: bool,
+    /// The folder of the run, kept until the scenario is over.
+    _folder: Folder,
 }
 
 fn door(file_bytes: &[u8]) -> Door {
@@ -80,6 +83,7 @@ fn door(file_bytes: &[u8]) -> Door {
     let dir = root.join("f");
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&dir).expect("mkdir");
+    let folder = Folder::new(root.clone());
     fs::write(root.join("manifest.ndjson"), OLDER).expect("older manifest");
     fs::write(dir.join("counter.feature"), file_bytes).expect("write the file");
     fs::write(
@@ -109,7 +113,7 @@ fn door(file_bytes: &[u8]) -> Door {
         .args(["--test-threads", "1"])
         .output()
         .expect("spawn the child");
-    let door = Door {
+    Door {
         code: out.status.code(),
         out: format!(
             "{}{}",
@@ -120,9 +124,8 @@ fn door(file_bytes: &[u8]) -> Door {
             .ok()
             .as_deref()
             == Some(OLDER),
-    };
-    let _ = fs::remove_dir_all(&root);
-    door
+        _folder: folder,
+    }
 }
 
 // --- The world ----------------------------------------------------------------------

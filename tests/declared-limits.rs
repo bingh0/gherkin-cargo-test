@@ -12,12 +12,17 @@
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::process::{exit, Command, Stdio};
+use std::process::{exit, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gherkin_cargo_test::{Features, StepRegistry};
 use libtest_mimic::{Arguments, Trial};
+
+#[path = "evidence/evidence.rs"]
+mod evidence;
+
+use evidence::Command;
 
 const CHILD_VAR: &str = "GCT_DECLARED_LIMITS_CHILD";
 const PREFIX: &str = "gherkin-cargo-test: ";
@@ -180,6 +185,7 @@ impl Ran {
 
 impl Drop for Ran {
     fn drop(&mut self) {
+        evidence::gone(&self.dir);
         if !std::thread::panicking() {
             let _ = fs::remove_dir_all(&self.dir);
         }
@@ -192,6 +198,7 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
     let dir =
         std::env::temp_dir().join(format!("gct-declared-limits-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
+    evidence::folder(&dir);
     fs::create_dir_all(dir.join("features")).expect("make the project");
     fs::write(
         dir.join("features/limits.feature"),
@@ -477,6 +484,7 @@ fn main() {
     if let Ok(case) = std::env::var(CHILD_VAR) {
         child(&case);
     }
+    evidence::on_panic();
     let cases: [(&str, fn()); 10] = [
         (
             "a thread still running at the end is not seen",

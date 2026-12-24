@@ -7,6 +7,8 @@
 // harness = false: the cases are libtest-mimic trials, so a name given as
 // argument runs the cases that hold it.
 
+#[path = "evidence/evidence.rs"]
+mod evidence;
 #[path = "needs/needs.rs"]
 mod needs;
 #[path = "supervised/project.rs"]
@@ -851,6 +853,37 @@ fn a_folder_given_as_an_absolute_path_still_gives_relative_places() {
     assert!(ran.stdout.contains(line), "{}", ran.stdout);
 }
 
+/// The same, where the folder, the manifest or both are given through a link
+/// to the project and the working folder is the real one, as macOS has it for
+/// every project in its temporary folder. The places, the manifest's rows and
+/// the place of a foreign file under the pending name are as with plain names.
+#[cfg(unix)]
+fn a_folder_or_a_manifest_given_through_a_link_still_gives_relative_places() {
+    use project::MANIFEST;
+    for (folder_by_link, manifest_by_link) in [(true, false), (false, true), (true, true)] {
+        let mut s = without_need().need("sandbox", SANDBOX, "no");
+        let link = s.project.dir.with_file_name("link");
+        std::os::unix::fs::symlink(&s.project.dir, &link).expect("make the link");
+        let at = |name: &str| link.join(name).to_str().expect("a path").to_string();
+        if folder_by_link {
+            s.add(&["dir", &at("features")]);
+        }
+        if manifest_by_link {
+            s.add(&["manifest-at", &at(MANIFEST)]);
+        }
+        s.run(&[]).is(0, &[UNMET]);
+        assert_eq!(
+            s.project.read(MANIFEST),
+            account(&[(CONFINED, "unmet"), (SAVED, "passed")]),
+        );
+        s.project
+            .write(&format!("{MANIFEST}.pending"), "my own notes");
+        let ran = s.run(&[]);
+        let line = format!("\n{MANIFEST}.pending: error[foreign-pending-file]");
+        assert!(ran.stdout.contains(&line), "{line}\n{}", ran.stdout);
+    }
+}
+
 fn all_unmet_names_each_need_and_the_rest_only_when_there_is_one() {
     let s = Suite::new()
         .need("sandbox", SANDBOX, "no")
@@ -1125,6 +1158,7 @@ fn build_trials_gives_the_trials_of_a_full_run() {
 
 fn main() {
     suite::child_mode();
+    evidence::on_panic();
     macro_rules! cases {
         ($($name:ident),* $(,)?) => {
             vec![$(Trial::test(stringify!($name).replace('_', " "), || { $name(); Ok(()) })),*]
@@ -1171,7 +1205,10 @@ fn main() {
     #[cfg(unix)]
     let cases = {
         let mut cases = cases;
-        cases.extend(cases![all_unmet_writes_the_folder_as_a_json_string]);
+        cases.extend(cases![
+            all_unmet_writes_the_folder_as_a_json_string,
+            a_folder_or_a_manifest_given_through_a_link_still_gives_relative_places,
+        ]);
         cases
     };
     libtest_mimic::run(&Arguments::from_args(), cases).exit()

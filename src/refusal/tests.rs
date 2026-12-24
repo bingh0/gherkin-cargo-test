@@ -85,19 +85,30 @@ fn the_readme_and_the_release_notes_name_every_refusal_and_no_other() {
 /// the source are the witness.
 #[test]
 fn all_holds_every_variant_of_the_enum() {
-    let source = include_str!("../refusal.rs");
-    let (_, body) = source
-        .split_once("pub(crate) enum RefusalName {\n")
+    // The source as a checkout has it, with either line end (Windows: CRLF).
+    let source = include_str!("../refusal.rs").replace("\r\n", "\n");
+    let all: Vec<String> = RefusalName::ALL.iter().map(|n| format!("{n:?}")).collect();
+    for source in [source.replace('\n', "\r\n"), source] {
+        assert_eq!(
+            all,
+            variants_in(&source),
+            "ALL, and the variants of the enum in order"
+        );
+    }
+}
+
+/// The variants of `RefusalName` in its source, in order.
+fn variants_in(source: &str) -> Vec<&str> {
+    let mut lines = source.lines();
+    lines
+        .find(|l| *l == "pub(crate) enum RefusalName {")
         .expect("the enum");
-    let (body, _) = body.split_once("\n}").expect("the end of the enum");
-    let variants: Vec<&str> = body
-        .lines()
+    lines
+        .take_while(|l| *l != "}")
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("//"))
         .map(|l| l.trim_end_matches(','))
-        .collect();
-    let all: Vec<String> = RefusalName::ALL.iter().map(|n| format!("{n:?}")).collect();
-    assert_eq!(all, variants, "ALL, and the variants of the enum in order");
+        .collect()
 }
 
 #[test]
@@ -218,6 +229,26 @@ fn an_absolute_path_is_made_relative_to_the_working_directory() {
         .as_deref(),
         Some("../cargo/registry/src/dep/src/lib.rs")
     );
+}
+
+/// The file of a dependency that cargo knows by a link: its place is the one
+/// it has from the real working directory, not a climb to the root.
+#[cfg(unix)]
+#[test]
+fn an_absolute_path_through_a_link_is_made_relative_too() {
+    let top = std::env::temp_dir().join(format!("gct-place-by-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&top);
+    std::fs::create_dir_all(top.join("real/dep")).unwrap();
+    std::fs::create_dir_all(top.join("real/pkg")).unwrap();
+    std::fs::write(top.join("real/dep/steps.rs"), "").unwrap();
+    std::os::unix::fs::symlink("real", top.join("link")).unwrap();
+    let cwd = std::fs::canonicalize(top.join("real/pkg")).unwrap();
+    let given = top.join("link/dep/steps.rs");
+    assert_eq!(
+        place_file(given.to_str().unwrap(), &cwd, &|p: &Path| p.is_file()).as_deref(),
+        Some("../dep/steps.rs")
+    );
+    std::fs::remove_dir_all(&top).unwrap();
 }
 
 #[cfg(unix)]

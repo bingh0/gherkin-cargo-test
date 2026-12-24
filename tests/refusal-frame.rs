@@ -12,9 +12,14 @@
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{exit, Command};
+use std::process::exit;
 
 use gherkin_cargo_test::{Features, StepRegistry};
+
+#[path = "evidence/evidence.rs"]
+mod evidence;
+
+use evidence::Command;
 
 const CHILD_VAR: &str = "GCT_REFUSAL_FRAME_CHILD";
 const SELF_SRC: &str = include_str!("refusal-frame.rs");
@@ -38,6 +43,7 @@ fn marker(name: &str) -> u32 {
 fn feature_dir(name: &str, features: &[(&str, &str)]) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("gct-refusal-frame-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
+    evidence::folder(&dir);
     fs::create_dir_all(&dir).expect("create the feature folder");
     for (base, text) in features {
         fs::write(dir.join(format!("{base}.feature")), text).expect("write a feature");
@@ -269,8 +275,11 @@ impl Proof {
             println!("refusal-frame: {case} ok: {what}");
         } else {
             self.failures.push(format!(
-                "{case}: {what}\n  exit {:?}\n  stdout: {}\n  stderr: {}",
-                out.code, out.stdout, out.stderr
+                "{case}: {what}\n  exit {:?}\n  stdout: {}\n  stderr: {}{}",
+                out.code,
+                out.stdout,
+                out.stderr,
+                evidence::tell()
             ));
         }
     }
@@ -310,6 +319,7 @@ fn workspace_member(p: &mut Proof) {
     // relative to the member's folder.
     let root = std::env::temp_dir().join(format!("gct-refusal-frame-ws-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
+    evidence::folder(&root);
     let member = root.join("member");
     fs::create_dir_all(member.join("tests")).expect("mkdir");
     fs::create_dir_all(member.join("features")).expect("mkdir");
@@ -388,6 +398,7 @@ fn workspace_member(p: &mut Proof) {
 
 fn main() {
     child_mode();
+    evidence::on_panic();
     let mut p = Proof {
         failures: Vec::new(),
     };
@@ -407,13 +418,13 @@ fn main() {
         refusal_line(&out) == want,
         &out,
     );
+    // The standard library's own line, not the runner's: it spells the file as
+    // the compiler was given it, on Windows with a backslash.
     p.expect(
         "plain",
         "the panic names the author's line",
-        out.stderr.contains(&format!(
-            "panicked at tests/refusal-frame.rs:{}:",
-            marker("plain")
-        )),
+        out.stderr
+            .contains(&format!("panicked at {}:{}:", file!(), marker("plain"))),
         &out,
     );
 

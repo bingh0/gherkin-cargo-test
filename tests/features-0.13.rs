@@ -25,13 +25,15 @@
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{exit, Command};
+use std::process::exit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "features-0.13/characters.rs"]
 mod characters;
 #[path = "features-0.13/early.rs"]
 mod early;
+#[path = "evidence/evidence.rs"]
+mod evidence;
 #[path = "features-0.13/host.rs"]
 mod host;
 #[path = "needs/needs.rs"]
@@ -44,6 +46,8 @@ mod project;
 mod suite;
 
 use gherkin_cargo_test::{execute_steps, parse_feature, Features, StepRegistry};
+
+use evidence::Command;
 
 const CHILD_VAR: &str = "GCT_FEATURES_013_CHILD";
 const SELF_SRC: &str = include_str!("features-0.13.rs");
@@ -66,6 +70,8 @@ struct SubRun {
     stderr: String,
     /// Sentence -> the definitions (1-based) whose code ran for it.
     ran: Vec<(String, usize)>,
+    /// The folder of the run, kept until the scenario is over.
+    _folder: Option<evidence::Folder>,
 }
 
 impl SubRun {
@@ -104,6 +110,7 @@ fn scratch(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create the scratch folder");
+    evidence::folder(&dir);
     dir
 }
 
@@ -189,12 +196,12 @@ fn sub_run(defs: &[Def], sentences: &[String]) -> SubRun {
         .zip(defs_ran)
         .map(|(&i, d)| (sentences[i].clone(), d))
         .collect();
-    let _ = fs::remove_dir_all(&dir);
     SubRun {
         code: out.status.code(),
         stdout,
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         ran,
+        _folder: Some(evidence::Folder(dir)),
     }
 }
 
@@ -214,7 +221,7 @@ fn probe_bound(pattern: &str, probes: &[String]) -> Vec<(String, bool)> {
     fs::write(&spec, text).expect("write the spec");
     let out = spawn("probe", &spec);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let _ = fs::remove_dir_all(&dir);
+    let _until_the_end = evidence::Folder(dir);
     probes
         .iter()
         .map(|p| {
@@ -342,6 +349,8 @@ struct NamesRun {
     ran: Vec<String>,
     /// The manifest file's text after the run, if there is one.
     manifest: Option<String>,
+    /// The folder of the run, kept until the scenario is over.
+    _folder: evidence::Folder,
 }
 
 impl NamesRun {
@@ -408,7 +417,7 @@ fn names_run(files: &[NameFile], args: &[&str], older: Option<&str>) -> NamesRun
         .args(["--test-threads", "1"])
         .args(args);
     let out = cmd.output().expect("spawn the names sub-run");
-    let run = NamesRun {
+    NamesRun {
         code: out.status.code(),
         output: format!(
             "{}{}",
@@ -423,9 +432,8 @@ fn names_run(files: &[NameFile], args: &[&str], older: Option<&str>) -> NamesRun
             .map(str::to_string)
             .collect(),
         manifest: fs::read_to_string(&manifest).ok(),
-    };
-    let _ = fs::remove_dir_all(&dir);
-    run
+        _folder: evidence::Folder(dir),
+    }
 }
 
 /// The folders the two refusals are proved on.
@@ -1327,6 +1335,7 @@ fn main() {
     characters::child_mode();
     project::child_mode();
     suite::child_mode();
+    evidence::on_panic();
     prove_d71_rows();
     prove_name_cases();
     Features::new("scope/0.13/features")

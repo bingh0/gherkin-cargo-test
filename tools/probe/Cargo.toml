@@ -1,0 +1,11 @@
+# The platform probe: what the operating system answers to the assumptions the
+# runner's code makes. Its own package, never published, std only. See README.md.
+[package]
+name = "platform-probe"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+# Not a member of anything above it.
+[workspace]

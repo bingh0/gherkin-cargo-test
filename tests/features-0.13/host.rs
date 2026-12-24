@@ -11,10 +11,10 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use gherkin_cargo_test::{execute_steps, parse_feature, StepRegistry};
 
+use crate::evidence::Command;
 use crate::project::{Ran, MANIFEST, OLDER, PREFIX};
 use crate::suite::{outcome, times, Suite, LINE_14, LINE_8, SANDBOX};
 

@@ -10,12 +10,15 @@
 use std::fs;
 use std::io::Write;
 use std::panic::catch_unwind;
-use std::process::{exit, Child, Stdio};
+use std::process::{exit, Stdio};
 use std::time::Duration;
 
+#[path = "evidence/evidence.rs"]
+mod evidence;
 #[path = "supervised/project.rs"]
 mod project;
 
+use evidence::Child;
 use project::*;
 
 // --- The cases -------------------------------------------------------------------
@@ -252,7 +255,6 @@ fn a_copy_stopped_by_a_signal() {
 /// and the system records the signal (map question 17, a declared limit).
 #[cfg(unix)]
 fn an_interrupt_of_both_processes() {
-    use std::os::unix::process::CommandExt;
     let p = Project::new(&[("one", "wait")]);
     let (child, _) = held(&p, p.command("plain", &[]).process_group(0));
     let group = format!("-{}", child.id());
@@ -973,6 +975,7 @@ fn one_process_for_each_trial() {
 
 fn main() {
     child_mode();
+    evidence::on_panic();
     let only = std::env::args().skip(1).find(|a| !a.starts_with('-'));
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cases: Vec<(&str, fn())> = vec![
@@ -1097,6 +1100,7 @@ fn main() {
             continue;
         }
         ran += 1;
+        evidence::begin();
         match catch_unwind(case) {
             Ok(()) => println!("supervised-copy: {name} ok"),
             Err(_) => {

@@ -19,6 +19,9 @@ use std::time::Duration;
 use gherkin_cargo_test::{harness, Features, RunReport, StepRegistry};
 use libtest_mimic::{Arguments, Conclusion};
 
+#[path = "evidence/evidence.rs"]
+mod evidence;
+
 #[derive(Default)]
 struct World {
     value: i64,
@@ -719,8 +722,8 @@ fn child_command(
     case: &str,
     args: &[&str],
     env: &[(&str, &str)],
-) -> std::process::Command {
-    let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+) -> evidence::Command {
+    let mut cmd = evidence::Command::new(std::env::current_exe().expect("current_exe"));
     cmd.args(args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env(CHILD_VAR, format!("{case}:{}", token.display()));
@@ -776,7 +779,10 @@ fn expect_shown(failures: &mut Vec<String>, case: &str, shown: &str, what: &str,
     if ok {
         println!("guard-proof: {case} ok: {what}");
     } else {
-        failures.push(format!("{case}: expected {what}; {shown}"));
+        failures.push(format!(
+            "{case}: expected {what}; {shown}{}",
+            evidence::tell()
+        ));
     }
 }
 
@@ -913,6 +919,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     // Header cases: one line, on stderr, before the trials.
     let dir = std::env::temp_dir().join(format!("gct-guard-proof-env-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create the settings dir");
+    evidence::folder(&dir);
     // Lines that are not ABDD_ lines, malformed, with unbalanced quotes, or
     // holding a secret: skipped unread, and never in any output.
     const MARKER: &str = "sk-MARKER-0f1e2d";
@@ -1225,6 +1232,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 }),
         );
     }
+    evidence::gone(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1399,19 +1407,18 @@ fn process_cases(failures: &mut Vec<String>) {
     // mode quietly: the binary refuses, exit 3.
     let _ = std::fs::remove_file(&token);
     let out = run_child(&token, "good", &["bound and passing"]);
-    expect(
+    expect_shown(
         failures,
         "process: stale child variable",
-        &format!(
-            "exit 3 naming {CHILD_VAR}, got {:?} {:?}",
-            out.code, out.stderr
-        ),
+        &format!("got {:?} {:?}", out.code, out.stderr),
+        &format!("exit 3 naming {CHILD_VAR}"),
         out.code == Some(3) && out.stderr.contains(CHILD_VAR),
     );
 }
 
 fn main() {
     child_mode();
+    evidence::on_panic();
     let mut failures: Vec<String> = Vec::new();
 
     // A fully bound feature: everything green, nothing ignored.

@@ -5,10 +5,9 @@
 // (tests/supervised/project.rs). The other cases, and the exact words of every
 // line, are proved by tests/supervised-copy.rs.
 
-use std::process::Command;
-
 use gherkin_cargo_test::StepRegistry;
 
+use crate::evidence::{Child, Command};
 use crate::project::*;
 
 const SAVED: &str = "the counter is saved";
@@ -41,7 +40,7 @@ pub struct W {
     /// The project's files before that run.
     before: Vec<(String, String)>,
     ran: Option<Ran>,
-    held: Option<(std::process::Child, String)>,
+    held: Option<(Child, String)>,
 }
 
 impl W {

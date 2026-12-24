@@ -20,21 +20,31 @@ pub fn release_notes() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// The upgrade section: from its heading to the next heading of its level.
-pub fn upgrade_section(notes: &str) -> &str {
-    let start = notes
-        .find("\n## The upgrade section\n")
-        .expect("the release notes have an upgrade section");
-    let rest = &notes[start + 1..];
-    let end = rest[3..].find("\n## ").map_or(rest.len(), |i| i + 3);
-    &rest[..end]
+/// The lines after the one that is `heading`, up to the next that begins with
+/// `end`. By lines, so that either line end of a checkout will do.
+fn lines_under<'a>(lines: &[&'a str], heading: &str, end: &str) -> Vec<&'a str> {
+    let at = lines
+        .iter()
+        .position(|l| *l == heading)
+        .unwrap_or_else(|| panic!("the release notes have the heading {heading:?}"));
+    lines[at + 1..]
+        .iter()
+        .take_while(|l| !l.starts_with(end))
+        .copied()
+        .collect()
+}
+
+/// The lines of the upgrade section: to the next heading of its level.
+fn upgrade_section(notes: &str) -> Vec<&str> {
+    let lines: Vec<&str> = notes.lines().collect();
+    lines_under(&lines, "## The upgrade section", "## ")
 }
 
 /// The message cell of the row of `name` in the section's table of refusals.
-fn message_cell<'a>(section: &'a str, name: &str) -> Option<&'a str> {
+fn message_cell<'a>(section: &[&'a str], name: &str) -> Option<&'a str> {
     let head = format!("| `{name}` | ");
     section
-        .lines()
+        .iter()
         .find_map(|l| l.strip_prefix(head.as_str()))
         .map(|rest| rest.trim_end().trim_end_matches('|').trim_end())
 }
@@ -66,7 +76,7 @@ pub fn names_the_refusal(notes: &str, line: &str) -> Result<(), String> {
     let (name, message) = line[at + "error[".len()..]
         .split_once("]: ")
         .ok_or_else(|| format!("no name in {line:?}"))?;
-    let cell = message_cell(upgrade_section(notes), name).ok_or_else(|| {
+    let cell = message_cell(&upgrade_section(notes), name).ok_or_else(|| {
         format!("the upgrade section of the release notes has no row for `{name}`")
     })?;
     if cell_pattern(cell).is_match(message) {
@@ -83,8 +93,12 @@ static FITTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// The step: the notes of the repository name the refusal of `line`.
 pub fn upgrade_section_names(line: &str) {
-    if let Err(why) = names_the_refusal(&release_notes(), line) {
-        panic!("{why}");
+    // As a checkout has the file, with either line end (Windows: CRLF).
+    let notes = release_notes().replace("\r\n", "\n");
+    for notes in [notes.replace('\n', "\r\n"), notes] {
+        if let Err(why) = names_the_refusal(&notes, line) {
+            panic!("{why}");
+        }
     }
     let (_, rest) = line.split_once("error[").expect("a refusal");
     let (name, _) = rest.split_once(']').expect("a name");
@@ -95,12 +109,13 @@ pub fn upgrade_section_names(line: &str) {
 pub fn rows_not_fitted() -> Vec<String> {
     let notes = release_notes();
     let fitted = FITTED.lock().expect("the names");
-    let (_, table) = upgrade_section(&notes)
-        .split_once("### Every new refusal, its message and its fix\n")
-        .expect("the table's heading");
-    let table = table.split("\n#").next().expect("the table");
+    let table = lines_under(
+        &upgrade_section(&notes),
+        "### Every new refusal, its message and its fix",
+        "#",
+    );
     table
-        .lines()
+        .iter()
         .filter_map(|l| l.strip_prefix("| `")?.split_once("` | "))
         .map(|(name, _)| name.to_string())
         .filter(|name| !fitted.contains(name))

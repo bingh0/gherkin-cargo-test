@@ -1,7 +1,8 @@
 // A project made for a proof of the supervised copy, and its runs: this binary
 // again, started in the project's folder as the project's test target. Shared
 // by tests/supervised-copy.rs and tests/features-0.13.rs, each of which calls
-// `child_mode` first in its `main`.
+// `child_mode` first in its `main` and has the module `evidence`, which
+// remembers every run for the message of a case that fails.
 
 // Each of the two uses a part of it.
 #![allow(dead_code)]
@@ -10,12 +11,14 @@ use std::fs;
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{exit, Child, Command, Output, Stdio};
+use std::process::{exit, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Barrier, OnceLock};
 use std::time::{Duration, Instant};
 
 use gherkin_cargo_test::{Features, StepRegistry};
+
+use crate::evidence::{self, Child, Command};
 
 /// The child's mode.
 pub const CHILD_VAR: &str = "GCT_SUPERVISED_COPY_CHILD";
@@ -155,7 +158,7 @@ impl Drop for LastWord {
     fn drop(&mut self) {
         use std::os::unix::process::CommandExt;
         let code = format!("exit {}", self.0);
-        let e = Command::new("sh").args(["-c", &code]).exec();
+        let e = std::process::Command::new("sh").args(["-c", &code]).exec();
         eprintln!("the last word was not said: {e}");
     }
 }
@@ -329,6 +332,7 @@ impl Project {
         let dir = root.join("project");
         fs::create_dir_all(dir.join("features")).expect("make the project");
         fs::create_dir_all(root.join("tmp")).expect("make the temporary folder");
+        evidence::folder(&root);
         let project = Project { dir };
         project.write("Cargo.toml", "");
         project.write(
@@ -457,6 +461,7 @@ impl Project {
 
 impl Drop for Project {
     fn drop(&mut self) {
+        evidence::gone(self.dir.parent().unwrap());
         if !std::thread::panicking() {
             let _ = fs::remove_dir_all(self.dir.parent().unwrap());
         }

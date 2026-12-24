@@ -656,8 +656,9 @@ detached.**
   A killed run or a failed placing leaves `<manifest>.pending`. A run killed
   while it writes one of its files can leave `<manifest>.pending.<id>`, where
   `<id>` is a random id of that run. The next run that places the manifest
-  replaces the first and removes the second; a run that leaves scenarios out
-  (one under a name filter, for example) leaves both where they are.
+  replaces the first and removes the second (on Windows, only when no other
+  program has it open); a run that leaves scenarios out (one under a name
+  filter, for example) leaves both where they are.
 - **When.** After the copy has ended. So code that reads the manifest inside
   the run that writes it (a step, a cleanup) finds no manifest of this run:
   read it after the test process has ended.
@@ -1232,15 +1233,23 @@ adds nothing against deliberate deception.
 - A feature file with a syntax error whose `parses` check a `--skip` leaves
   out: the run is green and places no manifest.
 - A relative manifest path is resolved when the manifest is written. A step
-  that changes the working folder moves it.
+  that changes the working folder moves it. If the feature folder is given by
+  a relative path, the row of each scenario that ends after the change names a
+  wrong file. Absolute paths (from `CARGO_MANIFEST_DIR`) have neither fault.
+- A feature folder given by a link that stands outside the project and leads
+  into it keeps the link's name in places and rows
+  (`../../outside/link/a.feature`).
 - Two runs that place one manifest at the same time are both green. The
-  manifest is that of the run that placed last.
+  manifest is that of the run that placed last. On Windows, where a file that
+  another program has open cannot be replaced, a run tries again, each time it
+  meets one, for about 2 seconds; a file that stays open longer makes it red
+  (`manifest-placing-failed`).
 - When the copy cannot report a passed scenario (a full disk), its test fails
   and the run is red, but the row in the pending file says `passed`.
 - A `main` that returns before it calls `run()` is green, with no manifest.
 
-**Not run.** Nothing of 0.13.0 has run on Windows or on macOS; the code is
-compiled for Windows. On Windows the place of a path in the verbatim form
+**Not run.** On Windows and on macOS 0.13.0 has run only in this repository's
+CI, never in another project. On Windows the place of a path in the verbatim form
 (`\\?\C:\...`) or relative to a drive (`C:folder`) is not proved, and a
 stopped copy has a code and not a signal, so its line reads "ended with code".
 cargo-nextest was not installed where this release was built: its case was

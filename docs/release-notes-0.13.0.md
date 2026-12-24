@@ -126,7 +126,7 @@ What turns red, and the fix:
   was killed, or whose manifest could not be placed, leaves
   `<manifest>.pending` beside the manifest; a run killed while it writes can
   leave `<manifest>.pending.<id>`. The next run that places the manifest
-  clears both.
+  clears both; on Windows the second stays while another program has it open.
 
 Refusals that existed in 0.12.0 keep their words and have no name. In 0.13.0
 only the refusals it adds carry one.
@@ -316,9 +316,8 @@ here are held in its register, each under the reason.
 
 Not run:
 
-- **Windows.** The code is compiled for `x86_64-pc-windows-gnu` and nothing of
-  0.13.0 has run there.
-- **macOS.** Nothing of 0.13.0 has run there.
+- **Windows and macOS.** 0.13.0 has run there only in this repository's CI,
+  never in another project.
 - **cargo-nextest.** It was not installed on the build machine. Its case was
   imitated by setting its variable and passing `--exact`.
 - The suites of other projects, apart from the one named in the upgrade

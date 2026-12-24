@@ -12,9 +12,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{exit, Command};
+use std::process::exit;
 
 use gherkin_cargo_test::{Features, StepRegistry};
+
+#[path = "evidence/evidence.rs"]
+mod evidence;
+
+use evidence::Command;
 
 #[derive(Default)]
 struct World;
@@ -61,6 +66,16 @@ fn child_mode() {
                 reg.define_exact("a bound step", |_, _, _| {});
             },
         ),
+        // The features beside the manifest, by the same (absolute) way.
+        "moved" => {
+            let beside = Path::new(manifest).with_file_name("features-moved");
+            Features::new(beside).feature("moved", |reg: &mut StepRegistry<World>| {
+                reg.define_exact("a bound step", |_, _, _| {});
+                reg.define_exact("a step that changes the working folder", |_, _, _| {
+                    std::env::set_current_dir(std::env::temp_dir()).expect("change the folder")
+                });
+            })
+        }
         "red" => Features::new("tests/fixtures/manifestfail").feature("red", red_steps),
         "stale-todo" => Features::new(fixture)
             .feature("mixed", |reg: &mut StepRegistry<World>| {
@@ -165,12 +180,15 @@ fn check(failures: &mut Vec<String>, name: &str, ok: bool, detail: String) {
     if ok {
         println!("manifest-proof: {name} ok");
     } else {
-        failures.push(format!("{name}: {detail}"));
+        failures.push(format!("{name}: {detail}{}", evidence::tell()));
     }
 }
 
 fn main() {
     child_mode();
+    evidence::on_panic();
+    // Every manifest of the proof is placed here.
+    evidence::folder(&Path::new("target").join("manifest-proof"));
     let mut failures: Vec<String> = Vec::new();
 
     let mixed_expected = rows(
@@ -262,6 +280,38 @@ fn main() {
             c.num_failed
         ),
     );
+
+    // A step that changes the working folder changes no row of a project given
+    // by an absolute path, here one that leads to it through a link.
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(out("features-moved")).expect("create the features' folder");
+        fs::write(
+            out("features-moved").join("moved.feature"),
+            "Feature: moved\n  Scenario: before\n    Given a bound step\n  Scenario: the move\n    \
+             Given a step that changes the working folder\n",
+        )
+        .expect("write moved.feature");
+        let m_real = out("moved.ndjson");
+        let link = std::env::temp_dir().join(format!("gct-manifest-proof-{}", std::process::id()));
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(std::env::current_dir().expect("cwd"), &link)
+            .expect("make the link");
+        let c = run("moved", &link.join(&m_real), &[], &[]);
+        fs::remove_file(&link).expect("remove the link");
+        let expected = concat!(
+            "{\"run-manifest\":1}\n",
+            "{\"file\":\"features-moved/moved.feature\",\"title\":\"before\",\"status\":\"passed\"}\n",
+            "{\"file\":\"features-moved/moved.feature\",\"title\":\"the move\",\"status\":\"passed\"}\n"
+        );
+        let got = fs::read_to_string(&m_real).unwrap_or_else(|e| format!("<unreadable: {e}>"));
+        check(
+            &mut failures,
+            "a step that changes the working folder changes no row",
+            c.code == Some(0) && got == expected,
+            format!("code={:?} got:\n{got}\nexpected:\n{expected}", c.code),
+        );
+    }
 
     // A name-filtered run observes only part of the suite: never writes.
     let m3 = out("mixed-filtered.ndjson");

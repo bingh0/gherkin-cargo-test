@@ -9,11 +9,12 @@
 use std::fs;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::process::{exit, Command};
+use std::process::exit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gherkin_cargo_test::{Features, StepRegistry};
 
+use super::evidence::Command;
 use super::needs::{declare, declare_again, Check};
 use super::project::{Project, Ran, CHILD_VAR, MANIFEST, OLDER};
 
@@ -81,6 +82,7 @@ pub fn child_mode() {
                 }
                 ["every"] => f = f.every_need_met(),
                 ["manifest"] => f = f.manifest(MANIFEST),
+                ["manifest-at", path] => f = f.manifest(path),
                 ["wip", base] => f = f.wip(base),
                 ["bind", base, pattern, outcome] => {
                     let def = (pattern.to_string(), outcome.to_string());

@@ -1928,7 +1928,10 @@ struct ManifestState {
 /// (see `Features::build_trials`).
 struct ManifestRecorder {
     path: PathBuf,
-    /// The manifest file's own directory, lexically resolved — every row's
+    /// The working folder the recorder was made in. The rows are written from
+    /// it, not from the one of their moment: a step can change that.
+    cwd: PathBuf,
+    /// The manifest file's own directory (`absolute_beside`) — every row's
     /// `file` is recorded relative to here.
     base: PathBuf,
     state: Mutex<ManifestState>,
@@ -1957,19 +1960,41 @@ fn lexical_absolute(p: &Path) -> PathBuf {
     out
 }
 
-/// A feature file's path as a refusal prints it (A1): relative to the working
-/// directory, `/` on every operating system, lexically (no symlink is read).
-fn shown_path(path: &Path) -> String {
-    let cwd = lexical_absolute(Path::new("."));
-    let rel = relative_to(&cwd, &lexical_absolute(path));
-    if rel.is_absolute() {
-        // Roots that cannot reach each other (two Windows drives): as found.
-        return rel.to_string_lossy().replace('\\', "/");
+/// `lexical_absolute`, for a path that is then made relative to the working
+/// folder `cwd` or to a folder in it. A path GIVEN absolute can lead there by
+/// another name: a link on the way (macOS: `/var` is `/private/var`, and the
+/// working folder is always the resolved one), or a Windows short name
+/// (`RUNNER~1`). Compared as text the two share nothing, and the place becomes
+/// a climb to the root and down again. So such a path is written as `cwd` is,
+/// from the deepest folder of `cwd` that it passes through; what follows that
+/// folder stays as given, a link in it too. A relative path, and one that is
+/// in `cwd` as written, touches no file system.
+fn absolute_beside(cwd: &Path, p: &Path) -> PathBuf {
+    let abs = lexical_absolute(p);
+    if !p.is_absolute() || abs.starts_with(cwd) {
+        return abs;
     }
-    rel.components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
+    let real = |folder: &Path| fs::canonicalize(folder).ok();
+    let mut passed: Vec<(&Path, PathBuf)> = abs
+        .ancestors()
+        .filter_map(|folder| Some((folder, real(folder)?)))
+        .collect();
+    // The first folder of the path wins where a link leads back up.
+    passed.reverse();
+    // Without the root, which every path passes through.
+    for folder in cwd.ancestors().filter(|f| f.parent().is_some()) {
+        if abs.starts_with(folder) {
+            return abs;
+        }
+        let Some(folder_is) = real(folder) else {
+            continue;
+        };
+        let same = passed.iter().find(|(_, is)| *is == folder_is);
+        if let Some(rest) = same.and_then(|(given, _)| abs.strip_prefix(given).ok()) {
+            return folder.join(rest);
+        }
+    }
+    abs
 }
 
 /// The node sibling's `path.relative(base, target)` over already-resolved
@@ -1998,7 +2023,7 @@ fn relative_to(base: &Path, target: &Path) -> PathBuf {
 /// operating system; the file as resolved when it is on another root.
 fn place_path(p: &Path) -> String {
     let cwd = lexical_absolute(Path::new("."));
-    place_text_of(&relative_to(&cwd, &lexical_absolute(p)))
+    place_text_of(&relative_to(&cwd, &absolute_beside(&cwd, p)))
 }
 
 /// The text of a place path already made relative where it could be.
@@ -2024,12 +2049,14 @@ fn place_text_of(rel: &Path) -> String {
 
 impl ManifestRecorder {
     fn new(path: PathBuf) -> Arc<Self> {
-        let base = lexical_absolute(&path)
+        let cwd = lexical_absolute(Path::new("."));
+        let base = absolute_beside(&cwd, &path)
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
         Arc::new(Self {
             path,
+            cwd,
             base,
             state: Mutex::new(ManifestState {
                 rows: Vec::new(),
@@ -2041,7 +2068,7 @@ impl ManifestRecorder {
     }
 
     fn norm(&self, file: &str) -> String {
-        relative_to(&self.base, &lexical_absolute(Path::new(file)))
+        relative_to(&self.base, &absolute_beside(&self.cwd, Path::new(file)))
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/")
     }
@@ -2512,7 +2539,7 @@ fn feature_trials<W: Default + 'static>(
     // manifest and an older one stays: D21, D152), and leaves the other files
     // running. Narrowest reading for Rust of D61 (one refusal per run); map
     // question 10.
-    let shown = shown_path(path);
+    let shown = place_path(path);
     let text = match characters::decode(&bytes) {
         Ok(t) => t,
         Err(bad) => {
@@ -4165,6 +4192,45 @@ mod name_check_unit {
         assert_eq!(place_path(&abs), "features/counter.feature");
     }
 
+    /// A path given through a link to the working folder, or to a folder above
+    /// it, has the place it has without the link; a link inside the project
+    /// keeps its own name, and a path elsewhere stays as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_given_through_a_link_has_the_place_it_has_without_it() {
+        use std::os::unix::fs::symlink;
+        let top = std::env::temp_dir().join(format!("gct-by-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        for folder in ["real/project/features", "real/shared", "elsewhere"] {
+            std::fs::create_dir_all(top.join(folder)).unwrap();
+        }
+        let top = std::fs::canonicalize(&top).unwrap();
+        symlink(top.join("real"), top.join("link")).unwrap();
+        symlink("../shared", top.join("real/project/cases")).unwrap();
+        symlink(".", top.join("real/project/again")).unwrap();
+        let cwd = top.join("real/project");
+        for (given, place) in [
+            ("link/project/features/a.feature", "features/a.feature"),
+            ("link/project/cases/a.feature", "cases/a.feature"),
+            ("link/project/again/a.feature", "again/a.feature"),
+            ("link/project/not/there/yet.ndjson", "not/there/yet.ndjson"),
+            ("link/shared/a.feature", "../shared/a.feature"),
+            ("real/project/cases/a.feature", "cases/a.feature"),
+            ("elsewhere/a.feature", "../../elsewhere/a.feature"),
+        ] {
+            let file = super::absolute_beside(&cwd, &top.join(given));
+            assert_eq!(super::relative_to(&cwd, &file), Path::new(place), "{given}");
+        }
+        // Through the working folder of this process, as the refusals do.
+        let here = top.join("here");
+        symlink(std::env::current_dir().unwrap(), &here).unwrap();
+        assert_eq!(
+            place_path(&here.join("features/a.feature")),
+            "features/a.feature"
+        );
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn on_unix_a_backslash_is_part_of_a_file_name() {
@@ -4265,7 +4331,20 @@ mod name_check_unit {
         let b = dir.join(std::ffi::OsStr::from_bytes(b"\x81.feature"));
         let one = "Feature: Counter\n  Scenario: totals :: a total is shown\n    Given a step\n";
         let two = "Feature: Counter :: totals\n  Scenario: a total is shown\n    Given a step\n";
-        std::fs::write(&a, one).unwrap();
+        if let Err(e) = std::fs::write(&a, one) {
+            // EILSEQ, on macOS and on Linux: a file system that takes no such
+            // name, so there the case cannot arise. Any other error is a fault.
+            assert!(matches!(e.raw_os_error(), Some(92 | 84)), "{e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            // Past the test harness, which hides what a passing test prints.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "two_files_with_one_lossy_name_are_still_two_files: NOT PROVED here: this file \
+                 system refuses a name that is not valid UTF-8 ({e})"
+            );
+            return;
+        }
         std::fs::write(&b, two).unwrap();
         let c = name_collision(&readable_features(&[a, b]))
             .expect("the test name is shared by two files");
