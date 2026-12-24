@@ -14,7 +14,8 @@
 //!      another run that replaced `M.pending` in between spoils nothing.
 //!
 //! The transient name is `M.pending.<run id>`, this run's alone. A kill
-//! leaves at most a transient file, which a later full run clears, and
+//! leaves at most a transient file, which a later full run clears once it is
+//! old (D132 as amended on 2026-12-24), and
 //! `M.pending` as the record of what the run saw. Nothing here removes,
 //! truncates or writes into `M` itself: `M` changes only by the rename of a
 //! whole file over it.
@@ -75,6 +76,22 @@ const MARK_TAIL: &str = "\"}\n";
 /// mark line and the manifest's version line.
 const TRANSIENT_HEAD: &[u8] = b"{\"run-manifest";
 
+/// A transient file is a leftover only when it is older than this: a younger one may
+/// be the file another live run is about to rename (D132; D171 as amended on
+/// 2026-12-24).
+const LEFTOVER_AGE: Duration = Duration::from_secs(60);
+
+/// Whether a file is old enough to be cleared. The age is the distance between
+/// its modified time and now, either way (as `supervise::waiting` measures
+/// freshness): a file dated far ahead of the clock does not stay young for
+/// good. With no modified time from the system the file is cleared, as in the
+/// candidate: decided by the task of the re-spin.
+fn old_enough(meta: &fs::Metadata) -> bool {
+    meta.modified().map_or(true, |at| {
+        at.elapsed().unwrap_or_else(|ahead| ahead.duration()) > LEFTOVER_AGE
+    })
+}
+
 /// The pending file's bytes for a manifest's text (part A5): the hash is of
 /// the row lines only, every byte after the line feed of the version line.
 pub(crate) fn pending_text(manifest: &str, run_id: &str) -> String {
@@ -116,6 +133,9 @@ pub(crate) enum Fault {
     Foreign(PathBuf),
     /// What the file system said, naming the file.
     Io(String),
+    /// The manifest IS in its place; the run's own pending file could not be
+    /// removed. What the file system said, naming that file.
+    PendingLeft(String),
 }
 
 fn io_fault(what: &str, path: &Path) -> impl Fn(std::io::Error) -> Fault {
@@ -190,12 +210,15 @@ fn remove_leftover(path: &Path) -> std::io::Result<()> {
 
 /// Clear the transient files an earlier run of this manifest left (D132): a
 /// name that is the pending file's name, a dot and a run id, holding a regular
-/// file whose bytes are empty or begin as the runner's transient files begin
-/// (the sibling's rule: name and first bytes together, so that a file cut
-/// short while it was written is still recognised). Every other file, the
+/// file that is old (`old_enough`) and whose bytes are empty or begin as the
+/// runner's transient files begin (the sibling's rule: name and first bytes
+/// together, so that a file cut short while it was written is still
+/// recognised). Every other file, the
 /// pending file included, is left as it is. So is a leftover that is in use
 /// (`in_use`): it is a live run's, or another run is clearing it at this
-/// instant. A later run clears it if it is still there.
+/// instant; and a younger one, which may be the file a live run is about to
+/// rename (D132 as amended on 2026-12-24). A later run clears it if it is still
+/// there.
 fn clear_leftovers(real: &Path) -> Result<(), Fault> {
     let pending = pending_path(real);
     let (Some(folder), Some(name)) = (pending.parent(), pending.file_name()) else {
@@ -214,7 +237,7 @@ fn clear_leftovers(real: &Path) -> Result<(), Fault> {
         }
         let path = entry.path();
         let cleared = fs::symlink_metadata(&path).and_then(|meta| {
-            if !meta.is_file() {
+            if !meta.is_file() || !old_enough(&meta) {
                 return Ok(());
             }
             let mut head = file_head(&path)?;
@@ -276,39 +299,25 @@ fn rename_whole(from: &Path, to: &Path) -> std::io::Result<()> {
     when_free(|| fs::rename(from, to))
 }
 
-/// How often a transient file that vanished before its rename is written
-/// again. DIFFERENT FROM THE SIBLING, decided here: another run of the same
-/// manifest clears every transient file it finds, this run's included, and
-/// the sibling's sequence then ends a correct run red. THIS DEPARTS FROM D171,
-/// which declares that red as a limit and says `ENOENT` is not tried again:
-/// for the owner (hand-over of unit EF).
-const VANISHED_TRIES: u32 = 20;
-
 /// Write `text` whole under the run's transient name and rename it over
 /// `target`. The transient file is removed when the write or the rename fails.
+/// "Not found" on the rename is a fault at once, like every other (D171 as
+/// amended on 2026-12-24).
 fn write_whole(target: &Path, text: &str, transient: &Path) -> Result<(), Fault> {
-    let mut tries = 0;
-    loop {
-        tries += 1;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(transient)
-            .map_err(io_fault("write", transient))?;
-        if let Err(e) = file.write_all(text.as_bytes()) {
-            let _ = fs::remove_file(transient);
-            return Err(io_fault("write", transient)(e));
-        }
-        drop(file);
-        match rename_whole(transient, target) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound && tries < VANISHED_TRIES => {}
-            Err(e) => {
-                let _ = fs::remove_file(transient);
-                return Err(io_fault("move the finished file to", target)(e));
-            }
-        }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(transient)
+        .map_err(io_fault("write", transient))?;
+    if let Err(e) = file.write_all(text.as_bytes()) {
+        let _ = fs::remove_file(transient);
+        return Err(io_fault("write", transient)(e));
     }
+    drop(file);
+    rename_whole(transient, target).map_err(|e| {
+        let _ = fs::remove_file(transient);
+        io_fault("move the finished file to", target)(e)
+    })
 }
 
 /// The real place of a manifest: a path that is a symbolic link is placed at
@@ -371,9 +380,9 @@ pub(crate) fn place(real: &Path, manifest: &str, run_id: &str) -> Result<(), Fau
 
 /// Remove the pending file if it still carries this run's id, which is asked
 /// again before each try: a file that was in use may be another run's by then.
-/// THIS DEPARTS FROM D171, as `VANISHED_TRIES` does: the ruling does not try
-/// this removal again, and a correct run then ends red because another run
-/// looked at the file (hand-over of CI round 1).
+/// The pending file is shared by every run of one manifest, so this call waits
+/// for a file in use, as the others on a shared file do (D171 as amended on
+/// 2026-12-24).
 fn remove_own_pending(real: &Path, run_id: &str) -> Result<(), Fault> {
     let pending = pending_path(real);
     let own = Pending::Ours(run_id.to_string());
@@ -386,7 +395,8 @@ fn remove_own_pending(real: &Path, run_id: &str) -> Result<(), Fault> {
     match removed {
         // Another run replaced and removed it in between.
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        other => other.map_err(io_fault("remove", &pending)),
+        other => other
+            .map_err(|e| Fault::PendingLeft(format!("cannot remove {}: {e}", pending.display()))),
     }
 }
 

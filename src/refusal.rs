@@ -21,6 +21,7 @@
 //! `ManifestRecorder::account` in `lib.rs`. The supervisor of the run is told
 //! too, for a copy that something ends before its own end.
 
+use std::collections::HashSet;
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -222,9 +223,17 @@ fn unshown() -> std::sync::MutexGuard<'static, Vec<String>> {
     UNSHOWN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Every text that a check trial of any run of this process has shown.
+static SHOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn shown() -> std::sync::MutexGuard<'static, Vec<String>> {
+    SHOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The check trial that carries `text` is about to fail with it: libtest
 /// prints it, so the end of the run need not.
 pub(crate) fn mark_shown(text: &str) {
+    shown().push(text.to_string());
     unshown().retain(|t| t != text);
 }
 
@@ -251,6 +260,26 @@ pub(crate) fn unshown_lines() -> Option<String> {
 /// files, D119 names a place). Called before the run exits red.
 pub(crate) fn print_unshown() {
     for text in unshown().drain(..) {
+        eprintln!("{PREFIX}{text}");
+    }
+}
+
+/// What `run()` says before it ends red for the record. With no failed trial of
+/// its own, nothing else at the end says why, so every refusal on record is
+/// printed, once each text, in the order they were put on record (once each
+/// text is the builder's choice, for review); a raised refusal that the code
+/// caught is among them. A text that a check trial showed, one of an earlier
+/// `run_with` too, is left out. Where a trial of this run failed, its failure
+/// holds the text, and only the texts that no trial showed are printed
+/// (`print_unshown`).
+pub(crate) fn say_at_the_end(trial_failed: bool) {
+    if trial_failed {
+        return print_unshown();
+    }
+    let texts = record().clone();
+    let shown = shown().clone();
+    let mut said: HashSet<&str> = shown.iter().map(String::as_str).collect();
+    for text in texts.iter().filter(|t| said.insert(t.as_str())) {
         eprintln!("{PREFIX}{text}");
     }
 }

@@ -5,6 +5,9 @@
 // (tests/supervised/project.rs). The other cases, and the exact words of every
 // line, are proved by tests/supervised-copy.rs.
 
+use std::fs;
+use std::time::{Duration, SystemTime};
+
 use gherkin_cargo_test::StepRegistry;
 
 use crate::evidence::{Child, Command};
@@ -488,9 +491,15 @@ pub fn manifest_steps(reg: &mut StepRegistry<W>) {
         |ctx, _, _| {
             // A kill inside a write cannot be staged from outside: the file is
             // written here as that kill leaves it, under the runner's name.
-            ctx.world
-                .project()
-                .write(TRANSIENT, "{\"run-manifest-pending\":1,\"run\":\"0f8f");
+            let p = ctx.world.project();
+            p.write(TRANSIENT, "{\"run-manifest-pending\":1,\"run\":\"0f8f");
+            // Only an old leftover is cleared: the age is staged on the file.
+            let long_ago = SystemTime::now() - Duration::from_secs(3600);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p.dir.join(TRANSIENT))
+                .and_then(|file| file.set_modified(long_ago))
+                .expect("date the leftover");
         },
     );
     reg.define_exact("a later run starts in the same project", |ctx, _, _| {

@@ -538,7 +538,9 @@ What a project must know:
 - **The code before `run()` in `main` runs twice**, once in each process. A
   definer (the function given to `.feature`) and the check of a
   [need](#host-needs-a-scenario-this-host-cannot-run) run in the copy only.
-  Keep work that must happen once (taking a port or a lock, creating a folder)
+  The copy starts in the working folder `main` had at `run()`, so a `main`
+  that changes the folder by a relative path changes it twice, and the run
+  reads and writes from the folder so reached. Keep work that must happen once (taking a port or a lock, creating a folder)
   out of `main`.
 - **Keep `GCT_SUPERVISED_RUN`.** By this environment variable the copy knows
   that it is supervised. Every process a step starts inherits it. A `main`
@@ -656,8 +658,10 @@ detached.**
   A killed run or a failed placing leaves `<manifest>.pending`. A run killed
   while it writes one of its files can leave `<manifest>.pending.<id>`, where
   `<id>` is a random id of that run. The next run that places the manifest
-  replaces the first and removes the second (on Windows, only when no other
-  program has it open); a run that leaves scenarios out (one under a name
+  replaces the first, and removes the second once it is more than 60 seconds
+  old, by the distance of its modified time from the clock (on Windows, only
+  when no other program has it open); a younger one may be the file of a run
+  that is still writing. A run that leaves scenarios out (one under a name
   filter, for example) leaves both where they are.
 - **When.** After the copy has ended. So code that reads the manifest inside
   the run that writes it (a step, a cleanup) finds no manifest of this run:
@@ -675,7 +679,8 @@ detached.**
   withhold it: the run is red and the manifest is placed.
 - **A failed placing is red.** `error[manifest-placing-failed]`, with the
   reason the file system gave. It is one line and exit status 101, not a
-  failing test.
+  failing test. The same name is used, with other words, when the manifest is
+  in its place and only the run's pending file could not be removed.
 - **Every scenario unmet places nothing.** The run is red
   (`error[all-unmet]`), and an older manifest stays.
 - **Only `run()` places a manifest.** `run_with` and `build_trials` write
@@ -1023,7 +1028,7 @@ How it arrives depends on where the fault is:
 | `copy-stopped` | the process that runs the scenarios ended before it finished: another exit code, a signal, an exit with 0 between scenarios or after a failed check | find in the output above what ended it |
 | `copy-start-failed` | the second process could not start: the temporary folder is inside the project or cannot be written, `GCT_SUPERVISED_RUN` was removed, too many runs started at once, or runs started each other more than 8 deep | fix the cause the message names |
 | `unplaced-manifest` | every scenario passed, a manifest was asked for, and the run ended before it was placed | let the process end by itself after the last scenario |
-| `manifest-placing-failed` | the finished manifest could not be moved into its place | make the manifest's path a file in a folder that exists and can be written |
+| `manifest-placing-failed` | the finished manifest could not be moved into its place, or it is in its place and the run's pending file could not be removed | make the manifest's path a file in a folder that exists and can be written; in the second case remove the file the line names |
 | `foreign-pending-file` | a file named `<manifest>.pending` that the runner did not write | move or remove it |
 
 The full message of each is in the
@@ -1132,10 +1137,11 @@ adds nothing against deliberate deception.
   copy running to its end, and its manifest is not placed.
 - A kill in the first milliseconds of a run leaves one small file of the
   runner in the temporary folder.
-- More than 32 runs of one test binary with equal arguments, all still before
-  their `run()`, refuse the next one (`copy-start-failed`). The message then
-  blames a removed `GCT_SUPERVISED_RUN`, which may not be the cause: start
-  fewer at once. A killed run counts for 10 seconds more.
+- 32 runs of one test binary with equal arguments, all still before their
+  `run()`, refuse the next one (`copy-start-failed`). The message names
+  both causes: a `main` that removes `GCT_SUPERVISED_RUN`, so that each copy
+  starts another (stop removing it), and that many runs started at once (start
+  fewer at once). A killed run counts for 10 seconds more.
 - At most 8 supervised runs can be nested, each started by a step, or by the
   code before `run()`, of the one before. The next one is refused
   (`copy-start-failed`).
@@ -1164,13 +1170,20 @@ adds nothing against deliberate deception.
   prints nothing hides the text; the run is still red. A refusal that a step
   raises and does not catch is printed twice.
 - A refusal that a step raises and catches (a registry built inside a step)
-  ends `run()` with exit status 101 after "test result: ok", with no line that
-  says why. Under `run_with` the report is green, and so are the tests of
-  `build_trials` that a caller runs itself.
+  ends `run()` with exit status 101. When no trial of that run failed, the
+  runner says the refusal at the end, after "test result: ok", once (a text
+  that the check test of an earlier `run_with` showed is not said again). When
+  a trial failed it adds no line: the text stands where the panic hook printed
+  it.
+  Under `run_with` the report is green, and so are the tests of `build_trials`
+  that a caller runs itself.
 - Refusals are recorded for the whole process. After one, every later
   `Features` of the same process is refused too, a second `run_with` or
   `build_trials` unwinds with no message, and no manifest of the process is
-  placed.
+  placed. `run()` never returns, so a process has one manifest at most, and any
+  refusal of the process withholds it, one too that a step raised from a
+  registry of its own and caught. There gherkin-node-test places the manifest
+  (on Node, Deno and vitest without the reporter); both runs are red.
 - With `panic = "abort"`, or during another panic, a refusal at a definition or
   a declaration aborts the process that raised it. Under `run()` the run is red,
   with a `copy-stopped` line that does not name the refusal; the refusal stands
@@ -1234,10 +1247,13 @@ adds nothing against deliberate deception.
   that the name-filter guard refuses still replace the manifest.
 - A feature file with a syntax error whose `parses` check a `--skip` leaves
   out: the run is green and places no manifest.
-- A relative manifest path is resolved when the manifest is written. A step
-  that changes the working folder moves it. If the feature folder is given by
-  a relative path, the row of each scenario that ends after the change names a
-  wrong file. Absolute paths (from `CARGO_MANIFEST_DIR`) have neither fault.
+- A relative manifest path and a relative feature folder are resolved once,
+  when `run()` builds its trials: a step that changes the working folder
+  changes neither the rows nor the manifest's place. A `main` that changes the
+  working folder before `run()` changes both; it must change it by an absolute
+  path. The copy starts in the folder the first process had moved to, so a
+  relative change is made twice, and the run can then read other feature files
+  and still be green.
 - A feature folder given by a link that stands outside the project and leads
   into it keeps the link's name in places and rows
   (`../../outside/link/a.feature`).
@@ -1245,7 +1261,12 @@ adds nothing against deliberate deception.
   is that of the run that placed last. On Windows, where a file that another
   program holds open without sharing it cannot be replaced, a run tries again,
   each time it meets one, for about 2 seconds; a file that stays open longer
-  makes it red (`manifest-placing-failed`).
+  makes it red (`manifest-placing-failed`). A leftover `<manifest>.pending.<id>`
+  of a killed run that is not yet more than 60 seconds old stays until a later
+  run. A run whose own such file reads as older than that to another run (it was held
+  between writing and renaming it, on a suspended machine for example, or the
+  clock of a shared folder's server is that far from this host's) can have it
+  cleared, and ends red (`manifest-placing-failed`).
 - When the copy cannot report a passed scenario (a full disk), its test fails
   and the run is red, but the row in the pending file says `passed`.
 - A `main` that returns before it calls `run()` is green, with no manifest.
@@ -1262,10 +1283,7 @@ imitated by setting its variable and passing `--exact`.
 ## Deviations from gherkin-node-test
 
 Same grammar, same guards. Most differences are where Rust is genuinely
-different, and those are deliberate. Four that 0.13.0 adds are how this
-release candidate behaves, and may change before the release: an exit with
-code 0 between two scenarios, how far a refusal withholds manifests, which
-refusal of a folder comes first, and the last row (the faults of need tags).
+different, and those are deliberate.
 
 | Node | Rust | Why |
 |---|---|---|
@@ -1288,7 +1306,7 @@ refusal of a folder comes first, and the last row (the faults of need tags).
 | `early-exit` names the scenario that was running | names **every** scenario that was running, in the order they started (`while these scenarios were running: "A :: one"; "A :: two"`) | the Rust harness runs tests on several threads at once |
 | an exit with code 0 between two scenarios (none running, none failed, some not yet run) is green unless a manifest was asked for | **red**, `copy-stopped`, "ended with code 0 before it finished" | the supervising process knows how many scenarios were planned; a run that did not reach them all did not finish |
 | the manifest is placed by the process that ran the scenarios (Node, Deno, vitest with the reporter), or by the check (Bun) | placed by **the supervising process**, after the copy has ended | only a process that outlives the run can know how it ended |
-| a refusal withholds the manifest of its own call; a refusal that step code caught is said again at the end of the run | **a refusal withholds every manifest of the process**, and every later `Features` of the process is refused. A refusal that step code caught ends `run()` with exit status 101 and no closing line | one record for the process. cargo runs each test target as its own process, so two targets never share it |
+| a refusal that a step raised from a registry of its own, and caught, leaves the manifest placed on a red run (Node, Deno, vitest without the reporter). A refusal that step code caught is said again at the end of the run; one case of its own (`caught-refusal-green`: Node, Deno, vitest) ends green with no line | **that refusal withholds the manifest**; the run is red. A refusal that step code caught is said again at the end of `run()` when no trial failed. Every later `Features` of the process is refused | one record for the process. `run()` never returns, so a process has one manifest; cargo runs each test target as its own process, so two targets never share a record |
 | no `--list` flag of its own | **`--list` of a target with a named refusal (`all-unmet` apart) prints the refusal and ends with exit status 101**, so cargo-nextest cannot list such a target | a list of tests that will not run as listed is not a clean answer |
 | a faulty definer is refused before the folder's names are compared | **the folder's names are compared first**: `duplicate-feature-name` and `duplicate-test-name` come before any definer runs, and are then the only test of the folder | the names need only the files; neither order is fixed by a shared rule |
 | `need(name, explanation, check)` passed in `needs`; a check that answers anything but `true` or `false` is refused at run time (`undecided-need`); `everyNeedMet` takes only `true` (`malformed-needs`) | **`.need(name, explanation, check)` with `check: Fn() -> bool`**, and `.every_need_met()` with no argument: any other answer does not compile. `undecided-need` is left for a check that panics; `malformed-needs` cannot occur | the compiler does the refusing |

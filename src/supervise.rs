@@ -307,26 +307,46 @@ fn path_from(bytes: &[u8]) -> PathBuf {
 
 /// The line for a manifest that was not written or placed (D166): the
 /// sibling's name and words. Working choice, not a ruling (map question 11):
-/// part A2 gives the name to the sibling only.
-pub(crate) fn say_fault(manifest: &str, fault: &Fault) {
-    match fault {
-        Fault::Foreign(path) => say(
-            RefusalName::ForeignPendingFile,
-            &Place::File(crate::place_path(path)),
-            FOREIGN_PENDING,
-        ),
-        Fault::Io(reason) => {
-            let reason = reason.lines().next().unwrap_or("");
-            say(
-                RefusalName::ManifestPlacingFailed,
-                &Place::File(manifest.to_string()),
-                &format!(
-                    "the manifest could not be placed when the process ended: {reason}. The run is red. \
-                     Make the manifest's path one this process can write, a file in a folder that exists, and run again."
-                ),
-            );
+/// part A2 gives the name to the sibling only. `manifest` is the manifest's
+/// place, and `cwd` the folder places are seen from: the one the run built its
+/// trials in.
+pub(crate) fn say_fault(cwd: &Path, manifest: &str, fault: &Fault) {
+    let (name, place, message) = fault_line(cwd, manifest, fault);
+    say(name, &place, &message);
+}
+
+fn fault_line(cwd: &Path, manifest: &str, fault: &Fault) -> (RefusalName, Place, String) {
+    let first = |reason: &str| reason.lines().next().unwrap_or("").to_string();
+    let (name, message) = match fault {
+        Fault::Foreign(path) => {
+            return (
+                RefusalName::ForeignPendingFile,
+                Place::File(crate::place_path_from(cwd, path)),
+                FOREIGN_PENDING.to_string(),
+            )
         }
-    }
+        Fault::Io(reason) => (
+            RefusalName::ManifestPlacingFailed,
+            format!(
+                "the manifest could not be placed when the process ended: {}. The run is red. \
+                 Make the manifest's path one this process can write, a file in a folder that exists, and run again.",
+                first(reason)
+            ),
+        ),
+        // The sibling has no words of its own for this case (its removal fails
+        // as its placing does). DECIDED BY THE BUILDER OF THE RE-SPIN, for
+        // review: these words, under the name the case had; the run stays red,
+        // decided by its task and a question for the owner.
+        Fault::PendingLeft(reason) => (
+            RefusalName::ManifestPlacingFailed,
+            format!(
+                "the manifest was placed, and its pending file could not be removed: {}. The run is red. \
+                 Remove that file, make sure this process can remove files in its folder, and run again.",
+                first(reason)
+            ),
+        ),
+    };
+    (name, Place::File(manifest.to_string()), message)
 }
 
 /// The sibling's words, byte for byte.
@@ -719,8 +739,9 @@ fn make_the_file(exe: &Path) -> Result<(File, PathBuf, String), String> {
     if waiting(&real_temp, &binary, &kin).map_err(fault)? >= MOST_WAITING {
         return Err(format!(
             "{MOST_WAITING} runs of this binary with these arguments are waiting for their copy to \
-             take its file in {}, so the code before the run removes the variable {RUN_VAR} and \
-             each copy starts another",
+             take its file in {}. Either the code before the run removes the variable {RUN_VAR}, so \
+             that each copy starts another: stop removing it. Or that many runs of this binary were \
+             started at once: start fewer at once",
             temp.display()
         ));
     }
@@ -794,7 +815,8 @@ pub(crate) fn supervise() -> ! {
     if verdict.place {
         if let Some(written) = &report.written {
             if let Err(fault) = placing::place(&written.real, &written.text, &run_id) {
-                say_fault(report.owed.as_deref().unwrap_or(""), &fault);
+                let cwd = crate::lexical_absolute(Path::new("."));
+                say_fault(&cwd, report.owed.as_deref().unwrap_or(""), &fault);
                 verdict.code = RED;
             }
         }

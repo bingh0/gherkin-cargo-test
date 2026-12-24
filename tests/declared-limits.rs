@@ -37,6 +37,9 @@ const NOTHING: &str = "nothing happens";
 const OUTLIVES: &str = "a step starts a thread that outlives the run";
 const PANICS: &str = "a step starts a thread that panics and does not join it";
 const CATCHES: &str = "a step defines a loose pattern and catches the refusal";
+const FAILS: &str = "a step fails";
+const CATCHES_ANOTHER: &str = "a step defines another loose pattern and catches the refusal";
+const OWN_RUN_FAILS: &str = "a step runs a failing run of its own";
 
 /// The step code of a case: only the sentences its feature file holds, since
 /// the runner refuses a definition that no scenario uses.
@@ -71,6 +74,21 @@ fn steps(reg: &mut StepRegistry<World>) {
             }
         });
     }
+    if text.contains(FAILS) {
+        reg.define_exact(FAILS, |_, _, _| panic!("a step that fails"));
+    }
+    if text.contains(OWN_RUN_FAILS) {
+        reg.define_exact(OWN_RUN_FAILS, |_, _, _| a_failing_run_of_its_own());
+    }
+    if text.contains(CATCHES_ANOTHER) {
+        reg.define_exact(CATCHES_ANOTHER, |_, _, _| {
+            let caught = catch_unwind(|| {
+                let mut own: StepRegistry<World> = StepRegistry::new();
+                own.define("another part of a sentence", |_, _, _| {});
+            });
+            assert!(caught.is_err(), "the loose pattern is refused");
+        });
+    }
     // A refusal raised by a registry that the step makes, and caught there.
     if text.contains(CATCHES) {
         reg.define_exact(CATCHES, |_, _, _| {
@@ -81,6 +99,33 @@ fn steps(reg: &mut StepRegistry<World>) {
             assert!(caught.is_err(), "the loose pattern is refused");
         });
     }
+}
+
+/// A `run_with` over a folder of its own whose one scenario fails, on purpose,
+/// as a proof of a helper does.
+fn a_failing_run_of_its_own() {
+    let args = Arguments::from_iter(["t", "--test-threads=1"]);
+    let report = Features::new("inner")
+        .feature("inner", |r: &mut StepRegistry<World>| {
+            r.define_exact("it is wrong", |_, _, _| panic!("wrong on purpose"));
+        })
+        .run_with(&args);
+    assert!(report.conclusion.has_failed(), "the inner scenario fails");
+}
+
+/// The code before the run raises a refusal and catches it.
+fn catch_before_the_run() {
+    let caught = catch_unwind(|| {
+        let mut own: StepRegistry<World> = StepRegistry::new();
+        own.define("a part of a sentence", |_, _, _| {});
+    });
+    assert!(caught.is_err(), "the loose pattern is refused");
+}
+
+/// `main` moves by a relative path before `run()`.
+fn moves_then_runs() -> ! {
+    std::env::set_current_dir("sub").expect("change the folder");
+    Features::new("features").feature("limits", steps).run()
 }
 
 fn loose(reg: &mut StepRegistry<World>) {
@@ -131,6 +176,16 @@ fn child(case: &str) -> ! {
             );
             exit(0)
         }
+        "caught-before-run" => {
+            catch_before_the_run();
+            features().run()
+        }
+        "own-run-fails-before-run" => {
+            a_failing_run_of_its_own();
+            catch_before_the_run();
+            features().run()
+        }
+        "moves-then-runs" => moves_then_runs(),
         "main-catches" => {
             let caught = catch_unwind(|| {
                 Features::new("features").feature("limits", loose).run();
@@ -192,11 +247,15 @@ impl Drop for Ran {
     }
 }
 
+/// The project's folder of the case `name`.
+fn folder_of(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("gct-declared-limits-{}-{name}", std::process::id()))
+}
+
 /// Run the child `mode` over one feature file with these scenario lines, as
 /// cargo would run a project's test target.
 fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
-    let dir =
-        std::env::temp_dir().join(format!("gct-declared-limits-{}-{name}", std::process::id()));
+    let dir = folder_of(name);
     let _ = fs::remove_dir_all(&dir);
     evidence::folder(&dir);
     fs::create_dir_all(dir.join("features")).expect("make the project");
@@ -205,6 +264,28 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
         format!("Feature: Limits\n{scenarios}"),
     )
     .expect("write the feature");
+    // The folder of `a_failing_run_of_its_own`.
+    fs::create_dir(dir.join("inner")).expect("make the inner folder");
+    fs::write(
+        dir.join("inner/inner.feature"),
+        "Feature: Inner\n  Scenario: wrong\n    Then it is wrong\n",
+    )
+    .expect("write the inner feature");
+    // Where `moves-then-runs` ends up: `sub` from the first process, `sub/sub`
+    // from the copy.
+    if mode == "moves-then-runs" {
+        for (folder, title) in [
+            ("sub/features", "one move"),
+            ("sub/sub/features", "two moves"),
+        ] {
+            fs::create_dir_all(dir.join(folder)).expect("make the folder");
+            fs::write(
+                dir.join(folder).join("limits.feature"),
+                format!("Feature: Limits\n  Scenario: {title}\n    Then {NOTHING}\n"),
+            )
+            .expect("write the feature");
+        }
+    }
     let mut cmd = Command::new(std::env::current_exe().expect("own path"));
     // Nothing inherited that changes what a run does or prints.
     for (k, _) in std::env::vars_os() {
@@ -405,26 +486,124 @@ fn tests_the_caller_runs_are_green_over_a_refusal_that_a_step_caught() {
     assert!(ran.stdout.contains("test result: ok. "), "{}", ran.stdout);
 }
 
-/// README, "Known limits", Refusals: the same under `run()` is red, after
-/// "test result: ok", and no line of the runner says why.
-fn run_is_red_with_no_closing_line_over_a_refusal_that_a_step_caught() {
+/// The refusal that the step of `CATCHES` and the case `caught-before-run`
+/// raise, as a line of the runner's own says it, without the prefix and the
+/// place.
+const CAUGHT: &str = "error[whole-sentence]: the pattern a part of a sentence is not written";
+
+/// The lines of the runner's own that carry the refusal.
+fn said_refusals(ran: &Ran) -> Vec<String> {
+    let mut said = ran.said();
+    said.retain(|l| l.contains(CAUGHT));
+    said
+}
+
+/// The same under `run()` is red, after "test result: ok", and the refusal is
+/// said at the end, once, though two scenarios raised and caught it.
+fn run_says_a_refusal_that_a_step_caught_at_the_end() {
+    let scenarios = format!(
+        "{}{}",
+        scenario("a registry in a step", CATCHES),
+        scenario("the same again", CATCHES)
+    );
+    for args in [&[][..], &["the same again"][..]] {
+        let ran = run("run-caught", "run", &scenarios, args);
+        ran.ends(101);
+        assert!(ran.stdout.contains("test result: ok. "), "{}", ran.stdout);
+        let said = ran.said();
+        assert_eq!(said.len(), 1, "one line of the runner:\n{}", ran.all());
+        assert_eq!(said_refusals(&ran), said, "{}", ran.all());
+    }
+}
+
+/// Where a trial failed the run already ends with a named failure, and the
+/// refusal is not said again: it stands in the output of the step's own panic,
+/// or in the failing trial's message.
+fn a_run_with_a_failed_trial_adds_no_line_for_a_caught_refusal() {
+    let scenarios = format!(
+        "{}{}",
+        scenario("a registry in a step", CATCHES),
+        scenario("one that fails", FAILS)
+    );
+    let ran = run("caught-and-failed", "run", &scenarios, &[]);
+    ran.ends(101);
+    assert!(
+        ran.stdout.contains("test result: FAILED. "),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(said_refusals(&ran), Vec::<String>::new(), "{}", ran.all());
+}
+
+/// A refusal caught by the code before `run()` is said too: no trial runs.
+fn run_says_a_refusal_that_was_caught_before_it() {
     let ran = run(
-        "run-caught",
-        "run",
-        &scenario(
-            "a registry in a step",
-            "a step defines a loose pattern and catches the refusal",
-        ),
+        "caught-before-run",
+        "caught-before-run",
+        &scenario("one", NOTHING),
         &[],
     );
+    ran.ends(101);
+    assert!(!ran.stdout.contains("running "), "{}", ran.stdout);
+    assert_eq!(ran.said().len(), 1, "{}", ran.all());
+    assert_eq!(said_refusals(&ran), ran.said(), "{}", ran.all());
+}
+
+/// Two refusals with different words are both said, in the order they were put
+/// on record.
+fn run_says_two_caught_refusals_in_their_order() {
+    let scenarios = format!(
+        "{}{}",
+        scenario("one", CATCHES),
+        scenario("two", CATCHES_ANOTHER)
+    );
+    let ran = run("two-caught", "run", &scenarios, &[]);
+    ran.ends(101);
+    let said = ran.said();
+    assert_eq!(said.len(), 2, "two lines of the runner:\n{}", ran.all());
+    assert!(said[0].contains(CAUGHT), "{}", ran.all());
     assert!(
-        ran.stderr.contains("error[whole-sentence]: "),
+        said[1].contains("the pattern another part of a sentence is not written"),
         "{}",
         ran.all()
     );
-    ran.ends(101);
-    assert!(ran.stdout.contains("test result: ok. "), "{}", ran.stdout);
-    assert_eq!(ran.said(), Vec::<String>::new(), "{}", ran.all());
+}
+
+/// A trial that failed in another run of the process does not hold the text:
+/// the refusal is said at the end.
+fn a_failed_trial_of_another_run_does_not_silence_the_refusal() {
+    let in_a_step = format!(
+        "{}{}",
+        scenario("a run of its own", OWN_RUN_FAILS),
+        scenario("a registry in a step", CATCHES)
+    );
+    for (name, mode, scenarios) in [
+        ("inner-step", "run", in_a_step),
+        (
+            "inner-main",
+            "own-run-fails-before-run",
+            scenario("one", NOTHING),
+        ),
+    ] {
+        let ran = run(name, mode, &scenarios, &[]);
+        ran.ends(101);
+        assert!(ran.all().contains("wrong on purpose"), "{}", ran.all());
+        assert_eq!(said_refusals(&ran).len(), 1, "{}", ran.all());
+    }
+}
+
+/// README, "Known limits", The manifest: a `main` that moves by a relative path
+/// before `run()` moves twice.
+fn a_relative_move_before_run_is_made_twice() {
+    let ran = run(
+        "moves",
+        "moves-then-runs",
+        &scenario("no move", NOTHING),
+        &[],
+    );
+    ran.ends(0);
+    assert!(ran.stdout.contains("Limits :: two moves"), "{}", ran.all());
+    assert!(!ran.stdout.contains("Limits :: one move"), "{}", ran.all());
 }
 
 /// README, "What the JavaScript runner has alone": the regex engine has no
@@ -485,7 +664,7 @@ fn main() {
         child(&case);
     }
     evidence::on_panic();
-    let cases: [(&str, fn()); 10] = [
+    let cases: [(&str, fn()); 15] = [
         (
             "a thread still running at the end is not seen",
             a_thread_still_running_at_the_end_is_not_seen,
@@ -515,8 +694,28 @@ fn main() {
             tests_the_caller_runs_are_green_over_a_refusal_that_a_step_caught,
         ),
         (
-            "run is red with no closing line over a refusal that a step caught",
-            run_is_red_with_no_closing_line_over_a_refusal_that_a_step_caught,
+            "run says a refusal that a step caught at the end",
+            run_says_a_refusal_that_a_step_caught_at_the_end,
+        ),
+        (
+            "a run with a failed trial adds no line for a caught refusal",
+            a_run_with_a_failed_trial_adds_no_line_for_a_caught_refusal,
+        ),
+        (
+            "run says a refusal that was caught before it",
+            run_says_a_refusal_that_was_caught_before_it,
+        ),
+        (
+            "run says two caught refusals in their order",
+            run_says_two_caught_refusals_in_their_order,
+        ),
+        (
+            "a failed trial of another run does not silence the refusal",
+            a_failed_trial_of_another_run_does_not_silence_the_refusal,
+        ),
+        (
+            "a relative move before run is made twice",
+            a_relative_move_before_run_is_made_twice,
         ),
         (
             "an unknown flag is an invalid pattern with no name",

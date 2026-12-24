@@ -41,12 +41,26 @@ fn red_steps(reg: &mut StepRegistry<World>) {
 /// Names the case and the manifest's path to the child: `<case>\n<path>`.
 const CHILD_VAR: &str = "GCT_MANIFEST_PROOF_CHILD";
 
+/// The case and the manifest's path, in a child.
+fn child_value() -> Option<(String, String)> {
+    let value = std::env::var(CHILD_VAR).ok()?;
+    let (case, manifest) = value.split_once('\n').expect("case and manifest");
+    Some((case.to_string(), manifest.to_string()))
+}
+
+fn move_from_a_definer() {
+    let elsewhere = Path::new("target")
+        .join("manifest-proof")
+        .join("elsewhere-definer");
+    std::env::set_current_dir(elsewhere).expect("change the folder");
+}
+
 /// The child: the case's runner, run as a project's test target runs it.
 fn child_mode() {
-    let Ok(value) = std::env::var(CHILD_VAR) else {
+    let Some((case, manifest)) = child_value() else {
         return;
     };
-    let (case, manifest) = value.split_once('\n').expect("case and manifest");
+    let (case, manifest) = (case.as_str(), manifest.as_str());
     let mixed = |dir: &Path| {
         Features::new(dir)
             .feature("mixed", mixed_steps)
@@ -76,6 +90,58 @@ fn child_mode() {
                 });
             })
         }
+        // Both paths relative, and a step that moves to a folder of the proof.
+        "moved-relative" => Features::new(out.join("features-moved-relative")).feature(
+            "moved",
+            |reg: &mut StepRegistry<World>| {
+                reg.define_exact("a bound step", |_, _, _| {});
+                reg.define_exact("a step that changes the working folder", |_, _, _| {
+                    let elsewhere = Path::new("target").join("manifest-proof").join("elsewhere");
+                    std::env::set_current_dir(elsewhere).expect("change the folder")
+                });
+            },
+        ),
+        // A step that moves, and then finds a foreign file under the pending
+        // name of the manifest, given by a relative path.
+        "moved-foreign" => Features::new(out.join("features-moved-relative")).feature(
+            "moved",
+            |reg: &mut StepRegistry<World>| {
+                reg.define_exact("a bound step", |_, _, _| {});
+                reg.define_exact("a step that changes the working folder", |_, _, _| {
+                    let (_, manifest) = child_value().expect("the child's value");
+                    let pending = std::env::current_dir()
+                        .expect("cwd")
+                        .join(format!("{manifest}.pending"));
+                    let elsewhere = Path::new("target").join("manifest-proof").join("elsewhere");
+                    std::env::set_current_dir(elsewhere).expect("change the folder");
+                    fs::write(pending, "not the runner's").expect("write the foreign file");
+                });
+            },
+        ),
+        // A definer that moves, before the runner has read its feature file or
+        // the next one.
+        "definer-moves" => Features::new(out.join("features-definer"))
+            .feature("a", |reg: &mut StepRegistry<World>| {
+                move_from_a_definer();
+                reg.define_exact("a bound step", |_, _, _| {});
+            })
+            .feature("b", |reg: &mut StepRegistry<World>| {
+                reg.define_exact("a bound step", |_, _, _| {});
+            }),
+        // The same with every scenario unmet and one file that is refused.
+        // The folder by a relative path, or by an absolute one.
+        "definer-moves-unmet" | "definer-moves-absolute" => {
+            let mut dir = out.join("features-definer-unmet");
+            if case == "definer-moves-absolute" {
+                dir = std::env::current_dir().expect("cwd").join(dir);
+            }
+            Features::new(dir)
+                .need("absent", "no host has it", || false)
+                .feature("a", |reg: &mut StepRegistry<World>| {
+                    move_from_a_definer();
+                    reg.define_exact("a bound step", |_, _, _| {});
+                })
+        }
         "red" => Features::new("tests/fixtures/manifestfail").feature("red", red_steps),
         "stale-todo" => Features::new(fixture)
             .feature("mixed", |reg: &mut StepRegistry<World>| {
@@ -95,6 +161,8 @@ struct Ran {
     code: Option<i32>,
     num_passed: usize,
     num_failed: usize,
+    stdout: String,
+    stderr: String,
 }
 
 /// Run a case as a child process and read the harness's result line.
@@ -140,10 +208,13 @@ fn run(case: &str, manifest: &Path, args: &[&str], env: &[(&str, &str)]) -> Ran 
                 )
             })
     };
+    let (num_passed, num_failed) = (count(" passed"), count(" failed"));
     Ran {
         code: out.status.code(),
-        num_passed: count(" passed"),
-        num_failed: count(" failed"),
+        num_passed,
+        num_failed,
+        stdout: text,
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     }
 }
 
@@ -310,6 +381,162 @@ fn main() {
             "a step that changes the working folder changes no row",
             c.code == Some(0) && got == expected,
             format!("code={:?} got:\n{got}\nexpected:\n{expected}", c.code),
+        );
+    }
+
+    // The same with the feature folder and the manifest given by relative
+    // paths: both are resolved once, when the run builds its trials. The step
+    // moves to a folder that holds folders of the same names, so that a path
+    // resolved late would land there.
+    {
+        fs::create_dir_all(out("features-moved-relative")).expect("create the features' folder");
+        fs::write(
+            out("features-moved-relative").join("moved.feature"),
+            "Feature: moved\n  Scenario: before\n    Given a bound step\n  Scenario: the move\n    \
+             Given a step that changes the working folder\n  Scenario: then\n    Given a bound step\n",
+        )
+        .expect("write moved.feature");
+        let elsewhere = out("elsewhere");
+        let _ = fs::remove_dir_all(&elsewhere);
+        let shadow = elsewhere.join("target").join("manifest-proof");
+        fs::create_dir_all(&shadow).expect("create the folder the step moves to");
+        let m = out("moved-relative.ndjson");
+        fs::write(&m, "{\"run-manifest\":1}\n").expect("write the older manifest");
+        let c = run("moved-relative", &m, &[], &[]);
+        let row = |title: &str| {
+            format!(
+                "{{\"file\":\"features-moved-relative/moved.feature\",\"title\":\"{title}\",\"status\":\"passed\"}}\n"
+            )
+        };
+        let expected = format!(
+            "{{\"run-manifest\":1}}\n{}{}{}",
+            row("before"),
+            row("the move"),
+            row("then")
+        );
+        let got = fs::read_to_string(&m).unwrap_or_else(|e| format!("<unreadable: {e}>"));
+        let strays = fs::read_dir(&shadow).expect("the folder moved to").count();
+        check(
+            &mut failures,
+            "relative paths are resolved once, before a step changes the working folder",
+            c.code == Some(0) && got == expected && strays == 0,
+            format!(
+                "code={:?} files in the new folder={strays} got:\n{got}\nexpected:\n{expected}",
+                c.code
+            ),
+        );
+        // A message after the change names the manifest as it was given.
+        let nowhere = "target/manifest-proof/no-such-folder/m.ndjson";
+        let c = run("moved-relative", Path::new(nowhere), &[], &[]);
+        check(
+            &mut failures,
+            "a message after the change names the manifest as given",
+            c.code == Some(101)
+                && c.stderr.contains(&format!(
+                    "gherkin-cargo-test: {nowhere}: error[manifest-placing-failed]: "
+                )),
+            format!("code={:?} said:\n{}", c.code, c.stderr),
+        );
+    }
+
+    // A foreign pending file that appears after a step moved is named from the
+    // folder of the build.
+    {
+        let relative = "target/manifest-proof/moved-foreign.ndjson";
+        let _ = fs::remove_file(format!("{relative}.pending"));
+        let c = run("moved-foreign", Path::new(relative), &[], &[]);
+        check(
+            &mut failures,
+            "a foreign file found after a step moved is named from the run's folder",
+            c.code == Some(101)
+                && c.stderr.contains(&format!(
+                    "gherkin-cargo-test: {relative}.pending: error[foreign-pending-file]: "
+                )),
+            format!("code={:?} said:\n{}", c.code, c.stderr),
+        );
+        let _ = fs::remove_file(format!("{relative}.pending"));
+    }
+
+    // A definer that changes the working folder changes no file that is read:
+    // the folder it moves to holds a file of the same name with another
+    // scenario.
+    {
+        let feature = |dir: &Path, name: &str, body: &str| {
+            fs::create_dir_all(dir).expect("create the features' folder");
+            fs::write(dir.join(name), body).expect("write the feature");
+        };
+        let one = |feature: &str, title: &str| {
+            format!("Feature: {feature}\n  Scenario: {title}\n    Given a bound step\n")
+        };
+        let elsewhere = out("elsewhere-definer");
+        let _ = fs::remove_dir_all(&elsewhere);
+        let shadow = elsewhere.join("target").join("manifest-proof");
+        let real = out("features-definer");
+        feature(&real, "a.feature", &one("a", "first"));
+        feature(&real, "b.feature", &one("b", "second"));
+        feature(
+            &shadow.join("features-definer"),
+            "b.feature",
+            &one("b", "of another folder"),
+        );
+        let m = out("definer-moves.ndjson");
+        let _ = fs::remove_file(&m);
+        let c = run("definer-moves", &m, &[], &[]);
+        let row = |file: &str, title: &str| {
+            format!(
+                "{{\"file\":\"features-definer/{file}\",\"title\":\"{title}\",\"status\":\"passed\"}}\n"
+            )
+        };
+        let expected = format!(
+            "{{\"run-manifest\":1}}\n{}{}",
+            row("a.feature", "first"),
+            row("b.feature", "second")
+        );
+        let got = fs::read_to_string(&m).unwrap_or_else(|e| format!("<unreadable: {e}>"));
+        check(
+            &mut failures,
+            "a definer that changes the working folder changes no file that is read",
+            c.code == Some(0) && got == expected,
+            format!(
+                "code={:?} got:\n{got}\nexpected:\n{expected}\nsaid:\n{}",
+                c.code, c.stderr
+            ),
+        );
+
+        // The files are read once more for the verdict on unmet needs.
+        let real = out("features-definer-unmet");
+        feature(
+            &real,
+            "a.feature",
+            "Feature: a\n  @needs:absent\n  Scenario: first\n    Given a bound step\n",
+        );
+        // Refused after it is parsed, so only the second reading tells.
+        feature(
+            &real,
+            "b.feature",
+            "Feature: b\n  @needs-absent\n  Scenario: second\n    Given a bound step\n",
+        );
+        let m = out("definer-moves-unmet.ndjson");
+        let c = run("definer-moves-unmet", &m, &[], &[]);
+        check(
+            &mut failures,
+            "a refused file is still seen as refused after a definer moved",
+            c.code == Some(101)
+                && c.stdout.contains("error[near-miss-need-tag]")
+                && !c.stdout.contains("error[all-unmet]"),
+            format!("code={:?} said:\n{}{}", c.code, c.stdout, c.stderr),
+        );
+
+        // A place is named from the folder of the build.
+        let c = run("definer-moves-absolute", &m, &[], &[]);
+        check(
+            &mut failures,
+            "a place is named from the run's folder after a definer moved",
+            c.code == Some(101)
+                && c.stdout.contains(
+                    "\ntarget/manifest-proof/features-definer-unmet/b.feature:2: error[near-miss-need-tag]",
+                ),
+            format!("code={:?} said:\n{}{}", c.code, c.stdout, c.stderr),
         );
     }
 

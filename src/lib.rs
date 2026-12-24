@@ -1927,9 +1927,14 @@ struct ManifestState {
 /// nextest's one-test-per-process model — is refused at build time instead
 /// (see `Features::build_trials`).
 struct ManifestRecorder {
+    /// The manifest's path, made absolute when the recorder was made: a step
+    /// can change the working folder.
     path: PathBuf,
-    /// The working folder the recorder was made in. The rows are written from
-    /// it, not from the one of their moment: a step can change that.
+    /// The manifest as a message names it.
+    place: String,
+    /// The working folder the recorder was made in: the moment the run builds
+    /// its trials. Both paths, the rows' and the manifest's, are resolved from
+    /// it.
     cwd: PathBuf,
     /// The manifest file's own directory (`absolute_beside`) — every row's
     /// `file` is recorded relative to here.
@@ -1970,7 +1975,8 @@ fn lexical_absolute(p: &Path) -> PathBuf {
 /// folder stays as given, a link in it too. A relative path, and one that is
 /// in `cwd` as written, touches no file system.
 fn absolute_beside(cwd: &Path, p: &Path) -> PathBuf {
-    let abs = lexical_absolute(p);
+    // A relative path is one from `cwd`, whatever the working folder is by now.
+    let abs = lexical_absolute(&cwd.join(p));
     if !p.is_absolute() || abs.starts_with(cwd) {
         return abs;
     }
@@ -2022,8 +2028,12 @@ fn relative_to(base: &Path, target: &Path) -> PathBuf {
 /// directory (cargo runs a test target in its package folder), `/` on every
 /// operating system; the file as resolved when it is on another root.
 fn place_path(p: &Path) -> String {
-    let cwd = lexical_absolute(Path::new("."));
-    place_text_of(&relative_to(&cwd, &absolute_beside(&cwd, p)))
+    place_path_from(&lexical_absolute(Path::new(".")), p)
+}
+
+/// `place_path` as seen from the folder `cwd`.
+fn place_path_from(cwd: &Path, p: &Path) -> String {
+    place_text_of(&relative_to(cwd, &absolute_beside(cwd, p)))
 }
 
 /// The text of a place path already made relative where it could be.
@@ -2055,7 +2065,8 @@ impl ManifestRecorder {
             .map(Path::to_path_buf)
             .unwrap_or_default();
         Arc::new(Self {
-            path,
+            place: place_path_from(&cwd, &path),
+            path: lexical_absolute(&path),
             cwd,
             base,
             state: Mutex::new(ManifestState {
@@ -2512,7 +2523,7 @@ fn no_runnable_scenario(dir: &Path, trials: &[Planned]) -> Option<String> {
 }
 
 fn feature_trials<W: Default + 'static>(
-    path: &Path,
+    source: &Source,
     reg: StepRegistry<W>,
     base: &str,
     wip: Wip,
@@ -2520,8 +2531,9 @@ fn feature_trials<W: Default + 'static>(
     watch: Watch,
     host: &needs::Host,
 ) -> Vec<Planned> {
+    let path = source.path;
     let file = path.display().to_string();
-    let bytes = match fs::read(path) {
+    let bytes = match fs::read(&source.read) {
         Ok(b) => b,
         Err(e) => {
             // The manifest's account cannot be complete without this
@@ -2539,7 +2551,7 @@ fn feature_trials<W: Default + 'static>(
     // manifest and an older one stays: D21, D152), and leaves the other files
     // running. Narrowest reading for Rust of D61 (one refusal per run); map
     // question 10.
-    let shown = place_path(path);
+    let shown = source.shown.clone();
     let text = match characters::decode(&bytes) {
         Ok(t) => t,
         Err(bad) => {
@@ -2865,8 +2877,18 @@ fn feature_trials<W: Default + 'static>(
     trials
 }
 
-type EntryBuilder =
-    Box<dyn FnOnce(&Path, Wip, Option<Arc<ManifestRecorder>>, Watch, &needs::Host) -> Vec<Planned>>;
+/// One feature file: as the runner found it, which is what a message names, its
+/// place text, and where it is read. All three are taken from the folder of the
+/// build, so a definer that changes the working folder changes none of them.
+struct Source<'a> {
+    path: &'a Path,
+    shown: String,
+    read: PathBuf,
+}
+
+type EntryBuilder = Box<
+    dyn FnOnce(&Source, Wip, Option<Arc<ManifestRecorder>>, Watch, &needs::Host) -> Vec<Planned>,
+>;
 
 /// Discover and run every *.feature in a directory, each against its OWN
 /// scoped registry and typed World. Guards registered alongside the scenarios:
@@ -2974,7 +2996,7 @@ impl Features {
         let base_owned = base.to_string();
         self.entries.push((
             base.to_string(),
-            Box::new(move |path, wip, recorder, watch, host| {
+            Box::new(move |source, wip, recorder, watch, host| {
                 let mut reg = StepRegistry::new();
                 // The frame's boundary: a refusal raised while the definer
                 // ran stops the test target here, before any trial is built,
@@ -2989,7 +3011,7 @@ impl Features {
                 if let Err(panic) = outcome {
                     std::panic::resume_unwind(panic);
                 }
-                feature_trials(path, reg, &base_owned, wip, recorder, watch, host)
+                feature_trials(source, reg, &base_owned, wip, recorder, watch, host)
             }),
         ));
         self
@@ -3175,6 +3197,9 @@ impl Features {
         // caught it, outside any definer) stops this run too.
         refusal::stop_if_recorded_since(0);
         let mut trials = Vec::new();
+        // The folder a relative feature folder is one of, taken once: a definer
+        // can change the working folder, and the files are read after it.
+        let cwd = lexical_absolute(Path::new("."));
         let mut files: Vec<PathBuf> = match fs::read_dir(&self.dir) {
             Ok(rd) => rd
                 .filter_map(|e| e.ok().map(|e| e.path()))
@@ -3392,14 +3417,25 @@ impl Features {
             } else {
                 Wip::No
             };
+            // Read and placed from the folder of the build; other messages keep
+            // `path` as given.
+            let source = Source {
+                path,
+                shown: place_path_from(&cwd, path),
+                read: cwd.join(path),
+            };
             match entry_map.remove(base) {
-                Some(builder) => {
-                    trials.extend(builder(path, wip, recorder.clone(), watch.clone(), &host))
-                }
+                Some(builder) => trials.extend(builder(
+                    &source,
+                    wip,
+                    recorder.clone(),
+                    watch.clone(),
+                    &host,
+                )),
                 // No definer: run against an empty registry — every scenario is
                 // unbound (ignored) and the binding guard fails unless wip.
                 None => trials.extend(feature_trials::<()>(
-                    path,
+                    &source,
                     StepRegistry::new(),
                     base,
                     wip,
@@ -3416,7 +3452,10 @@ impl Features {
         // Not claimed beside a file that gave no scenarios (unreadable, or
         // refused): what it holds is not known, and it is red by itself.
         let every_file_gave = || {
-            readable.len() == files.len() && !files.iter().any(|p| is_refused_on_record(p, &host))
+            readable.len() == files.len()
+                && !files
+                    .iter()
+                    .any(|p| is_refused_on_record(&cwd.join(p), &host))
         };
         if let Some(text) = no_runnable_scenario(&self.dir, &trials).filter(|_| every_file_gave()) {
             if let Some(r) = &recorder {
@@ -3517,7 +3556,7 @@ impl Features {
         // A refusal on record already (raised by the code before the run, and
         // caught there): the run is red, and a copy would only say it again.
         if refusal::recorded() > 0 {
-            refusal::print_unshown();
+            refusal::say_at_the_end(false);
             std::process::exit(101);
         }
         supervise::supervise()
@@ -3526,7 +3565,6 @@ impl Features {
     /// The run itself, in the supervised copy.
     fn run_as_copy(self, copy: &'static supervise::Copy) -> ! {
         let args = Arguments::from_args();
-        let manifest = self.manifest.clone();
         // A refusal on record ends the run red, with libtest's code for a
         // failed run, and no unwinding leaves `run()`: a caller's
         // `catch_unwind` around it cannot turn the run green. The refusal was
@@ -3564,8 +3602,10 @@ impl Features {
             // of a folder or a feature file whose check trial this call did
             // not run (a selection left it out) is printed here, once each,
             // in the order they were put on record (the order of the files);
-            // it is the same text `run_with` put in the report.
-            refusal::print_unshown();
+            // it is the same text `run_with` put in the report. With no
+            // failed trial of THIS run the end names every refusal on record
+            // that no check trial showed, the ones that step code caught too.
+            refusal::say_at_the_end(report.conclusion.has_failed());
             end_of_copy(copy, 101);
         }
         // The note about an empty selection stays after the record: with a
@@ -3588,9 +3628,9 @@ impl Features {
         // moves it in, if the copy then ends with the code it reports here
         // (working assumption 3 of scope/0.13/FIVE-QUESTIONS.md, accepted by
         // the owner and not a ruling).
-        if let (Some(path), Some(text)) = (manifest, recorder.and_then(|r| r.account())) {
-            if let Err(fault) = copy.write_pending(&path, &text) {
-                supervise::say_fault(&place_path(&path), &fault);
+        if let Some(r) = recorder {
+            if let Some(Err(fault)) = r.account().map(|text| copy.write_pending(&r.path, &text)) {
+                supervise::say_fault(&r.cwd, &r.place, &fault);
                 code = 101;
             }
         }
@@ -3991,7 +4031,11 @@ mod characters_unit {
             panic!("no need is declared, so nothing is asked");
         };
         let trials = feature_trials::<()>(
-            &file,
+            &Source {
+                path: &file,
+                shown: place_path(&file),
+                read: file.clone(),
+            },
             StepRegistry::new(),
             "c",
             Wip::No,

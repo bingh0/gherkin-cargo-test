@@ -287,13 +287,37 @@ impl Proof {
     /// The common Thens of a refusal that stops the target: exit 101, the
     /// refusal printed once, no trial started.
     fn stopped(&mut self, case: &str, out: &Out) {
-        self.expect(case, "exits 101", out.code == Some(101), out);
         self.expect(
             case,
             "prints the refusal once",
             out.all().matches("error[whole-sentence]").count() == 1,
             out,
         );
+        self.stopped_with_no_trial(case, out);
+    }
+
+    /// `stopped`, for a refusal that the code caught: printed where it was
+    /// raised, and said once more at the end.
+    fn stopped_and_caught(&mut self, case: &str, out: &Out) {
+        self.said_at_the_end(case, out);
+        self.stopped_with_no_trial(case, out);
+    }
+
+    /// A caught refusal with no failed trial: the panic hook's print, and the
+    /// same text once under the runner's prefix.
+    fn said_at_the_end(&mut self, case: &str, out: &Out) {
+        let all = out.all();
+        let lines: Vec<&str> = all
+            .lines()
+            .filter(|l| l.contains("error[whole-sentence]"))
+            .collect();
+        let said =
+            lines.len() == 2 && lines[1].strip_prefix("gherkin-cargo-test: ") == Some(lines[0]);
+        self.expect(case, "says the caught refusal at the end", said, out);
+    }
+
+    fn stopped_with_no_trial(&mut self, case: &str, out: &Out) {
+        self.expect(case, "exits 101", out.code == Some(101), out);
         self.expect(
             case,
             "starts no trial",
@@ -473,12 +497,7 @@ fn main() {
                 out.stdout.contains("test result: ok."),
                 &out,
             );
-            p.expect(
-                case,
-                "prints the refusal once",
-                out.all().matches("error[whole-sentence]").count() == 1,
-                &out,
-            );
+            p.said_at_the_end(case, &out);
         }
         p.expect(
             case,
@@ -500,7 +519,8 @@ fn main() {
     }
 
     let out = child("before-run", &counter);
-    p.stopped("before-run (caught outside any definer)", &out);
+    let case = "before-run (caught outside any definer)";
+    p.stopped_and_caught(case, &out);
     p.expect(
         "before-run",
         "names the line outside the definer",

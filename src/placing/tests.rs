@@ -22,6 +22,19 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Date a file's last change this many seconds ago; a negative number dates
+/// it ahead of the clock. A leftover's age is staged, never waited for.
+fn dated(path: &Path, secs_ago: i64) {
+    let span = Duration::from_secs(secs_ago.unsigned_abs());
+    let now = std::time::SystemTime::now();
+    let at = if secs_ago < 0 { now + span } else { now - span };
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(at).unwrap();
+}
+
+/// Past the age at which a leftover is cleared.
+const OLD: i64 = 3600;
+
 // --- A file in use ---------------------------------------------------------------
 //
 // Windows refuses a call on a file that another process has open without
@@ -111,6 +124,7 @@ fn a_leftover_that_is_in_use_is_left_to_a_later_run() {
     let real = dir.join("m.ndjson");
     let left = transient_path(&real, OTHER);
     fs::write(&left, pending_text(MANIFEST, OTHER)).unwrap();
+    dated(&left, OLD);
     let held = Held::from_reading(&left);
     write_pending(&real, MANIFEST, ID).unwrap();
     assert!(left.exists());
@@ -137,6 +151,9 @@ fn a_file_a_live_run_is_writing_is_left_to_it() {
     let mut how = fs::OpenOptions::new();
     let mut file = how.write(true).create_new(true).open(&theirs).unwrap();
     file.write_all(TRANSIENT_HEAD).unwrap();
+    // Old, so that only its being in use keeps it.
+    let old = std::time::SystemTime::now() - Duration::from_secs(OLD.unsigned_abs());
+    file.set_modified(old).unwrap();
     clear_leftovers(&real).unwrap();
     assert!(theirs.exists());
     drop(file);
@@ -185,6 +202,31 @@ fn a_file_that_stays_in_use_is_a_fault_after_the_bound() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The manifest is in its place and only the run's own pending file cannot be
+/// removed: a fault of its own, naming the file. On Unix no state lets the
+/// rename succeed and that removal fail, so the removal is asked alone.
+#[test]
+fn a_pending_file_that_cannot_be_removed_is_a_fault_of_its_own() {
+    let dir = folder("pending-left");
+    let real = dir.join("m.ndjson");
+    write_pending(&real, MANIFEST, ID).unwrap();
+    let held = Held::from_removing(&pending_path(&real));
+    #[cfg(unix)]
+    let fault = {
+        STAGED.set(false);
+        remove_own_pending(&real, ID)
+    };
+    #[cfg(windows)]
+    let fault = place(&real, MANIFEST, ID);
+    drop(held);
+    let Err(Fault::PendingLeft(text)) = fault else {
+        panic!("{fault:?}");
+    };
+    assert!(text.starts_with("cannot remove "), "{text}");
+    assert!(text.contains("m.ndjson.pending: "), "{text}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// On Unix the same answer is a true fault: said at once, a leftover's too.
 #[cfg(unix)]
 #[test]
@@ -193,6 +235,7 @@ fn on_unix_a_denied_file_is_a_fault_at_once() {
     let real = dir.join("m.ndjson");
     let left = transient_path(&real, OTHER);
     fs::write(&left, "").unwrap();
+    dated(&left, OLD);
     let held = Held::from_reading(&left);
     STAGED.set(false);
     let mut asked = 0;
@@ -422,6 +465,10 @@ fn only_the_runners_own_transient_files_are_cleared() {
     ];
     for (path, text) in &keep {
         fs::write(path, text).unwrap();
+        dated(path, OLD);
+    }
+    for id in &ids {
+        dated(&at(id), OLD);
     }
     write_pending(&real, MANIFEST, ID).unwrap();
     for id in &ids {
@@ -431,6 +478,40 @@ fn only_the_runners_own_transient_files_are_cleared() {
         assert_eq!(fs::read_to_string(path).unwrap(), *text, "{path:?}");
     }
     assert_eq!(names(&dir).len(), keep.len() + 1);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A leftover is cleared only when it is old: a younger file may be the one
+/// another live run is about to rename. A date ahead of the clock is judged by
+/// its distance too, so a dead file never stays young for good.
+#[test]
+fn a_leftover_is_cleared_only_when_it_is_old() {
+    // The number itself: a staged date cannot come nearer to it than the run
+    // takes.
+    assert_eq!(LEFTOVER_AGE, Duration::from_secs(60));
+    let dir = folder("age");
+    let real = dir.join("m.ndjson");
+    // Seconds ago, and whether the file stays.
+    let table = [
+        (0, true),
+        (30, true),
+        (-30, true),
+        (55, true),
+        (-55, true),
+        (61, false),
+        (-120, false),
+        (OLD, false),
+    ];
+    let staged = table.map(|(secs_ago, stays)| {
+        let left = transient_path(&real, &new_run_id());
+        fs::write(&left, pending_text(MANIFEST, OTHER)).unwrap();
+        dated(&left, secs_ago);
+        (left, secs_ago, stays)
+    });
+    write_pending(&real, MANIFEST, ID).unwrap();
+    for (left, secs_ago, stays) in staged {
+        assert_eq!(left.exists(), stays, "dated {secs_ago} s ago");
+    }
     fs::remove_dir_all(&dir).unwrap();
 }
 

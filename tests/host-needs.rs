@@ -441,9 +441,15 @@ fn a_declaration_nobody_can_use_is_refused() {
 fn a_refused_declaration_that_the_project_catches_is_red() {
     let s = two("yes").need("sandbox", SANDBOX, "yes").say(&["caught"]);
     let ran = s.run(&[]);
+    // The panic hook's print where it was raised, and the runner's line at the
+    // end, for the code caught it and no trial ran.
     assert_eq!(
-        (ran.code, times(&ran, "error[duplicate-need]")),
-        (Some(101), 1),
+        (
+            ran.code,
+            times(&ran, "error[duplicate-need]"),
+            times(&ran, "gherkin-cargo-test: tests/needs/needs.rs:")
+        ),
+        (Some(101), 2, 1),
         "{}",
         ran.stderr
     );

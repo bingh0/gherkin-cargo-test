@@ -245,3 +245,18 @@ fn only_a_fresh_file_of_the_same_kind_is_a_waiting_run() {
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(counted, 1);
 }
+
+/// A placing that put the manifest in its place and could not remove the
+/// pending file does not say that the manifest was not placed.
+#[test]
+fn a_pending_file_left_behind_is_not_a_manifest_left_unplaced() {
+    let fault = Fault::PendingLeft("cannot remove features/m.ndjson.pending: denied".to_string());
+    let (name, place, message) = fault_line(Path::new("."), "features/m.ndjson", &fault);
+    assert_eq!(
+        refusal::frame_text(name, &place, &message),
+        "features/m.ndjson: error[manifest-placing-failed]: the manifest was placed, and its \
+         pending file could not be removed: cannot remove features/m.ndjson.pending: denied. The \
+         run is red. Remove that file, make sure this process can remove files in its folder, and \
+         run again."
+    );
+}

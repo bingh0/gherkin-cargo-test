@@ -212,7 +212,18 @@ fn a_copy_that_ends_with_another_code_than_it_said() {
         p.write(MANIFEST, OLDER);
         let mut cmd = p.command("manifest", &IN_ORDER);
         let ran = Ran::of(cmd.env("GCT_LAST_WORD", last).output().unwrap());
-        ran.is(code, line.as_slice());
+        // A refusal the step caught is said by the copy before the verdict
+        // (no trial failed).
+        let caught = ran.said().first().filter(|_| action == "refusal").copied();
+        if action == "refusal" {
+            assert!(
+                caught.is_some_and(|l| l.starts_with("error[whole-sentence]: ")),
+                "{:?}",
+                ran.said()
+            );
+        }
+        let lines: Vec<&str> = caught.into_iter().chain(line).collect();
+        ran.is(code, &lines);
         // The copy itself came to its end.
         assert!(ran.stdout.contains("test result: "), "{}", ran.stdout);
         if line.is_none() {
@@ -453,6 +464,14 @@ fn copies_without_end() {
         "{:?}",
         ran.said().first()
     );
+    // Both causes of that many waiting runs, and what to do for each.
+    for words in [
+        "Either the code before the run removes the variable GCT_SUPERVISED_RUN, so that each \
+         copy starts another: stop removing it.",
+        "Or that many runs of this binary were started at once: start fewer at once.",
+    ] {
+        assert!(ran.said()[0].contains(words), "{:?}", ran.said().first());
+    }
     assert_eq!(p.read("starts.log").lines().count(), 33);
     assert_eq!(p.left_in_tmp(), Vec::<String>::new());
 }

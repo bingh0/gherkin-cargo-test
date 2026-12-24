@@ -37,7 +37,12 @@ does not cover work the step detached.
 - **The manifest is placed, never written over.** The copy writes the manifest
   beside its place as `<manifest>.pending`. The first process moves it in when
   the copy has ended as a complete run does. A run that ends early, and a run
-  with a refusal, place nothing and leave the older manifest.
+  with a refusal, place nothing and leave the older manifest. Changed since the
+  release candidate: a leftover temporary file is cleared only once it is more
+  than 60 seconds old, so that runs at once no longer remove each other's
+  file; relative feature folders and manifest paths are resolved once, when the
+  run builds its trials; and a placed manifest whose pending file cannot be
+  removed is no longer reported as not placed.
 - **Host needs.** A scenario that a host cannot run is tagged
   `@needs:<name>`; the project declares the need once with
   `.need(name, explanation, check)`. The scenario is not run there, keeps its
@@ -101,6 +106,10 @@ What turns red, and the fix:
   creates a folder that must not exist) fails the second time. Fix: move it
   into a step, or into a definer (the function given to `.feature`): both run
   in the copy only.
+- **A `main` that changes the working folder by a relative path** before
+  `run()` now changes it twice: the second process starts in the folder the
+  first had moved to. The run can then read other feature files and still be
+  green. Fix: change it by an absolute path.
 - **A `main` that clears the environment** before `run()` must keep the
   variable `GCT_SUPERVISED_RUN`. Without it each copy starts another copy, and
   the run is refused with `copy-start-failed` after 32 of them.
@@ -126,7 +135,8 @@ What turns red, and the fix:
   was killed, or whose manifest could not be placed, leaves
   `<manifest>.pending` beside the manifest; a run killed while it writes can
   leave `<manifest>.pending.<id>`. The next run that places the manifest
-  clears both; on Windows the second stays while another program has it open.
+  clears both, the second once it is more than 60 seconds old; on Windows it
+  also stays while another program has it open.
 
 Refusals that existed in 0.12.0 keep their words and have no name. In 0.13.0
 only the refusals it adds carry one.
@@ -158,6 +168,12 @@ fills in. The message says what to do, in its last sentences.
 | `unplaced-manifest` | the run ended before its manifest `<path>` was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario. |
 | `manifest-placing-failed` | the manifest could not be placed when the process ended: `<reason>`. The run is red. Make the manifest's path one this process can write, a file in a folder that exists, and run again. |
 | `foreign-pending-file` | this file has the name of the manifest's pending file and does not carry the runner's mark, so the runner does not touch it and writes no manifest. Move or remove it. |
+
+`manifest-placing-failed` has a second message, for a manifest that is in its
+place while the run's own pending file could not be removed: "the manifest was
+placed, and its pending file could not be removed: `<reason>`. The run is red.
+Remove that file, make sure this process can remove files in its folder, and
+run again."
 
 A step in Rust fails with a panic. The words "let the step throw" in
 `early-exit` are the words both runners print; read them as "let the step
@@ -220,8 +236,10 @@ The README table
 lists each difference from the JavaScript runner. The rows that 0.13.0 adds:
 the run is supervised by a second process; at an early exit every scenario
 that was running is named; the check of a need is a function that returns
-`bool`, so an answer other than yes or no does not compile; a refusal
-withholds every manifest of the process; `--list` of a target with a refusal
+`bool`, so an answer other than yes or no does not compile; a refusal that a
+step raised from a registry of its own, and caught, withholds the manifest,
+which the JavaScript runner places on Node, Deno and vitest without the
+reporter; `--list` of a target with a refusal
 other than `all-unmet` ends with exit status 101.
 [What the JavaScript runner has alone](../README.md#what-the-javascript-runner-has-alone)
 says, for each refusal of the JavaScript runner that this runner does not
@@ -242,8 +260,10 @@ print, why it is absent or what this runner does in its place.
 ## Names whose words the build chose or changed (for the owner's reading)
 
 The two runners share one list of names, each with the pattern of its message.
-It was approved before either was built. The words below were chosen in the
-build, or differ from that list. `RefusalName` in `src/refusal.rs` holds the
+Its names were approved on 2026-11-30, except three that are still proposed:
+`not-utf8`, `unreadable-pattern` (a name of the JavaScript runner only) and
+`manifest-placing-failed`. The words below were chosen in the build, or differ
+from that list. `RefusalName` in `src/refusal.rs` holds the
 names that are printed.
 
 - `not-utf8`: a name not in that list, with the JavaScript runner's
@@ -251,6 +271,9 @@ names that are printed.
 - `manifest-placing-failed`: the JavaScript runner's name and words, which the
   list gives to that runner only. Proposed for this runner, not yet
   approved.
+- `manifest-placing-failed` when the manifest is in its place and its pending
+  file cannot be removed: words of this runner; the JavaScript runner has none
+  of its own for the case.
 - `GCT_SUPERVISED_RUN`: the name of the variable that tells a copy it is
   supervised. Chosen in the build.
 - `copy-stopped`: the signal is printed as its number. An exit with code 0
