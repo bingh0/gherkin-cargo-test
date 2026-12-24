@@ -194,7 +194,9 @@ fn todo_fixture() -> Features {
 fn ambiguous_fixture() -> Features {
     Features::new("tests/fixtures/ambiguous").feature("amb", |reg: &mut StepRegistry<World>| {
         reg.define(r"^a doubly matched step$", |_, _, _| {});
-        reg.define(r"doubly matched", |_, _, _| {});
+        // Both anchored, both matching the one sentence (0.13.0 refuses a
+        // loose pattern when it is defined).
+        reg.define(r"^a (doubly) matched step$", |_, _, _| {});
     })
 }
 
@@ -1617,7 +1619,9 @@ fn main() {
     // the scenario are red. Ambiguity is checked even for .wip() features.
     let ambiguous_defs = |reg: &mut StepRegistry<World>| {
         reg.define(r"^a doubly matched step$", |_, _, _| {});
-        reg.define(r"doubly matched", |_, _, _| {});
+        // Both anchored, both matching the one sentence (0.13.0 refuses a
+        // loose pattern when it is defined).
+        reg.define(r"^a (doubly) matched step$", |_, _, _| {});
     };
     check(
         &mut failures,
@@ -1708,7 +1712,7 @@ fn main() {
             |reg: &mut StepRegistry<World>| {
                 value_steps(reg);
                 reg.define_exact("a step that panics", |_, _, _| {});
-                reg.define("panics", |_, _, _| {});
+                reg.define(r"^a step that (panics)$", |_, _, _| {});
             },
         )),
         2, // orphan + passing scenario

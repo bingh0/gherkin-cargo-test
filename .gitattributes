@@ -1,0 +1,2 @@
+*.feature text eol=lf
+tests/fixtures/invisible-characters/* -text

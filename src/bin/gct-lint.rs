@@ -18,7 +18,7 @@ use std::io;
 use std::path::Path;
 use std::process::exit;
 
-use gherkin_cargo_test::{lint_feature, lint_feature_strict, LintSeverity};
+use gherkin_cargo_test::{decode_feature, lint_feature, lint_feature_strict, LintSeverity};
 
 const USAGE: &str = "\
 usage: gct-lint [--strict] [PATH]...
@@ -158,18 +158,30 @@ fn main() {
 
     let (mut errors, mut warnings) = (0usize, 0usize);
     for file in &files {
-        let text = match fs::read_to_string(&file.path) {
-            Ok(t) => t,
+        let bytes = match fs::read(&file.path) {
+            Ok(b) => b,
             Err(e) => {
                 eprintln!("gct-lint: {}: {e}", file.shown);
                 failed = true;
                 continue;
             }
         };
+        // A file that is not UTF-8 is refused as the runner refuses it
+        // (D149, `not-utf8`, a proposed name): the line has the shape of a
+        // finding, and counts as an error. No bad byte is read as a
+        // replacement character.
+        let text = match decode_feature(&bytes, &file.shown) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("{e}");
+                errors += 1;
+                continue;
+            }
+        };
         let findings = if strict {
-            lint_feature_strict(&text, &file.shown)
+            lint_feature_strict(text, &file.shown)
         } else {
-            lint_feature(&text, &file.shown)
+            lint_feature(text, &file.shown)
         };
         for f in findings {
             match f.severity {

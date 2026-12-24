@@ -1,8 +1,9 @@
 // Executed proof of the run manifest — the Rust analog of gherkin-node-test's
 // test/manifest.test.js + its subprocess manifest tests, in the guards-proof
-// style: each case builds a Features runner over a fixture dir, runs it
-// through libtest-mimic IN-PROCESS, and asserts the manifest BYTES (the
-// parity contract) plus the write-on-complete rule. The mixed fixture is a
+// style: each case is a real run in a child process (this binary again, in
+// child mode: only a supervised run places a manifest since 0.13.0), and the
+// proof asserts the manifest BYTES (the parity contract), the counts of the
+// harness's own result line, the exit code, and the write-on-complete rule. The mixed fixture is a
 // verbatim copy of the node sibling's features-manifest/mixed.feature, so the
 // two suites prove the same title/status account from the same source.
 //
@@ -11,10 +12,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::exit;
+use std::process::{exit, Command};
 
 use gherkin_cargo_test::{Features, StepRegistry};
-use libtest_mimic::{Arguments, Conclusion};
 
 #[derive(Default)]
 struct World;
@@ -33,18 +33,103 @@ fn red_steps(reg: &mut StepRegistry<World>) {
     reg.define_exact("a passing step", |_, _, _| {});
 }
 
-fn run_args(f: Features, args: Arguments) -> Conclusion {
-    libtest_mimic::run(&args, f.build_trials())
+/// Names the case and the manifest's path to the child: `<case>\n<path>`.
+const CHILD_VAR: &str = "GCT_MANIFEST_PROOF_CHILD";
+
+/// The child: the case's runner, run as a project's test target runs it.
+fn child_mode() {
+    let Ok(value) = std::env::var(CHILD_VAR) else {
+        return;
+    };
+    let (case, manifest) = value.split_once('\n').expect("case and manifest");
+    let mixed = |dir: &Path| {
+        Features::new(dir)
+            .feature("mixed", mixed_steps)
+            .wip_scenarios("mixed", ["pending thing"])
+    };
+    let fixture = Path::new("tests/fixtures/manifest");
+    let out = Path::new("target").join("manifest-proof");
+    let features = match case {
+        "mixed" => mixed(fixture),
+        "mixed-absdir" => mixed(&std::env::current_dir().expect("cwd").join(fixture)),
+        // Exactly the one definition the one-step feature consumes: the full
+        // mixed_steps definer would leave dead ones and trip the consumer
+        // guard.
+        "inside" => Features::new(out.join("features-inside")).feature(
+            "inside",
+            |reg: &mut StepRegistry<World>| {
+                reg.define_exact("a bound step", |_, _, _| {});
+            },
+        ),
+        "red" => Features::new("tests/fixtures/manifestfail").feature("red", red_steps),
+        "stale-todo" => Features::new(fixture)
+            .feature("mixed", |reg: &mut StepRegistry<World>| {
+                reg.define_exact("a bound step", |_, _, _| {});
+                reg.define_exact("a bound step that still fails", |_, _, _| {});
+            })
+            .wip_scenarios("mixed", ["pending thing"]),
+        "empty" => Features::new(out.join("empty")),
+        "parse-error" => Features::new("tests/fixtures/parse-error"),
+        other => panic!("no case {other}"),
+    };
+    features.manifest(manifest).run()
 }
 
-fn run(f: Features) -> Conclusion {
-    run_args(
-        f,
-        Arguments {
-            test_threads: Some(1),
-            ..Default::default()
-        },
-    )
+/// What a child run showed.
+struct Ran {
+    code: Option<i32>,
+    num_passed: usize,
+    num_failed: usize,
+}
+
+/// Run a case as a child process and read the harness's result line.
+fn run(case: &str, manifest: &Path, args: &[&str], env: &[(&str, &str)]) -> Ran {
+    let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+    // Nothing inherited that changes what a run does or prints.
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        if [
+            "ABDD_",
+            "NEXTEST",
+            "GITHUB_ACTIONS",
+            "CLAUDECODE",
+            "CLICOLOR",
+            "NO_COLOR",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    let out = cmd
+        .args(["--test-threads", "1"])
+        .args(args)
+        .env(CHILD_VAR, format!("{case}\n{}", manifest.display()))
+        .envs(env.iter().copied())
+        .output()
+        .expect("run the child");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let count = |what: &str| {
+        text.lines()
+            .find(|l| l.starts_with("test result: "))
+            .and_then(|l| {
+                l.split(['.', ';'])
+                    .find_map(|p| p.trim().strip_suffix(what))
+            })
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{case}: no count of{what} in:\n{text}{}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            })
+    };
+    Ran {
+        code: out.status.code(),
+        num_passed: count(" passed"),
+        num_failed: count(" failed"),
+    }
 }
 
 /// The out dir for manifest files; recreated per proof run.
@@ -85,6 +170,7 @@ fn check(failures: &mut Vec<String>, name: &str, ok: bool, detail: String) {
 }
 
 fn main() {
+    child_mode();
     let mut failures: Vec<String> = Vec::new();
 
     let mixed_expected = rows(
@@ -103,18 +189,15 @@ fn main() {
     // A green full run writes the account, sorted, byte-identical to the
     // node sibling's for the same fixture (modulo the path prefix).
     let m = out("mixed.ndjson");
-    let c = run(Features::new("tests/fixtures/manifest")
-        .feature("mixed", mixed_steps)
-        .wip_scenarios("mixed", ["pending thing"])
-        .manifest(&m));
+    let c = run("mixed", &m, &[], &[]);
     let got = fs::read_to_string(&m).unwrap_or_else(|e| format!("<unreadable: {e}>"));
     check(
         &mut failures,
         "green run writes sorted rows",
-        c.num_failed == 0 && got == mixed_expected,
+        c.code == Some(0) && c.num_failed == 0 && got == mixed_expected,
         format!(
-            "failed={} got:\n{got}\nexpected:\n{mixed_expected}",
-            c.num_failed
+            "code={:?} failed={} got:\n{got}\nexpected:\n{mixed_expected}",
+            c.code, c.num_failed
         ),
     );
 
@@ -122,17 +205,7 @@ fn main() {
     // placeholder (which FAILS by design) — the manifest bytes must not
     // move: statuses come from registration, never from run mode.
     let m2 = out("mixed-include-ignored.ndjson");
-    let c = run_args(
-        Features::new("tests/fixtures/manifest")
-            .feature("mixed", mixed_steps)
-            .wip_scenarios("mixed", ["pending thing"])
-            .manifest(&m2),
-        Arguments {
-            test_threads: Some(1),
-            include_ignored: true,
-            ..Default::default()
-        },
-    );
+    let c = run("mixed", &m2, &["--include-ignored"], &[]);
     let got = fs::read_to_string(&m2).unwrap_or_else(|e| format!("<unreadable: {e}>"));
     check(
         &mut failures,
@@ -148,13 +221,7 @@ fn main() {
     // robust idiom in a real adopter's suite) must write the exact same
     // bytes — machine paths must not leak into committed rows.
     let m_abs = out("mixed-absdir.ndjson");
-    let abs_dir = std::env::current_dir()
-        .expect("cwd")
-        .join("tests/fixtures/manifest");
-    let c = run(Features::new(&abs_dir)
-        .feature("mixed", mixed_steps)
-        .wip_scenarios("mixed", ["pending thing"])
-        .manifest(&m_abs));
+    let c = run("mixed-absdir", &m_abs, &[], &[]);
     let got = fs::read_to_string(&m_abs).unwrap_or_else(|e| format!("<unreadable: {e}>"));
     check(
         &mut failures,
@@ -179,13 +246,7 @@ fn main() {
     )
     .expect("write inside.feature");
     let m_in = out("inside.ndjson");
-    // Exactly the one definition the one-step feature consumes — the full
-    // mixed_steps definer would leave three dead and trip the consumer guard.
-    let c = run(Features::new(&inside_dir)
-        .feature("inside", |reg: &mut StepRegistry<World>| {
-            reg.define_exact("a bound step", |_, _, _| {});
-        })
-        .manifest(&m_in));
+    let c = run("inside", &m_in, &[], &[]);
     let inside_expected = concat!(
         "{\"run-manifest\":1}\n",
         "{\"file\":\"features-inside/inside.feature\",",
@@ -204,30 +265,24 @@ fn main() {
 
     // A name-filtered run observes only part of the suite: never writes.
     let m3 = out("mixed-filtered.ndjson");
-    let _ = run_args(
-        Features::new("tests/fixtures/manifest")
-            .feature("mixed", mixed_steps)
-            .wip_scenarios("mixed", ["pending thing"])
-            .manifest(&m3),
-        Arguments {
-            test_threads: Some(1),
-            filter: Some("passes".into()),
-            ..Default::default()
-        },
-    );
+    fs::write(&m3, "an earlier account").expect("write the older manifest");
+    let c = run("mixed", &m3, &["passes"], &[]);
     check(
         &mut failures,
         "filtered run never writes",
-        !m3.exists(),
-        "a partial account must not be written".into(),
+        c.code == Some(0)
+            && c.num_passed == 1
+            && fs::read_to_string(&m3).is_ok_and(|t| t == "an earlier account"),
+        format!(
+            "code={:?} passed={}; a partial account must not be written",
+            c.code, c.num_passed
+        ),
     );
 
     // A red run still writes — the run completed, the account is honest, and
     // the failure still fails the suite.
     let m4 = out("red.ndjson");
-    let c = run(Features::new("tests/fixtures/manifestfail")
-        .feature("red", red_steps)
-        .manifest(&m4));
+    let c = run("red", &m4, &[], &[]);
     let expected = rows(
         "manifestfail",
         "red.feature",
@@ -237,7 +292,7 @@ fn main() {
     check(
         &mut failures,
         "red run writes failed row",
-        c.num_failed == 1 && got == expected,
+        c.code == Some(101) && c.num_failed == 1 && got == expected,
         format!("failed={} got:\n{got}\nexpected:\n{expected}", c.num_failed),
     );
 
@@ -245,13 +300,7 @@ fn main() {
     // the run is red and the account explains the red — 'failed', never a
     // green-looking 'todo' declaration (ratified 2026-08-03, owner queue).
     let m_stale = out("mixed-stale-todo.ndjson");
-    let c = run(Features::new("tests/fixtures/manifest")
-        .feature("mixed", |reg: &mut StepRegistry<World>| {
-            reg.define_exact("a bound step", |_, _, _| {});
-            reg.define_exact("a bound step that still fails", |_, _, _| {});
-        })
-        .wip_scenarios("mixed", ["pending thing"])
-        .manifest(&m_stale));
+    let c = run("stale-todo", &m_stale, &[], &[]);
     let got = fs::read_to_string(&m_stale).unwrap_or_else(|e| format!("<unreadable: {e}>"));
     let stale_expected = rows(
         "manifest",
@@ -285,7 +334,7 @@ expected:
     let empty_dir = Path::new("target").join("manifest-proof").join("empty");
     fs::create_dir_all(&empty_dir).expect("create empty dir");
     let m5 = out("empty.ndjson");
-    let c = run(Features::new(&empty_dir).manifest(&m5));
+    let c = run("empty", &m5, &[], &[]);
     check(
         &mut failures,
         "empty dir is refused, no account",
@@ -298,7 +347,7 @@ expected:
     // be absence-shaped. (The node sibling reaches the same end by refusing
     // at load; here the parse failure is a failing trial and siblings run.)
     let m6 = out("parse-error.ndjson");
-    let c = run(Features::new("tests/fixtures/parse-error").manifest(&m6));
+    let c = run("parse-error", &m6, &[], &[]);
     check(
         &mut failures,
         "parse failure never writes",
@@ -309,13 +358,8 @@ expected:
     // Under cargo-nextest (detected via its documented env vars) the manifest
     // is refused the @only way: ONE registered failing trial naming the fix,
     // additive — scenarios still run, and nothing is written.
-    std::env::set_var("NEXTEST", "1");
     let m7 = out("nextest.ndjson");
-    let c = run(Features::new("tests/fixtures/manifest")
-        .feature("mixed", mixed_steps)
-        .wip_scenarios("mixed", ["pending thing"])
-        .manifest(&m7));
-    std::env::remove_var("NEXTEST");
+    let c = run("mixed", &m7, &[], &[("NEXTEST", "1")]);
     check(
         &mut failures,
         "nextest refusal: one red trial, scenarios still run, nothing written",

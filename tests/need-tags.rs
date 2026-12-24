@@ -1,0 +1,190 @@
+//! The parser's and the linter's part of a need tag (D140, D141, D144; the
+//! names proposal, row 13): what is refused before any declaration is known,
+//! in the JavaScript runner's words.
+
+use gherkin_cargo_test::{lint_feature, lint_feature_strict, parse_feature};
+use std::process::Command;
+
+fn with_tag_line(line: &str) -> String {
+    format!(
+        "Feature: Sandboxed runs\n\n  {line}\n  Scenario: a sandboxed run is confined\n    Given a sandbox\n    Then the write is refused\n"
+    )
+}
+
+/// The sentence of the refusal, as the JavaScript runner builds it.
+fn sentence(what: &str) -> String {
+    format!(
+        "{what} looks like a need tag and is not one. Write a need tag as @needs: and the need's name, in lowercase letters, digits and hyphens, beginning with a letter, such as @needs:sandbox; put each tag after its own @."
+    )
+}
+
+/// Every shape the parser judges alone: the tag line, and what the message names.
+const REFUSED: &[(&str, &str)] = &[
+    ("@need:sandbox", "the tag @need:sandbox"),
+    ("@Needs:sandbox", "the tag @Needs:sandbox"),
+    ("@NEEDS:sandbox", "the tag @NEEDS:sandbox"),
+    ("@needs:Sandbox", "the tag @needs:Sandbox"),
+    ("@needs:", "the tag @needs:"),
+    ("@needs:-a", "the tag @needs:-a"),
+    ("@needs:1a", "the tag @needs:1a"),
+    ("@needs:a_b", "the tag @needs:a_b"),
+    ("@needs:caf\u{e9}", "the tag @needs:caf\u{e9}"),
+    ("@needs=sandbox", "the tag @needs=sandbox"),
+    ("@needs(sandbox)", "the tag @needs(sandbox)"),
+    ("@needs/sandbox", "the tag @needs/sandbox"),
+    ("@need.sandbox", "the tag @need.sandbox"),
+    ("@needs", "the tag @needs"),
+    ("@need", "the tag @need"),
+    ("@NEED", "the tag @NEED"),
+    ("@needs sandbox", "the tag @needs"),
+    (
+        "@needs:sandbox windows",
+        "the word windows on this tag line",
+    ),
+    (
+        "@smoke needs:sandbox",
+        "the word needs:sandbox on this tag line",
+    ),
+    (
+        "@smoke need:sandbox",
+        "the word need:sandbox on this tag line",
+    ),
+    (
+        "@smoke word @needs:sandbox",
+        "the word word on this tag line",
+    ),
+    ("@smoke\t@need:x\t@Needs:y", "the tag @need:x"),
+];
+
+/// Tags and words the parser leaves alone.
+const ACCEPTED: &[&str] = &[
+    "@needs:sandbox",
+    "@needs:sandbox-tool @needs:a1 @needs:a-",
+    "@needs-review",
+    "@need-sandbox",
+    "@requires:sandbox",
+    "@needsy",
+    "@needless:x",
+    "@neeed:x",
+    "@smoke review",
+    "@smoke Needs:sandbox",
+];
+
+#[test]
+fn a_near_miss_of_a_need_tag_is_refused_with_its_place_and_the_fix() {
+    for (line, what) in REFUSED {
+        let e = parse_feature(&with_tag_line(line), "features/sandbox.feature")
+            .expect_err(&format!("{line} is refused"));
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "features/sandbox.feature:3: error[near-miss-need-tag]: {}",
+                sentence(what)
+            ),
+            "{line}"
+        );
+        assert_eq!((e.rule, e.line), ("near-miss-need-tag", 3), "{line}");
+    }
+}
+
+#[test]
+fn a_need_tag_and_an_ordinary_tag_are_left_alone() {
+    for line in ACCEPTED {
+        let parsed = parse_feature(&with_tag_line(line), "f.feature")
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        let expected: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(parsed.scenarios[0].tags, expected, "{line}");
+        assert!(lint_feature(&with_tag_line(line), "f.feature").is_empty());
+    }
+}
+
+#[test]
+fn the_place_is_the_tag_line_whatever_the_tag_stands_above() {
+    for (text, line) in [
+        ("@smoke\n@needs\nFeature: F\n  Scenario: s\n    Then x is 1\n", 2),
+        (
+            "Feature: F\n  @needs=a\n  Scenario Outline: s <a>\n    Then x is <a>\n    Examples:\n      | a |\n      | 1 |\n",
+            2,
+        ),
+        (
+            "Feature: F\r\n  Scenario: s\r\n    Then x is 1\r\n\r\n  @need\r\n  Scenario: t\r\n    Then x is 2\r\n",
+            5,
+        ),
+    ] {
+        let e = parse_feature(text, "f.feature").expect_err("refused");
+        assert_eq!((e.rule, e.line), ("near-miss-need-tag", line), "{text}");
+    }
+}
+
+#[test]
+fn the_older_near_miss_of_a_line_keeps_its_words_and_comes_first() {
+    let e = parse_feature(&with_tag_line("@needs @Skip"), "f.feature").expect_err("refused");
+    assert_eq!(e.rule, "dialect");
+    assert!(e.to_string().contains("tag @Skip looks like @skip"), "{e}");
+}
+
+#[test]
+fn the_parse_keeps_the_line_of_every_tag() {
+    let text = "@a @needs:x\n@b\nFeature: F\n  Scenario: s\n    Then x is 1\n\n  # a comment\n  @needs:y\n\n  Scenario Outline: t <a>\n    Then x is <a>\n    Examples:\n      | a |\n      | 1 |\n      | 2 |\n";
+    let parsed = parse_feature(text, "f.feature").expect("parses");
+    let seen: Vec<(&str, usize)> = parsed
+        .tag_lines
+        .iter()
+        .map(|t| (t.tag.as_str(), t.line))
+        .collect();
+    assert_eq!(
+        seen,
+        [("@a", 1), ("@needs:x", 1), ("@b", 2), ("@needs:y", 8)]
+    );
+}
+
+#[test]
+fn the_linter_reports_the_same_refusal_as_a_rule_of_its_own() {
+    for (line, what) in REFUSED {
+        for findings in [
+            lint_feature(&with_tag_line(line), "f.feature"),
+            lint_feature_strict(&with_tag_line(line), "f.feature"),
+        ] {
+            assert_eq!(findings.len(), 1, "{line}: {findings:?}");
+            assert_eq!(findings[0].rule.as_str(), "near-miss-need-tag", "{line}");
+            assert_eq!(findings[0].severity.as_str(), "error", "{line}");
+            assert_eq!(findings[0].line, 3, "{line}");
+            assert_eq!(findings[0].message, sentence(what), "{line}");
+        }
+    }
+}
+
+#[test]
+fn the_lint_command_prints_the_refusal_once_and_fails() {
+    let dir = std::env::temp_dir().join(format!("gct-need-tags-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("the folder is made");
+    let file = dir.join("sandbox.feature");
+    std::fs::write(&file, with_tag_line("@needs:Sandbox")).expect("the file is written");
+    let out = Command::new(env!("CARGO_BIN_EXE_gct-lint"))
+        .arg(&file)
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("CLAUDECODE")
+        .output()
+        .expect("the lint command runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert_eq!(all.matches("near-miss-need-tag").count(), 1, "{all}");
+    assert_eq!(all.matches("sandbox.feature:3").count(), 1, "{all}");
+    assert!(all.contains(&sentence("the tag @needs:Sandbox")), "{all}");
+}
+
+/// A line of a million words is read in one pass (the rule of the build: no
+/// quadratic pattern on a long line).
+#[test]
+fn a_very_long_tag_line_is_read_in_one_pass() {
+    let mut line = "@a ".repeat(1_000_000);
+    line.push_str("@needs:sandbox");
+    let started = std::time::Instant::now();
+    assert!(parse_feature(&with_tag_line(&line), "f.feature").is_ok());
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}
