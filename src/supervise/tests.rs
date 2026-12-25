@@ -109,11 +109,14 @@ fn the_runs_file_is_read_as_it_was_written() {
     // The path and the text may hold line feeds and the words of a report.
     let text = "{\"x\":1}\nfinished 3\nrefused\n";
     let path = "/tmp/a\nb";
-    let read = report(&format!(
-        "plan 0\nmanifest {} {}\n{path}{text}\nfinished 101\nfinished 0",
-        path.len(),
-        text.len()
-    ));
+    // In the bytes in which this system's paths cross: on Windows not its text.
+    let crossing = path_bytes(Path::new(path));
+    let sizes = format!("plan 0\nmanifest {} {}\n", crossing.len(), text.len());
+    let mut lines = sizes.into_bytes();
+    lines.extend(crossing);
+    lines.extend(text.as_bytes());
+    lines.extend(b"\nfinished 101\nfinished 0");
+    let read = read_report(&lines);
     assert_eq!(
         read.written,
         Some(Written {
