@@ -122,10 +122,16 @@ fn catch_before_the_run() {
     assert!(caught.is_err(), "the loose pattern is refused");
 }
 
-/// `main` moves by a relative path before `run()`.
-fn moves_then_runs() -> ! {
-    std::env::set_current_dir("sub").expect("change the folder");
-    Features::new("features").feature("limits", steps).run()
+/// `main` takes its paths from the working folder, then moves by an absolute
+/// path, before `run()`.
+fn takes_paths_then_moves() -> ! {
+    let here = std::env::current_dir().expect("the working folder");
+    let to = std::env::var_os("GCT_MOVE_TO").expect("where to");
+    std::env::set_current_dir(to).expect("change the folder");
+    Features::new(here.join("features"))
+        .feature("limits", steps)
+        .manifest(here.join(MANIFEST))
+        .run()
 }
 
 fn loose(reg: &mut StepRegistry<World>) {
@@ -185,7 +191,7 @@ fn child(case: &str) -> ! {
             catch_before_the_run();
             features().run()
         }
-        "moves-then-runs" => moves_then_runs(),
+        "takes-paths-then-moves" => takes_paths_then_moves(),
         "main-catches" => {
             let caught = catch_unwind(|| {
                 Features::new("features").feature("limits", loose).run();
@@ -271,20 +277,16 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
         "Feature: Inner\n  Scenario: wrong\n    Then it is wrong\n",
     )
     .expect("write the inner feature");
-    // Where `moves-then-runs` ends up: `sub` from the first process, `sub/sub`
-    // from the copy.
-    if mode == "moves-then-runs" {
-        for (folder, title) in [
-            ("sub/features", "one move"),
-            ("sub/sub/features", "two moves"),
-        ] {
-            fs::create_dir_all(dir.join(folder)).expect("make the folder");
-            fs::write(
-                dir.join(folder).join("limits.feature"),
-                format!("Feature: Limits\n  Scenario: {title}\n    Then {NOTHING}\n"),
-            )
-            .expect("write the feature");
-        }
+    // Where `takes-paths-then-moves` goes: `inner`, with a feature of the same
+    // name, or `bare`, with none.
+    if mode == "takes-paths-then-moves" {
+        fs::create_dir(dir.join("inner/features")).expect("make the folder");
+        fs::create_dir(dir.join("bare")).expect("make the folder");
+        fs::write(
+            dir.join("inner/features/limits.feature"),
+            format!("Feature: Limits\n  Scenario: from elsewhere\n    Then {NOTHING}\n"),
+        )
+        .expect("write the feature");
     }
     let mut cmd = Command::new(std::env::current_exe().expect("own path"));
     // Nothing inherited that changes what a run does or prints.
@@ -312,6 +314,15 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
         .args(args)
         .current_dir(&dir)
         .env(CHILD_VAR, mode)
+        // `bare` for the case of that name.
+        .env(
+            "GCT_MOVE_TO",
+            dir.join(if name == "moves-bare" {
+                "bare"
+            } else {
+                "inner"
+            }),
+        )
         .stdin(Stdio::null())
         .output()
         .expect("start the child");
@@ -592,18 +603,36 @@ fn a_failed_trial_of_another_run_does_not_silence_the_refusal() {
     }
 }
 
-/// README, "Known limits", The manifest: a `main` that moves by a relative path
-/// before `run()` moves twice.
-fn a_relative_move_before_run_is_made_twice() {
-    let ran = run(
-        "moves",
-        "moves-then-runs",
-        &scenario("no move", NOTHING),
-        &[],
-    );
+/// README, "Known limits", The manifest: a path that `main` took from the
+/// working folder before it moved by an absolute path is taken from the new
+/// folder in the copy. Both processes reach `run()` in one folder, so nothing
+/// is refused.
+fn a_path_taken_before_an_absolute_move_is_taken_from_the_new_folder() {
+    let package = scenario("from the package", NOTHING);
+    let ran = run("moves", "takes-paths-then-moves", &package, &[]);
     ran.ends(0);
-    assert!(ran.stdout.contains("Limits :: two moves"), "{}", ran.all());
-    assert!(!ran.stdout.contains("Limits :: one move"), "{}", ran.all());
+    ran.names_no_refusal();
+    assert!(
+        ran.stdout.contains("Limits :: from elsewhere")
+            && !ran.stdout.contains("Limits :: from the package"),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        ran.dir.join("inner").join(MANIFEST).exists(),
+        "{}",
+        ran.all()
+    );
+    assert!(!ran.dir.join(MANIFEST).exists(), "{}", ran.all());
+
+    // Where the new folder has no such feature folder, the run is red.
+    let ran = run("moves-bare", "takes-paths-then-moves", &package, &[]);
+    ran.ends(101);
+    assert!(
+        ran.all().contains("feature directory") && ran.all().contains("does not exist"),
+        "{}",
+        ran.all()
+    );
 }
 
 /// README, "What the JavaScript runner has alone": the regex engine has no
@@ -714,8 +743,8 @@ fn main() {
             a_failed_trial_of_another_run_does_not_silence_the_refusal,
         ),
         (
-            "a relative move before run is made twice",
-            a_relative_move_before_run_is_made_twice,
+            "a path taken before an absolute move is taken from the new folder",
+            a_path_taken_before_an_absolute_move_is_taken_from_the_new_folder,
         ),
         (
             "an unknown flag is an invalid pattern with no name",

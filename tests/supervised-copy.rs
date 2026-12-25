@@ -912,6 +912,214 @@ fn the_copy_has_the_standard_input() {
     Ran::of(child.wait_with_output().unwrap()).is(0, &[]);
 }
 
+/// A project whose `sub` and `sub/sub` hold the same feature file and an older
+/// manifest each: where a `main` that moves by `sub` is meant to be, and where
+/// its copy gets to by moving again.
+fn a_project_with_two_folders_down() -> Project {
+    let p = Project::new(&THREE);
+    let text = p.read("features/counter.feature");
+    for folder in ["sub/features", "sub/sub/features"] {
+        fs::create_dir_all(p.dir.join(folder)).unwrap();
+        p.write(&format!("{folder}/counter.feature"), &text);
+        p.write(&format!("{folder}/run-manifest.ndjson"), OLDER);
+    }
+    p.write(MANIFEST, OLDER);
+    p
+}
+
+/// The run is refused for the working folder its copy reached `run()` in: one
+/// line, no scenario, nothing written. Gives the folder the line names.
+fn moved_again(p: &Project, ran: &Ran) -> String {
+    let start = "error[copy-start-failed]: the supervised copy of ";
+    let cause = " could not start: it reached run() in the working folder ";
+    let end = ", not the folder the first process was in. The code before run() runs in both processes: change the working folder to one that does not depend on the working folder, or change it in a definer or a step. No scenario ran; the runner never runs without supervision. Fix the cause named and run again.";
+    assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+    assert_eq!(ran.stdout, "", "no scenario's name, no trial");
+    assert_eq!(ran.stderr.lines().count(), 1, "{}", ran.stderr);
+    let said = ran.said();
+    assert!(
+        said.len() == 1 && said[0].starts_with(start) && said[0].ends_with(end),
+        "{said:?}"
+    );
+    let folder = said[0].split_once(cause).expect("the cause").1;
+    // The first process logged its start here. That the copy, which started
+    // in the folder `main` had moved to, got as far as `run()` shows in the
+    // line, which names the folder it then moved to.
+    assert_eq!(p.read("starts.log"), "start\n");
+    for (name, text) in p.files() {
+        assert!(!name.ends_with(".pending"), "{name}");
+        assert!(!name.ends_with(DEFINER_TRACE), "a definer ran: {name}");
+        if name.ends_with(".ndjson") {
+            assert_eq!(text, OLDER, "{name}");
+        }
+    }
+    assert_eq!(p.left_in_tmp(), Vec::<String>::new());
+    folder.strip_suffix(end).expect("the folder").to_string()
+}
+
+/// The same folder by another spelling is the same folder.
+fn same_folder(shown: &str, want: &std::path::Path) {
+    assert_eq!(
+        fs::canonicalize(shown).expect("a folder"),
+        fs::canonicalize(want).expect("a folder")
+    );
+}
+
+/// A move that does not depend on the working folder is made twice to the same
+/// end, and the run is as it was.
+fn a_move_by_an_absolute_path() {
+    let p = Project::new(&THREE).with_inner(&[("there", "nothing")]);
+    let mut cmd = p.command("manifest moves-absolute", &[]);
+    cmd.env("GCT_MOVE_TO", p.dir.join("inner"));
+    let ran = Ran::of(cmd.output().unwrap());
+    ran.is(0, &[]);
+    assert!(ran.stdout.contains("Inner :: there"), "{}", ran.stdout);
+    // The trace a refused run may not leave is one that a run does leave.
+    assert_eq!(p.read("inner/definer.log"), "");
+    assert_eq!(
+        p.read("inner/features/run-manifest.ndjson"),
+        "{\"run-manifest\":1}\n{\"file\":\"inner.feature\",\"title\":\"there\",\"status\":\"passed\"}\n"
+    );
+}
+
+/// A move that depends on the working folder, by a relative path or by one
+/// joined to it, is made again by the copy, and the folder so reached holds the
+/// same feature files: refused.
+fn a_move_that_depends_on_the_working_folder() {
+    for mode in ["manifest moves-relative", "manifest moves-joined"] {
+        let p = a_project_with_two_folders_down();
+        let shown = moved_again(&p, &p.run(mode, &[]));
+        same_folder(&shown, &p.dir.join("sub/sub"));
+    }
+}
+
+/// README, "A supervised run": where the second change finds no folder, it
+/// fails in `main` itself, and the run ends as for any copy that ended early.
+/// A `main` that ignores the error stays in one folder, and the run goes on.
+fn a_move_that_cannot_be_made_twice() {
+    let p = Project::new(&THREE);
+    fs::create_dir_all(p.dir.join("sub/features")).unwrap();
+    p.write(
+        "sub/features/counter.feature",
+        &p.read("features/counter.feature"),
+    );
+    let ran = p.run("manifest moves-relative", &[]);
+    assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+    assert_eq!(ran.stdout, "", "no trial ran");
+    assert!(ran.stderr.contains("change the folder"), "{}", ran.stderr);
+    let said = ran.said();
+    assert!(
+        said.len() == 1
+            && said[0].starts_with(
+                "error[copy-stopped]: the supervised copy ended with code 101 before it finished."
+            ),
+        "{}",
+        ran.stderr
+    );
+
+    let ran = p.run("manifest moves-ignored", &[]);
+    ran.is(0, &[]);
+    assert!(
+        p.read("sub/features/run-manifest.ndjson").contains("three"),
+        "{}",
+        ran.stdout
+    );
+    assert!(!p.dir.join(MANIFEST).exists(), "the run was in `sub`");
+}
+
+/// A folder's name with a line feed does not break the line in two.
+#[cfg(unix)]
+fn a_move_into_a_folder_with_a_line_feed_in_its_name() {
+    let p = Project::new(&THREE);
+    let text = p.read("features/counter.feature");
+    for folder in ["a\nb/features", "a\nb/a\nb/features"] {
+        fs::create_dir_all(p.dir.join(folder)).unwrap();
+        p.write(&format!("{folder}/counter.feature"), &text);
+    }
+    let shown = moved_again(&p, &p.run("manifest moves-newline", &[]));
+    assert!(shown.ends_with("/a\\nb/a\\nb"), "{shown}");
+}
+
+/// Nor does a line feed in the path of the binary, which the same line names.
+#[cfg(unix)]
+fn a_move_by_a_binary_in_a_folder_with_a_line_feed_in_its_name() {
+    let p = a_project_with_two_folders_down();
+    let folder = p.dir.with_file_name("bin\nfolder");
+    fs::create_dir(&folder).unwrap();
+    let exe = folder.join("binary");
+    fs::copy(std::env::current_exe().unwrap(), &exe).expect("copy the binary");
+    let ran = run_fresh(&mut p.command_of(&exe, "manifest moves-relative", &[]));
+    moved_again(&p, &ran);
+    assert!(ran.stderr.contains("bin\\nfolder/binary"), "{}", ran.stderr);
+}
+
+/// The declared cost: a folder that each process makes afresh is another one in
+/// the copy.
+fn a_move_to_a_fresh_folder_in_each_process() {
+    let p = Project::new(&THREE);
+    p.write(MANIFEST, OLDER);
+    let shown = moved_again(&p, &p.run("manifest moves-fresh", &[]));
+    assert!(shown.contains("fresh-"), "{shown}");
+    // The fresh folders stand beside the project's, where `moved_again` does
+    // not look. Each holds what its `main` put there and nothing of a run.
+    let mut fresh = 0;
+    for entry in fs::read_dir(p.dir.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.starts_with("fresh-") {
+            continue;
+        }
+        fresh += 1;
+        let under = |dir: &std::path::Path| {
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                // The copy's `main` logs its start where it starts: in the
+                // first process's folder.
+                .filter(|n| n != "starts.log")
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(under(&path), ["features"], "{name}");
+        assert_eq!(under(&path.join("features")), ["counter.feature"], "{name}");
+    }
+    assert_eq!(fresh, 2, "one for each process");
+}
+
+/// The refusal comes before anything a selection does.
+fn a_move_is_refused_under_every_selection() {
+    for args in [
+        &["--list"][..],
+        &["one"],
+        &["--exact", "The counter :: one"],
+    ] {
+        let p = a_project_with_two_folders_down();
+        moved_again(&p, &p.run("manifest moves-relative", args));
+    }
+}
+
+/// A working folder the copy cannot read is refused too.
+#[cfg(target_os = "linux")]
+fn a_working_folder_that_cannot_be_read() {
+    let p = Project::new(&THREE);
+    let text = p.read("features/counter.feature");
+    fs::create_dir_all(p.dir.join("sub/sub")).unwrap();
+    fs::create_dir(p.dir.join("sub/features")).unwrap();
+    p.write("sub/features/counter.feature", &text);
+    let ran = p.run("moves-relative moves-gone", &[]);
+    assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+    assert_eq!(ran.stdout, "", "no trial ran");
+    let said = ran.said();
+    assert!(
+        said.len() == 1
+            && said[0].starts_with("error[copy-start-failed]: ")
+            && said[0].contains(" could not start: the working folder cannot be read: "),
+        "{}",
+        ran.stderr
+    );
+}
+
 /// The output without the time a run took.
 fn untimed(text: &str) -> String {
     text.lines()
@@ -1075,6 +1283,23 @@ fn main() {
             the_copy_has_the_standard_input,
         ),
         ("selections", selections),
+        ("a move by an absolute path", a_move_by_an_absolute_path),
+        (
+            "a move that depends on the working folder",
+            a_move_that_depends_on_the_working_folder,
+        ),
+        (
+            "a move that cannot be made twice",
+            a_move_that_cannot_be_made_twice,
+        ),
+        (
+            "a move to a fresh folder in each process",
+            a_move_to_a_fresh_folder_in_each_process,
+        ),
+        (
+            "a move is refused under every selection",
+            a_move_is_refused_under_every_selection,
+        ),
         ("one process for each trial", one_process_for_each_trial),
     ];
     // Signals and these links are Unix's; on Windows a stopped copy is for the
@@ -1082,9 +1307,14 @@ fn main() {
     #[cfg(unix)]
     cases.extend([
         (
-            "a copy stopped by a signal",
-            a_copy_stopped_by_a_signal as fn(),
+            "a move into a folder with a line feed in its name",
+            a_move_into_a_folder_with_a_line_feed_in_its_name as fn(),
         ),
+        (
+            "a move by a binary in a folder with a line feed in its name",
+            a_move_by_a_binary_in_a_folder_with_a_line_feed_in_its_name,
+        ),
+        ("a copy stopped by a signal", a_copy_stopped_by_a_signal),
         (
             "an interrupt of both processes",
             an_interrupt_of_both_processes,
@@ -1102,6 +1332,10 @@ fn main() {
     #[cfg(target_os = "linux")]
     cases.extend([
         ("a wait that fails", a_wait_that_fails as fn()),
+        (
+            "a working folder that cannot be read",
+            a_working_folder_that_cannot_be_read,
+        ),
         (
             "a copy that ends with another code than it said",
             a_copy_that_ends_with_another_code_than_it_said,

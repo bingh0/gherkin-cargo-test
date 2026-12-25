@@ -42,7 +42,8 @@ does not cover work the step detached.
   than 60 seconds old, so that runs at once no longer remove each other's
   file; relative feature folders and manifest paths are resolved once, when the
   run builds its trials; and a placed manifest whose pending file cannot be
-  removed is no longer reported as not placed.
+  removed is no longer reported as not placed. And a run whose second process
+  reaches `run()` in another working folder than the first is refused.
 - **Host needs.** A scenario that a host cannot run is tagged
   `@needs:<name>`; the project declares the need once with
   `.need(name, explanation, check)`. The scenario is not run there, keeps its
@@ -106,10 +107,28 @@ What turns red, and the fix:
   creates a folder that must not exist) fails the second time. Fix: move it
   into a step, or into a definer (the function given to `.feature`): both run
   in the copy only.
-- **A `main` that changes the working folder by a relative path** before
-  `run()` now changes it twice: the second process starts in the folder the
-  first had moved to. The run can then read other feature files and still be
-  green. Fix: change it by an absolute path.
+- **A `main` that changes the working folder** before `run()` now runs that
+  change twice: the second process starts in the folder the first had changed
+  to. When the two processes reach `run()` in different folders (a relative
+  path or a path joined to `current_dir()` that can be followed twice, a
+  temporary folder made afresh by each), the run is refused with
+  `copy-start-failed` and no scenario runs. Where the second change fails and
+  `main` panics or exits, the run is red with `copy-stopped`. Fix: change to a
+  folder that does not depend on the working folder, or change it in a definer
+  or a step. A definer or a step runs after `run()` has listed the feature
+  folder, so then give the feature folder and the manifest as paths from the
+  package folder. A definer runs once for each feature and a step once for each
+  scenario that has it: change the folder there only to one that comes out the
+  same each time.
+- **A `main` that takes a path from the working folder and then changes to an
+  absolute folder** before `run()` (`current_dir().join("features")`, then
+  `set_current_dir`) gets the path from the new folder in the second process.
+  Nothing is refused: the run reads and writes there, and can be green over
+  other feature files; where there is no such feature folder, it is red (the
+  feature directory does not exist). The same holds for anything else `main`
+  takes from the working folder before the move, such as a file it reads to
+  choose a `.wip` entry or a need's answer. Fix: take the paths from
+  `env!("CARGO_MANIFEST_DIR")`.
 - **A `main` that clears the environment** before `run()` must keep the
   variable `GCT_SUPERVISED_RUN`. Without it each copy starts another copy, and
   the run is refused with `copy-start-failed` after 32 of them.
@@ -284,7 +303,8 @@ names that are printed.
   same way.
 - `copy-start-failed`: every reason after "could not start: " that is not a
   system error was worded in the build: the temporary folder inside the
-  project, too many runs waiting, more than 8 runs nested.
+  project, too many runs waiting, more than 8 runs nested, and `run()` reached
+  in another working folder than the first process's.
 - `early-exit`: the form for several scenarios running at once (each test name
   in quotes, joined by "; "); after a failure, the scenario named is the one
   that failed last.

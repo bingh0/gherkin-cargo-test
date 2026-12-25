@@ -3514,7 +3514,16 @@ impl Features {
     /// scenario: it starts this same binary again, with the same arguments,
     /// environment and standard streams, and that copy runs the trials. So the
     /// code before `run()` in a target's `main` runs twice, once in each
-    /// process. The first process then judges how the copy ended:
+    /// process. Both must reach `run()` in the same working folder, or nothing
+    /// runs (`copy-start-failed`; a folder made afresh by each process too):
+    /// change it to a folder that does not depend on the working folder, or
+    /// change it in a definer or a step, and then give the feature folder and
+    /// the manifest as paths from the package folder. A second relative change
+    /// that finds no folder fails in `main` itself instead (`copy-stopped`). A
+    /// path that `main` takes from the working folder before it changes to an
+    /// absolute folder is taken from that folder in the copy, and nothing is
+    /// refused: take it from `env!("CARGO_MANIFEST_DIR")`. The first process
+    /// then judges how the copy ended:
     ///
     ///  - a copy that something ended with code 0 while a scenario was running,
     ///    or after one failed, is red (`early-exit`);
@@ -3564,6 +3573,12 @@ impl Features {
 
     /// The run itself, in the supervised copy.
     fn run_as_copy(self, copy: &'static supervise::Copy) -> ! {
+        // Before anything is built: a copy in another folder than the first
+        // process's reads and writes nothing of it. The supervisor adds no
+        // line: the copy ends as it says.
+        if !copy.in_the_first_folder() {
+            end_of_copy(copy, 101);
+        }
         let args = Arguments::from_args();
         // A refusal on record ends the run red, with libtest's code for a
         // failed run, and no unwinding leaves `run()`: a caller's

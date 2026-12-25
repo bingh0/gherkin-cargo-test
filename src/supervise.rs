@@ -40,6 +40,12 @@
 //! the binary and the arguments alone). A process id is never used: inside a
 //! process namespace two processes can have the same one.
 //!
+//! The first line's last word is a digest of the canonical working folder the
+//! first process was in at `run()`. A copy that comes to `run()` in another one
+//! runs nothing (`Copy::in_the_first_folder`). It is a word of the file and not
+//! a second variable: a variable would change the names the copy is known by,
+//! and every process a step starts would inherit it.
+//!
 //! The lines after the first, each written with a single call:
 //!
 //! ```text
@@ -113,6 +119,8 @@ fn say(name: RefusalName, place: &Place, message: &str) {
 pub(crate) struct Copy {
     file: File,
     run_id: String,
+    /// The digest of the working folder the first process was in at `run()`.
+    folder: String,
     next: AtomicU64,
 }
 
@@ -157,13 +165,14 @@ fn take_the_file() -> Result<Option<Copy>, String> {
     };
     let mut head = Vec::new();
     file.read_to_end(&mut head).map_err(fault)?;
-    let Some(run_id) = head_run_id(&head) else {
+    let Some((run_id, folder)) = read_head(&head) else {
         return Ok(None);
     };
     match fs::remove_file(&path) {
         Ok(()) => Ok(Some(Copy {
             file,
             run_id,
+            folder,
             next: AtomicU64::new(1),
         })),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -171,13 +180,30 @@ fn take_the_file() -> Result<Option<Copy>, String> {
     }
 }
 
-/// The run id in the first line, when that line is for this process.
-fn head_run_id(head: &[u8]) -> Option<String> {
+/// The run id and the folder's digest in the first line, when that line is for
+/// this process. NOT SETTLED BY THE CONTRACT: a line with no folder word (only
+/// another build of the runner writes one) is for no process, like any other
+/// line the runner does not write.
+fn read_head(head: &[u8]) -> Option<(String, String)> {
     let line = std::str::from_utf8(head).ok()?.lines().next()?;
     let mut words = line.strip_prefix(FILE_HEAD)?.split_whitespace();
-    let (run_id, who) = (words.next()?, words.next()?);
+    let (run_id, who, folder) = (words.next()?, words.next()?, words.nth(1)?);
     let me = identity(&std::env::current_exe().ok()?);
-    (who == me).then(|| run_id.to_string())
+    (who == me).then(|| (run_id.to_string(), folder.to_string()))
+}
+
+/// The working folder in its canonical form: a folder reached through a link,
+/// and the verbatim form on Windows, are the same folder in both processes.
+fn working_folder() -> Result<PathBuf, String> {
+    std::env::current_dir()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("the working folder cannot be read: {e}"))
+}
+
+/// The working folder as the run's file holds it: a digest, so that the file
+/// holds nothing of the machine in clear.
+fn folder_digest(folder: &Path) -> String {
+    crate::sha256::hex(folder.as_os_str().as_encoded_bytes())
 }
 
 /// A digest of what tells the copy from a process its `main` started before
@@ -215,6 +241,31 @@ fn digest(exe: &Path, more: impl Iterator<Item = (u8, OsString)>) -> String {
 }
 
 impl Copy {
+    /// Whether this copy came to `run()` in the folder the first process was
+    /// in; when not, the line is said here. The copy starts in the folder the
+    /// first process had at `run()`, and its `main` runs again, so a `main`
+    /// that moves by a path that depends on the working folder moves twice and
+    /// could run other feature files, green. The first process cannot know
+    /// the folder it started in (no unsafe code, no new dependency).
+    pub(crate) fn in_the_first_folder(&self) -> bool {
+        let why = match working_folder() {
+            Ok(real) if folder_digest(&real) == self.folder => return true,
+            // The words of this cause are NOT YET APPROVED BY THE OWNER: listed
+            // in the hand-over of unit R2. The folder is shown as the system
+            // names it, not in the canonical form (verbatim on Windows).
+            Ok(real) => {
+                let shown = std::env::current_dir().unwrap_or(real);
+                format!(
+                    "it reached run() in the working folder {}, not the folder the first process was in. The code before run() runs in both processes: change the working folder to one that does not depend on the working folder, or change it in a definer or a step",
+                    one_line(&crate::place_text_of(&shown))
+                )
+            }
+            Err(why) => why,
+        };
+        say_start_failed(&why);
+        false
+    }
+
     /// One report, written with a single call. The error is a failing
     /// trial's message or a line at the end: a run whose supervisor cannot be
     /// told what happened is never green.
@@ -636,17 +687,23 @@ fn unplaced(report: &Report) -> Verdict {
 
 /// D59: the copy could not start, so nothing runs.
 fn start_failed(why: &str) -> ! {
+    say_start_failed(why);
+    exit(RED)
+}
+
+fn say_start_failed(why: &str) {
     let exe = std::env::current_exe()
         .map(|p| crate::place_path(&p))
         .unwrap_or_else(|_| "this test binary".to_string());
+    // The binary's path and the cause may name folders, whose names may hold a
+    // line feed: one line all the same.
     say(
         RefusalName::CopyStartFailed,
         &Place::Unplaced,
-        &format!(
+        &one_line(&format!(
             "the supervised copy of {exe} could not start: {why}. No scenario ran; the runner never runs without supervision. Fix the cause named and run again."
-        ),
+        )),
     );
-    exit(RED)
 }
 
 /// The project that holds the temporary folder, if one does: a folder with a
@@ -719,9 +776,7 @@ fn make_the_file(exe: &Path) -> Result<(File, PathBuf, String), String> {
         )
     };
     let real_temp = fs::canonicalize(&temp).map_err(fault)?;
-    let cwd = std::env::current_dir()
-        .and_then(fs::canonicalize)
-        .map_err(|e| format!("the working folder cannot be read: {e}"))?;
+    let cwd = working_folder()?;
     let is_project = |dir: &Path| dir.join("Cargo.toml").is_file();
     if let Some(project) = project_around(&cwd, &real_temp, &is_project) {
         return Err(format!(
@@ -759,7 +814,11 @@ fn make_the_file(exe: &Path) -> Result<(File, PathBuf, String), String> {
         .create_new(true)
         .open(&path)
         .map_err(fault)?;
-    let head = format!("{FILE_HEAD} {run_id} {} {kin}\n", identity(exe));
+    let head = format!(
+        "{FILE_HEAD} {run_id} {} {kin} {}\n",
+        identity(exe),
+        folder_digest(&cwd)
+    );
     if let Err(e) = file.write_all(head.as_bytes()) {
         let _ = fs::remove_file(&path);
         return Err(fault(e));

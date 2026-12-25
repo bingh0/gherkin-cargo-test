@@ -23,6 +23,7 @@ use crate::evidence::{self, Child, Command};
 /// The child's mode.
 pub const CHILD_VAR: &str = "GCT_SUPERVISED_COPY_CHILD";
 pub const PREFIX: &str = "gherkin-cargo-test: ";
+pub const DEFINER_TRACE: &str = "definer.log";
 pub const MANIFEST: &str = "features/run-manifest.ndjson";
 pub const PENDING: &str = "features/run-manifest.ndjson.pending";
 pub const OLDER: &str = "{\"run-manifest\":1}\n{\"file\":\"old.feature\",\"title\":\"an earlier run\",\"status\":\"passed\"}\n";
@@ -31,6 +32,10 @@ pub const OLDER: &str = "{\"run-manifest\":1}\n{\"file\":\"old.feature\",\"title
 
 /// The one definition: `it does "<action>"`.
 pub fn steps<W: 'static>(reg: &mut StepRegistry<W>) {
+    // Where `main` moves, a definer leaves a trace in the folder it runs in.
+    if std::env::var(CHILD_VAR).is_ok_and(|mode| mode.contains("moves-")) {
+        fs::write(DEFINER_TRACE, "").expect("leave a trace");
+    }
     reg.define(r#"^it does "([^"]*)"$"#, |_, args, _| act(&args[0]));
 }
 
@@ -297,7 +302,46 @@ pub fn child_mode() {
         let exe = std::env::current_exe().expect("own path");
         fs::set_permissions(exe, fs::Permissions::from_mode(0o600)).expect("chmod");
     }
+    // Last before the run: a `main` that changes the working folder, in each
+    // process.
+    if mode.contains("moves-") {
+        move_before_the_run(&mode);
+    }
     features.run()
+}
+
+/// The ways a `main` changes the working folder before `run()`.
+fn move_before_the_run(mode: &str) {
+    let here = || std::env::current_dir().expect("the working folder");
+    let to = if mode.contains("moves-absolute") {
+        PathBuf::from(std::env::var_os("GCT_MOVE_TO").expect("where to"))
+    } else if mode.contains("moves-relative") {
+        PathBuf::from("sub")
+    } else if mode.contains("moves-joined") {
+        here().join("sub")
+    } else if mode.contains("moves-newline") {
+        PathBuf::from("a\nb")
+    } else if mode.contains("moves-ignored") {
+        // A `main` that does not look whether the change worked.
+        let _ = std::env::set_current_dir("sub");
+        return;
+    } else {
+        // A folder of this process's own, with the same feature file, so that
+        // the run would be green in it.
+        let fresh = here().with_file_name(format!("fresh-{}", std::process::id()));
+        fs::create_dir_all(fresh.join("features")).expect("a fresh folder");
+        fs::copy(
+            "features/counter.feature",
+            fresh.join("features/counter.feature"),
+        )
+        .expect("copy the feature file");
+        fresh
+    };
+    std::env::set_current_dir(to).expect("change the folder");
+    // In the copy only: the folder it moved to is removed, and cannot be read.
+    if mode.contains("moves-gone") && std::env::var_os("GCT_SUPERVISED_RUN").is_some() {
+        fs::remove_dir_all(here()).expect("remove the working folder");
+    }
 }
 
 // --- The project and its runs --------------------------------------------------

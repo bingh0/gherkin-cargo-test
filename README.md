@@ -524,7 +524,8 @@ sees a success. A process cannot judge its own exit. A second process can.
 | with code 0 after every scenario passed | green, with no line. Red when a check of the runner's own had failed (`error[copy-stopped]`), or when a manifest was asked for and is not placed (`error[unplaced-manifest]`) |
 | it could not start | red, 101, and no scenario ran: `error[copy-start-failed]` |
 
-The line comes from the supervising process, after the copy's own output:
+The line comes from the supervising process, after the copy's own output
+(a copy that refuses its working folder, below, says its line itself):
 
 ```
 gherkin-cargo-test: error[early-exit]: the process ended early, with code 0, while the scenario "Counter :: increment once" was running. The run is red. Remove the exit call, or let the step throw.
@@ -538,10 +539,33 @@ What a project must know:
 - **The code before `run()` in `main` runs twice**, once in each process. A
   definer (the function given to `.feature`) and the check of a
   [need](#host-needs-a-scenario-this-host-cannot-run) run in the copy only.
-  The copy starts in the working folder `main` had at `run()`, so a `main`
-  that changes the folder by a relative path changes it twice, and the run
-  reads and writes from the folder so reached. Keep work that must happen once (taking a port or a lock, creating a folder)
-  out of `main`.
+  Keep work that must happen once (taking a port or a lock, creating a
+  folder) out of `main`.
+- **Both processes must reach `run()` in one working folder.** The copy starts
+  in the folder `main` had at `run()`, and `main` runs again there. So a `main`
+  that changes the working folder before `run()` must change it to a folder
+  that does not depend on the working folder, or the change belongs in a
+  definer or a step, which run in the copy only. A definer runs once for each
+  feature and a step once for each scenario that has it, and the working folder
+  is the whole process's: change it there only to a folder that comes out the
+  same each time. A relative path, and a path
+  joined to `current_dir()`, are followed a second time from the folder the
+  first change led to. When the two processes reach `run()` in different
+  folders (that second change succeeds, or each process makes a temporary
+  folder of its own), the run is refused (`error[copy-start-failed]`): no
+  scenario runs and no manifest is written. Usually the second change finds no
+  such folder and fails in `main` itself: if `main` then panics or exits, the
+  run is red (`copy-stopped`), and what `main` printed stands above that line;
+  if `main` ignores the error, both processes are in one folder and the run
+  goes on.
+- **A change of folder in a definer or a step comes after `run()` has listed
+  the feature folder.** Give the feature folder and the manifest as paths from
+  the package folder (`sub/features`), also where they were relative to the
+  folder `main` changed to.
+- **What `main` takes from the working folder before it changes to an
+  absolute folder** (`current_dir().join("features")`, a `.wip` chosen by a
+  file that is there) is taken from the new folder in the second process, and
+  nothing is refused: see [Known limits](#known-limits).
 - **Keep `GCT_SUPERVISED_RUN`.** By this environment variable the copy knows
   that it is supervised. Every process a step starts inherits it. A `main`
   that clears the environment must keep it: without it each copy starts
@@ -998,7 +1022,8 @@ How it arrives depends on where the fault is:
   `unused-need` and `all-unmet` the other tests run beside it.
 - **In how the run ended** (`early-exit`, `copy-stopped`,
   `copy-start-failed`, `unplaced-manifest`, `manifest-placing-failed`): one
-  line from the supervising process, at the end.
+  line, at the end, from the supervising process (from the second process
+  where it refuses its working folder).
 - **Under a selection that leaves the failing test out** (a name filter,
   `--skip`, `--exact`, `--ignored`, `--list`) or under `--bench`, which runs
   no test: the refusal is printed once at the end of the run, and the exit
@@ -1026,7 +1051,7 @@ How it arrives depends on where the fault is:
 | `all-unmet` | every scenario of the run, or every scenario a selection reached, needs what this host lacks | run on a host that has the need, or choose other scenarios |
 | `early-exit` | the process ended with code 0 while a scenario was running, or after one failed | remove the exit call, or let the step panic |
 | `copy-stopped` | the process that runs the scenarios ended before it finished: another exit code, a signal, an exit with 0 between scenarios or after a failed check | find in the output above what ended it |
-| `copy-start-failed` | the second process could not start: the temporary folder is inside the project or cannot be written, `GCT_SUPERVISED_RUN` was removed, too many runs started at once, or runs started each other more than 8 deep | fix the cause the message names |
+| `copy-start-failed` | the second process could not start: it reached `run()` in another working folder than the first, or cannot read its own; the temporary folder is inside the project or cannot be written, `GCT_SUPERVISED_RUN` was removed, too many runs started at once, or runs started each other more than 8 deep | fix the cause the message names |
 | `unplaced-manifest` | every scenario passed, a manifest was asked for, and the run ended before it was placed | let the process end by itself after the last scenario |
 | `manifest-placing-failed` | the finished manifest could not be moved into its place, or it is in its place and the run's pending file could not be removed | make the manifest's path a file in a folder that exists and can be written; in the second case remove the file the line names |
 | `foreign-pending-file` | a file named `<manifest>.pending` that the runner did not write | move or remove it |
@@ -1248,12 +1273,23 @@ adds nothing against deliberate deception.
 - A feature file with a syntax error whose `parses` check a `--skip` leaves
   out: the run is green and places no manifest.
 - A relative manifest path and a relative feature folder are resolved once,
-  when `run()` builds its trials: a step that changes the working folder
-  changes neither the rows nor the manifest's place. A `main` that changes the
-  working folder before `run()` changes both; it must change it by an absolute
-  path. The copy starts in the folder the first process had moved to, so a
-  relative change is made twice, and the run can then read other feature files
-  and still be green.
+  when `run()` builds its trials: a definer or a step that changes the working
+  folder changes neither the rows nor the manifest's place. A `main` that changes the
+  working folder before `run()` changes both, and it must reach the same folder
+  in both processes ([A supervised run](#a-supervised-run)).
+- A path that `main` takes from the working folder before it changes to an
+  absolute folder (`current_dir().join(..)`, `canonicalize(..)`) is taken from
+  that folder in the second process. Both processes then reach `run()` in one
+  folder, so nothing is refused: a feature folder or a manifest given by such a
+  path is read or written there, the run can be green over other feature
+  files, and an older manifest stays where it was meant. Where that folder has
+  no such feature folder, the run is red (the feature directory does not
+  exist). Take the path from `env!("CARGO_MANIFEST_DIR")`. The same holds for
+  everything else `main` takes from the working folder before that move: a file
+  it reads to choose a `.wip` entry, a need's answer or `.every_need_met()`,
+  the path it puts into `ABDD_MACHINE_ENV`. The second process takes each from
+  the new folder, so a run can park or leave out what the first folder would
+  not. Read them by paths from `env!("CARGO_MANIFEST_DIR")` too.
 - A feature folder given by a link that stands outside the project and leads
   into it keeps the link's name in places and rows
   (`../../outside/link/a.feature`).

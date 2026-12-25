@@ -205,6 +205,7 @@ fn a_report_that_cannot_be_written_is_an_error() {
     let copy = Copy {
         file: File::open(&path).unwrap(),
         run_id: placing::new_run_id(),
+        folder: String::new(),
         next: AtomicU64::new(1),
     };
     let start = copy.start("F :: a");
@@ -223,7 +224,7 @@ fn only_a_fresh_file_of_the_same_kind_is_a_waiting_run() {
     fs::create_dir(&dir).unwrap();
     let make = |name: &str, kin: &str| {
         let path = dir.join(name);
-        fs::write(&path, format!("{FILE_HEAD} id who {kin}\nplan 1\n")).unwrap();
+        fs::write(&path, format!("{FILE_HEAD} id who {kin} folder\nplan 1\n")).unwrap();
         path
     };
     make("gherkin-cargo-test-b-1.run", "kin");
@@ -259,4 +260,36 @@ fn a_pending_file_left_behind_is_not_a_manifest_left_unplaced() {
          run is red. Remove that file, make sure this process can remove files in its folder, and \
          run again."
     );
+}
+
+/// The first line is for this process only when it names it and holds the
+/// folder's word; a line without that word (another build's) is for none.
+#[test]
+fn the_first_line_holds_the_folder_of_the_first_process() {
+    let exe = std::env::current_exe().unwrap();
+    let me = identity(&exe);
+    let read = |words: &str| read_head(format!("{FILE_HEAD} {words}\nplan 1\n").as_bytes());
+    let want = Some(("id".to_string(), "folder".to_string()));
+    assert_eq!(read(&format!("id {me} kin folder")), want);
+    assert_eq!(read(&format!("id {me} kin")), None);
+    assert_eq!(read("id other kin folder"), None);
+}
+
+/// The run's file holds the folder as a digest: nothing of the machine in
+/// clear, and one word whatever the folder's name holds.
+#[test]
+fn the_folder_is_held_as_one_word_that_does_not_show_it() {
+    let word = folder_digest(Path::new("/a folder/with a space"));
+    assert_eq!(word.len(), 64, "{word}");
+    assert!(word.bytes().all(|b| b.is_ascii_hexdigit()), "{word}");
+}
+
+/// The writer of the first line uses that digest.
+#[test]
+fn the_runs_file_ends_its_first_line_with_the_folders_digest() {
+    let (_file, path, _) = make_the_file(&std::env::current_exe().unwrap()).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let word = folder_digest(&working_folder().unwrap());
+    assert!(text.ends_with(&format!(" {word}\n")), "{text}");
 }
