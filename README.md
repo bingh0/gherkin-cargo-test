@@ -1350,10 +1350,15 @@ adds nothing against deliberate deception.
 
 **Not run.** On Windows and on macOS 0.13.0 has run only in this repository's
 CI (every test target, and the targets that start processes or race ten times
-each), never in another project. On Windows the place of a path in the verbatim
-form (`\\?\C:\...`) or relative to a drive (`C:folder`) is not proved. A killed
-process there has a code, 1, and no signal: a killed copy ends the run with exit
-status 1, and its line reads "ended with code 1".
+each), never in another project. On Windows that includes a feature folder and
+a manifest given in the verbatim form (`\\?\C:\...`), relative to a drive
+(`C:folder`) or by a short (8.3) name, and a run with relative paths from a
+mapped drive or a network share. Two forms have not run: a path with a root and
+no drive (`\folder`), and a folder on a share given by its path on the drive. By
+reading, a message can show their place by a longer way than needed, and the
+manifest's rows are right. A killed process there has a code, 1, and no signal:
+a killed copy ends the run with exit status 1, and its line reads "ended with
+code 1".
 cargo-nextest was not installed where this release was built: its case was
 imitated by setting its variable and passing `--exact`.
 

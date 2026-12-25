@@ -43,7 +43,10 @@ does not cover work the step detached.
   file; relative feature folders and manifest paths are resolved once, when the
   run builds its trials; and a placed manifest whose pending file cannot be
   removed is no longer reported as not placed. And a run whose second process
-  reaches `run()` in another working folder than the first is refused.
+  reaches `run()` in another working folder than the first is refused. On
+  Windows a manifest whose name is not valid Unicode is placed under that very
+  name, and two environment variables whose names differ in letter case only no
+  longer end a green run red.
 - **Host needs.** A scenario that a host cannot run is tagged
   `@needs:<name>`; the project declares the need once with
   `.need(name, explanation, check)`. The scenario is not run there, keeps its

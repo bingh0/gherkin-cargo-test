@@ -649,9 +649,15 @@ fn a_panic_outside_the_steps() {
 }
 
 /// A run that `main` starts before its own, which differs from it only in its
-/// arguments, or only in its binary, does not take the run's file.
+/// arguments, only in its binary, or only in the name of one variable, does not
+/// take the run's file. Windows takes two names that differ in letter case only
+/// for one, so no process can be told apart by them there.
 fn a_run_started_first_is_not_the_copy() {
-    for mode in ["args-first", "other-first"] {
+    let mut modes = vec!["args-first", "other-first", "name-first"];
+    if cfg!(unix) {
+        modes.extend(["case-first", "case-instead"]);
+    }
+    for mode in modes {
         let p = Project::new(&THREE);
         fs::copy(std::env::current_exe().unwrap(), p.dir.join("other-binary")).unwrap();
         p.run(mode, &[]).is(0, &[]);
@@ -659,6 +665,30 @@ fn a_run_started_first_is_not_the_copy() {
         assert!(said.starts_with("code Some(0)\n"), "{mode}: {said}");
         assert_eq!(p.left_in_tmp(), Vec::<String>::new());
     }
+}
+
+/// A variable that the test binary is given twice reaches the copy once, and
+/// the copy knows itself all the same. std's own `Command` gives no variable
+/// twice. bash does: it passes on a variable whose name it cannot use, and
+/// then the function it exports under that name.
+#[cfg(target_os = "linux")]
+fn a_variable_given_twice() {
+    let p = Project::new(&THREE);
+    let by_bash = |program: &[&str]| {
+        let given = "twice() { :; }; export -f twice; exec \"$@\"";
+        let mut cmd = p.command_of("bash".as_ref(), "manifest", &["-c", given, "bash"]);
+        cmd.args(program).env("BASH_FUNC_twice%%", "no function");
+        Ran::of(cmd.output().expect("run bash"))
+    };
+    // Counted and not shown: the evidence of a red case prints this output.
+    let count = ["grep", "-zc", "^BASH_FUNC_twice%%=", "/proc/self/environ"];
+    assert_eq!(by_bash(&count).stdout, "2\n", "bash gave it once");
+    p.write(MANIFEST, OLDER);
+    let exe = std::env::current_exe().unwrap();
+    by_bash(&[exe.to_str().expect("a path in UTF-8")]).is(0, &[]);
+    let passed = [("one", "passed"), ("three", "passed"), ("two", "passed")];
+    assert_eq!(p.read(MANIFEST), rows(&passed));
+    assert_eq!(p.read("starts.log"), "start\nstart\n", "one copy");
 }
 
 /// The variable set by hand: a depth no run writes, and a path that is no
@@ -1419,6 +1449,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     cases.extend([
         ("a wait that fails", a_wait_that_fails as fn()),
+        ("a variable given twice", a_variable_given_twice),
         (
             "a working folder that cannot be read",
             a_working_folder_that_cannot_be_read,

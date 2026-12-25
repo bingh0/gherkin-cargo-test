@@ -214,9 +214,16 @@ fn folder_digest(folder: &Path) -> String {
 /// variables. Not their values, nor the working folder: a `main` may change
 /// those differently each time it runs. A digest, so that the file holds
 /// nothing of the environment.
+///
+/// The names as a child of this process gets them: `Command` gives one of two
+/// names that the system takes for one (on Windows, two that differ in letter
+/// case only; on Unix, one name given twice), and so the copy has one.
 fn identity(exe: &Path) -> String {
-    let mut names: Vec<_> = std::env::vars_os()
-        .map(|(name, _)| name)
+    let mut as_given = Command::new(exe);
+    as_given.envs(std::env::vars_os());
+    let mut names: Vec<_> = as_given
+        .get_envs()
+        .map(|(name, _)| name.to_os_string())
         .filter(|name| name != RUN_VAR)
         .collect();
     names.sort();
@@ -313,12 +320,7 @@ impl Copy {
     pub(crate) fn write_pending(&self, manifest: &Path, text: &str) -> Result<(), Fault> {
         let real = placing::real_place(manifest)?;
         placing::write_pending(&real, text, &self.run_id)?;
-        let path = path_bytes(&real);
-        let mut report = format!("manifest {} {}\n", path.len(), text.len()).into_bytes();
-        report.extend_from_slice(&path);
-        report.extend_from_slice(text.as_bytes());
-        report.push(b'\n');
-        self.tell(&report).map_err(Fault::Io)
+        self.tell(&manifest_report(&real, text)).map_err(Fault::Io)
     }
 
     /// The last report: the code this process is about to end with.
@@ -337,6 +339,20 @@ pub(crate) fn note_refusal() {
     }
 }
 
+/// The report of a manifest: both lengths come first, so that neither the path
+/// nor the text can end it early, whatever bytes they hold.
+fn manifest_report(real: &Path, text: &str) -> Vec<u8> {
+    let path = path_bytes(real);
+    let mut report = format!("manifest {} {}\n", path.len(), text.len()).into_bytes();
+    report.extend_from_slice(&path);
+    report.extend_from_slice(text.as_bytes());
+    report.push(b'\n');
+    report
+}
+
+// On Unix and on Windows a path crosses to the supervisor as the system holds
+// it and never as text: a name need not be Unicode.
+
 #[cfg(unix)]
 fn path_bytes(path: &Path) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
@@ -349,12 +365,30 @@ fn path_from(bytes: &[u8]) -> PathBuf {
     PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    let units = path.as_os_str().encode_wide();
+    units.flat_map(u16::to_le_bytes).collect()
+}
+
+#[cfg(windows)]
+fn path_from(bytes: &[u8]) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    let units = bytes
+        .chunks_exact(2)
+        .map(|u| u16::from_le_bytes([u[0], u[1]]));
+    PathBuf::from(OsString::from_wide(&units.collect::<Vec<u16>>()))
+}
+
+// Any other system: as text, so a path that is not Unicode is changed there.
+
+#[cfg(not(any(unix, windows)))]
 fn path_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().into_owned().into_bytes()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn path_from(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }

@@ -224,13 +224,16 @@ fn clear_leftovers(real: &Path) -> Result<(), Fault> {
     let (Some(folder), Some(name)) = (pending.parent(), pending.file_name()) else {
         return Ok(());
     };
-    let prefix = format!("{}.", name.to_string_lossy());
+    let mut prefix = name.to_os_string();
+    prefix.push(".");
     for entry in fs::read_dir(folder).map_err(io_fault("read the folder", folder))? {
         let entry = entry.map_err(io_fault("read the folder", folder))?;
+        // The names as they are: one that is not Unicode has no text.
         let own = entry
             .file_name()
-            .to_str()
-            .and_then(|n| n.strip_prefix(&prefix))
+            .as_encoded_bytes()
+            .strip_prefix(prefix.as_encoded_bytes())
+            .and_then(|id| std::str::from_utf8(id).ok())
             .is_some_and(is_run_id);
         if !own {
             continue;

@@ -481,6 +481,43 @@ fn only_the_runners_own_transient_files_are_cleared() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Names are compared as they are, not as text: a leftover under a name that
+/// is not Unicode is cleared, and a file whose name only reads the same as text
+/// (U+FFFD where the odd byte is) is another manifest's. macOS makes no file
+/// of such a name.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn a_leftover_under_a_name_that_is_not_unicode_is_cleared() {
+    #[cfg(unix)]
+    let odd: OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xFF]);
+    #[cfg(windows)]
+    let odd: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xD800]);
+    let dir = folder("not-unicode");
+    let mut name = OsString::from("m");
+    name.push(&odd);
+    let real = dir.join(name);
+    let same_as_text = dir.join(real.file_name().unwrap().to_string_lossy().as_ref());
+    assert_ne!(real, same_as_text);
+    let left = transient_path(&real, OTHER);
+    let mut no_id = with_suffix(&pending_path(&real), ".").into_os_string();
+    no_id.push(&odd);
+    let keep = [
+        transient_path(&same_as_text, OTHER),
+        with_suffix(&pending_path(&real), ".backup"),
+        PathBuf::from(no_id),
+    ];
+    for path in keep.iter().chain([&left]) {
+        fs::write(path, pending_text(MANIFEST, OTHER)).unwrap();
+        dated(path, OLD);
+    }
+    write_pending(&real, MANIFEST, ID).unwrap();
+    assert!(!left.exists(), "{left:?} was left");
+    for path in &keep {
+        assert!(path.exists(), "{path:?} is not this manifest's leftover");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A leftover is cleared only when it is old: a younger file may be the one
 /// another live run is about to rename. A date ahead of the clock is judged by
 /// its distance too, so a dead file never stays young for good.

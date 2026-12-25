@@ -126,6 +126,29 @@ fn the_runs_file_is_read_as_it_was_written() {
     assert_eq!(read.finished, Some(101));
 }
 
+/// The manifest's path crosses to the supervisor unharmed, whatever it holds.
+/// These bytes hold a zero, a line feed and the words of a report, and are
+/// Unicode neither on Unix nor on Windows, which takes them two by two: some of
+/// those are lone surrogates. The path and the text each hold a letter of two
+/// bytes: a length is a number of bytes, not of letters.
+#[test]
+fn any_path_crosses_to_the_supervisor_as_it_is() {
+    let mut bytes: Vec<u8> = (0..=255).rev().collect();
+    bytes.extend("\nrefused\nfinished 3\né".as_bytes());
+    assert_eq!(bytes.len() % 2, 0, "Windows has no path of half a unit");
+    let real = path_from(&bytes);
+    assert_eq!(real.to_str(), None);
+    let text = "{\"é\":1}\n";
+    let mut lines = b"plan 0\n".to_vec();
+    lines.extend(manifest_report(&real, text));
+    lines.extend(b"finished 0\n");
+    let read = read_report(&lines);
+    let written = read.written.expect("the manifest");
+    assert_eq!(path_bytes(&written.real), bytes);
+    assert_eq!((written.real, &*written.text), (real, text));
+    assert_eq!((read.refused, read.finished), (false, Some(0)));
+}
+
 #[test]
 fn a_name_stays_on_one_line_as_the_siblings_does() {
     assert_eq!(one_line("a\r\nb\nc\rd"), "a\\nb\\nc\rd");

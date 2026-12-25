@@ -246,6 +246,25 @@ pub fn child_mode() {
             c.args(["warmup", "--list"]);
         });
     }
+    // As many variables, one of them under another name.
+    if mode.contains("name-first") && std::env::var_os("GCT_INSTEAD").is_none() {
+        run_first(&own, |c| {
+            c.args(&args).env_remove("TEMP").env("GCT_INSTEAD", "1");
+        });
+    }
+    // One variable more, its name another's but for the letter case.
+    let small = CHILD_VAR.to_ascii_lowercase();
+    if mode.contains("case-first") && std::env::var_os(&small).is_none() {
+        run_first(&own, |c| {
+            c.args(&args).env(&small, "1");
+        });
+    }
+    // As many variables, one name written in the other letter case.
+    if mode.contains("case-instead") && std::env::var_os("temp").is_none() {
+        run_first(&own, |c| {
+            c.args(&args).env_remove("TEMP").env("temp", "1");
+        });
+    }
     // The same arguments and variables, another binary.
     if mode.contains("other-first") && own.file_stem() != Some("other-binary".as_ref()) {
         let other = PathBuf::from("other-binary")

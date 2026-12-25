@@ -1,17 +1,17 @@
-// What Windows and macOS were never asked (0.13.0). The release was built on
-// Linux; its README says "Not run", and the hand-overs of its units list what
-// nothing has shown on the two other systems. Each case here is one item of
-// those lists as a real run, so that CI, which runs on all three, either
-// proves the sentence or shows it wrong. The table of the items, with the
-// sentence each case stands for, is scope/0.13/handover/unit-W.md.
+// What no other target asks Windows and macOS (0.13.0). The release was built
+// on Linux, and the hand-overs of its units listed what nothing had shown on
+// the two other systems. Each case here is one item of those lists as a real
+// run, so that CI, which runs on all three, either proves the sentence or shows
+// it wrong. The table of the items, with the sentence each case stands for, is
+// scope/0.13/handover/unit-W.md.
 //
-// NOTHING HERE HAD RUN on the two systems when it was written: the Windows
-// cases were compiled for Windows and no more, the macOS cases ran on Linux
-// only where Linux can stage the same state. A red case in CI is information,
-// not an accident: its message ends with what it stands for and how to tell
-// which of three it is, the system, the runner or this test. No expectation
-// here is a guess about the system made safe: each is the README's promise or
-// the code's own claim.
+// Nothing here had run on the two systems when it was written. In the first
+// round of CI every case ran there: five were red on Windows, as expected from
+// reading the runner, and none on macOS. A red case in CI is information, not
+// an accident: its message ends with what it stands for and how to tell which
+// of three it is, the system, the runner or this test. No expectation here is a
+// guess about the system made safe: each is the README's promise or the code's
+// own claim.
 //
 // Each case makes a project in a folder of its own, runs this binary again
 // there as the project's test target (the fixture below, or the child mode of
@@ -699,9 +699,9 @@ const PENDING_LEFT_END: &str = ". The run is red. Remove that file, make sure th
 // --- Windows: a path relative to a drive (`C:name`) ---------------------------------
 
 const DRIVE_RELATIVE: Why = Why {
-    stands_for: "README, \"Not run\": \"On Windows the place of a path ... relative to a drive (`C:folder`) is not proved\", and \"Known limits\", the manifest: \"A relative manifest path and a relative feature folder are resolved once, when `run()` builds its trials\". Items: W1 and question 7 of handover/unit-R.md, W1 of unit-A.md, 3.1 of unit-B.md, 2.1 of unit-D.md.",
+    stands_for: "README, \"Not run\": CI on Windows \"includes a feature folder and a manifest given in the verbatim form (`\\\\?\\C:\\...`), relative to a drive (`C:folder`)\", and \"Known limits\", the manifest: \"A relative manifest path and a relative feature folder are resolved once, when `run()` builds its trials\". Items: W1 and question 7 of handover/unit-R.md, W1 of unit-A.md, 3.1 of unit-B.md, 2.1 of unit-D.md.",
     system: "the run is red with an error of the file system that names `C:features`: Windows did not read a path with a drive and no root from the working folder of that drive.",
-    runner: "a place that climbs (`../../features/...`), rows that are not `counter.feature`, or a manifest that is not in the project's `features` folder: `lexical_absolute` and `absolute_beside` (src/lib.rs) leave `C:name` as it is, because joining it to the working folder replaces the working folder. The README's \"resolved once\" then does not hold for such a path, and its \"not proved\" becomes a limit to say or a fault to fix (`std::path::absolute`).",
+    runner: "a place that climbs (`../../features/...`), rows that are not `counter.feature`, or a manifest that is not in the project's `features` folder: `lexical_absolute` and `absolute_beside` (src/lib.rs) leave `C:name` as it is, because joining it to the working folder replaces the working folder. `off_the_drive` makes such a path absolute before they see it (red in CI without it, green with it): it was not reached, or changed.",
     test: "the evidence shows a folder variable that is not `<drive>:features`, or a working folder on another drive than the one named.",
 };
 
@@ -768,7 +768,7 @@ fn relative_to_a_drive_paths_are_resolved_once() {
 // --- Windows: a path in the verbatim form (`\\?\C:\...`) ------------------------------
 
 const VERBATIM: Why = Why {
-    stands_for: "README, \"Not run\": \"On Windows the place of a path in the verbatim form (`\\\\?\\C:\\...`) ... is not proved\"; the comment of `absolute_beside` (src/lib.rs): a path given absolute that leads into the working folder by another name \"is written as `cwd` is\". Items: W2 of handover/unit-R.md, W1 of unit-A.md, 3.1 of unit-B.md, 2.2 of unit-D.md, 6.1 of unit-G.md, 1.3 of unit-EF.md, item 4 of ci-round-1.md.",
+    stands_for: "README, \"Not run\": CI on Windows \"includes a feature folder and a manifest given in the verbatim form (`\\\\?\\C:\\...`), relative to a drive (`C:folder`)\"; the comment of `absolute_beside` (src/lib.rs): a path given absolute that leads into the working folder by another name \"is written as `cwd` is\". Items: W2 of handover/unit-R.md, W1 of unit-A.md, 3.1 of unit-B.md, 2.2 of unit-D.md, 6.1 of unit-G.md, 1.3 of unit-EF.md, item 4 of ci-round-1.md.",
     system: "the run is red with an error of the file system (code 123) and the path in the line is a relative one, or a verbatim one with no `/` and no `..` in it: Windows did not take a well-formed path. Or the output shows the fixture's `change the working folder before the run`: Windows takes no verbatim path for a working folder.",
     runner: "code 123 and a path in the line that holds a `/` or a `..` below `\\\\?\\` (the probe's rows `path.resolved-slash` and `path.resolved-dots`): std's `Path::join` takes both out, so the runner made that path another way. Or a place or a row that begins `//?/` or holds the whole path: `absolute_beside` did not find the working folder in the verbatim path, so `relative_to` fell back to the path as given.",
     test: "the evidence shows a folder variable that is not the resolved form of the project's `features` folder.",
@@ -955,9 +955,9 @@ const OTHER_DRIVE: Why = Why {
 };
 
 const OTHER_DRIVE_RELATIVE: Why = Why {
-    stands_for: "README, \"Not run\": \"On Windows the place of a path ... relative to a drive (`C:folder`) is not proved\"; the comments of `relative_to` and `place_text_of` (src/lib.rs): \"Roots that cannot reach each other (Windows drives) fall back to the target as resolved\". Item: 2.1 of handover/unit-D.md (\"`C:features`, `D:features`) prints a wrong place\").",
+    stands_for: "README, \"Not run\": CI on Windows \"includes a feature folder and a manifest given in the verbatim form (`\\\\?\\C:\\...`), relative to a drive (`C:folder`)\"; the comments of `relative_to` and `place_text_of` (src/lib.rs): \"Roots that cannot reach each other (Windows drives) fall back to the target as resolved\". Item: 2.1 of handover/unit-D.md (\"`C:features`, `D:features`) prints a wrong place\").",
     system: "the run is red with an error of the file system that names `D:features`, and the evidence shows the variable `=D:` set to the folder above it: Windows, or std, did not take the working folder of the other drive from that variable.",
-    runner: "the place is `D:/features/counter.feature`, a well-formed path of a file that is not there: `lexical_absolute` (src/lib.rs) leaves `D:name` as it is, and `place_text_of` joins its parts with `/`, so the drive gains a root. The README's \"not proved\" becomes a limit to say or a fault to fix (`std::path::absolute`), as for `C:name`.",
+    runner: "the place is `D:/features/counter.feature`, a well-formed path of a file that is not there: `lexical_absolute` (src/lib.rs) leaves `D:name` as it is, and `place_text_of` joins its parts with `/`, so the drive gains a root. `off_the_drive` makes such a path absolute before they see it: it was not reached, or changed.",
     test: "the evidence shows no variable `=D:`, or a folder variable that is not `<other drive>:features`.",
 };
 
@@ -1617,9 +1617,9 @@ fn a_killed_supervisor_leaves_the_record_to_the_next_run() {
 
 fn a_manifest_path_that_is_not_unicode_is_placed_as_given() {
     let why = Why {
-        stands_for: "README, \"When the manifest is placed\": \"Where every scenario passed and the manifest still could not be placed, the run is red\"; the rulings behind it, D134 (\"if there's no manifest when it is requested, the run cannot be green\") and D132 (the pending file: \"after a successful check it is gone\"). Nothing says that a name that is not Unicode is another matter. Item: 1.5 of handover/unit-EF.md (\"a manifest path with an unpaired surrogate is mangled\", a limit not verified and not declared).",
+        stands_for: "README, \"When the manifest is placed\": \"Where every scenario passed and the manifest still could not be placed, the run is red\"; the rulings behind it, D134 (\"if there's no manifest when it is requested, the run cannot be green\") and D132 (the pending file: \"after a successful check it is gone\"). Nothing says that a name that is not Unicode is another matter. Item: 1.5 of handover/unit-EF.md (\"a manifest path with an unpaired surrogate is mangled\"): seen on Windows in rounds 7 and 8 of CI, and repaired since.",
         system: "the file could not be made under such a name at all (the line names the file system's error): the probe's row `path.not-unicode` says it can.",
-        runner: "a FALSE GREEN: exit status 0 and no line, nothing at the path asked for, the manifest under another name (U+FFFD where the surrogate was) and the run's own pending file left. The path goes through text between the two processes (`path_bytes` and `path_from` of src/supervise.rs are lossy off Unix). Or the run is red and says so: then the README owes the limit.",
+        runner: "a FALSE GREEN: exit status 0 and no line, nothing at the path asked for, the manifest under another name (U+FFFD where the surrogate was) and the run's own pending file left. That was the fault before the repair: the path went through text between the two processes (`path_bytes` and `path_from` of src/supervise.rs, whose pair for Windows now carries its UTF-16 units). Or the run is red and says so: the runner refuses a path that it takes on Unix.",
         test: "the evidence shows a manifest variable without the lone surrogate.",
     };
     let p = Project::new(&THREE);
@@ -1643,9 +1643,9 @@ fn a_manifest_path_that_is_not_unicode_is_placed_as_given() {
 
 fn two_variables_that_differ_in_letter_case_only() {
     let why = Why {
-        stands_for: "README, \"A supervised run\": the supervising process \"starts the same test binary again, with the same arguments, environment and standard streams\". Item: 1.2 of handover/unit-EF.md (\"variables that differ only in case make the copy's digest differ; red after the manifest was placed\"), a limit not verified and not declared.",
+        stands_for: "README, \"A supervised run\": the supervising process \"starts the same test binary again, with the same arguments, environment and standard streams\". Item: 1.2 of handover/unit-EF.md (\"variables that differ only in case make the copy's digest differ; red after the manifest was placed\"): seen on Windows in rounds 7 and 8 of CI, and repaired since.",
         system: "the run is red with an error of another program than the runner: the block of variables made by `env` lacks what the run needs (the evidence has its output).",
-        runner: "`copy-stopped` with code 0 below a green run, and the manifest replaced all the same: the copy has one of the two variables, so its digest of the names (`identity`, src/supervise.rs) is not the one in the run's file, it does not know itself and supervises a copy of its own. Then 1.2 is real, and the README owes the limit or the code the fix.",
+        runner: "`copy-stopped` with code 0 below a green run, and the manifest replaced all the same: the copy does not know itself and supervises a copy of its own. That was the fault before the repair: the copy has one of the two variables, and the digest in the run's file held both names (`identity`, src/supervise.rs, which now takes the names a child gets).",
         test: "the evidence shows no run of `env`, or one without the two variables among its arguments.",
     };
     let p = Project::new(&THREE);
