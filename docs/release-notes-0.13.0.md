@@ -1,0 +1,387 @@
+# 0.13.0 release notes (release candidate, held): a release of refusals
+
+These are the notes of a **release candidate that is held**. It is published
+together with the release candidate of the JavaScript runner,
+gherkin-node-test, so it carries no date yet.
+
+0.13.0 closes six known ways for a run to go green without earning it: a
+pattern that binds part of a sentence; a character in a feature file that a
+reader cannot see; two scenarios that share one test name; a step that ends
+the process with a success code; a manifest written before the run is over;
+and a scenario a host cannot run, which the runner could not tell from one
+that ran. Each is now a refusal with a short fixed name, a red run, or a
+manifest that is withheld. Every one of them is a refusal from the first day,
+never a warning first.
+
+The verdict has one edge, written the same in both runners' READMEs: the
+verdict covers what a step returned or awaited, and the process's exit; it
+does not cover work the step detached.
+
+## What is new
+
+- **Named refusals.** Each new refusal prints `<place>: error[<name>]:
+  <message>`, with the feature file and line, or the file and line of the code
+  that made the definition or declaration. The message says what to do. The
+  README has [one table of every name](../README.md#named-refusals).
+- **Whole-sentence patterns.** A pattern given to `define` must start with
+  `^` and end with `$`, so that it matches a whole sentence and never a part
+  of one.
+- **Refused characters.** A feature file that holds a character a reader
+  cannot see for what it is, or bytes that are not UTF-8, is refused. A single
+  byte-order mark at the start of a file is skipped.
+- **Names that collide.** Two feature files of one folder with one feature
+  name, and two scenarios with one test name, are refused.
+- **The run is supervised.** `Features::run()` starts the test binary a second
+  time and runs the scenarios in that copy. The first process watches how the
+  copy ends. A copy that something ends early is red.
+- **The manifest is placed, never written over.** The copy writes the manifest
+  beside its place as `<manifest>.pending`. The first process moves it in when
+  the copy has ended as a complete run does. A run that ends early, and a run
+  with a refusal, place nothing and leave the older manifest. Changed since the
+  release candidate: a leftover temporary file is cleared only once it is more
+  than 60 seconds old, so that runs at once no longer remove each other's
+  file; relative feature folders and manifest paths are resolved once, when the
+  run builds its trials; and a placed manifest whose pending file cannot be
+  removed is no longer reported as not placed. And a run whose second process
+  reaches `run()` in another working folder than the first is refused. On
+  Windows a manifest whose name is not valid Unicode is placed under that very
+  name, and two environment variables whose names differ in letter case only no
+  longer end a green run red.
+- **Host needs.** A scenario that a host cannot run is tagged
+  `@needs:<name>`; the project declares the need once with
+  `.need(name, explanation, check)`. The scenario is not run there, keeps its
+  step code, and is recorded in the manifest as `unmet`. `.every_need_met()`
+  declares a host that must run everything.
+
+## The upgrade section
+
+### Who turns red on upgrade, and the fix
+
+Measured before this release, by reading and by running the checks over the
+files. Then the two suites of the first project below were run on a copy,
+with 0.12.0 and with the code of this release: all 948 tests ended the same
+way, and both manifests were the same byte for byte. Two tests failed once on
+a port that was in use, and passed when they were run again.
+
+- **Patterns.** The 258 patterns in the step code of one project that uses
+  the runner: none is refused. In this repository the only patterns refused
+  were six written loose on purpose, in tests about ambiguous steps.
+- **Refused characters.** The 37 feature files of this repository, 34 of a
+  second project and 705 of the JavaScript runner's repository: none is
+  refused.
+- **Names.** The 19 folders of feature files in this repository and the 2
+  folders of the second project: none is refused.
+- **Need tags.** 140 tag lines in this repository and 2,297 in the 134
+  feature files of the first project: no need tag, and no word that looks
+  like one.
+
+What turns red, and the fix:
+
+- **A pattern that does not start with `^` and end with `$`, that has a bar
+  outside every group, or that has the multi-line flag**: `whole-sentence`.
+  The test target stops before any scenario, with exit status 101. Fix: write
+  the pattern as the message shows.
+- **A feature file with a refused character, or one that is not UTF-8**:
+  `invisible-character` or `not-utf8`. The check `<file> :: parses` of that
+  file fails and nothing of the file runs; the other files run. Fix: remove
+  the character, or save the file as UTF-8. Where the character is what the
+  scenario is about, write a visible stand-in in the feature file and build
+  the real character in step code.
+- **Two feature files of one folder that declare one feature name, or two
+  scenarios that would get one test name**: `duplicate-feature-name` or
+  `duplicate-test-name`. One failing test named `refused: <name>` is the whole
+  run of that folder; no scenario of it runs. Fix: rename one.
+- **A tag line with a word that looks like a need tag and is not one**
+  (`@need:sandbox`, `@needs`, or `needs:sandbox` with no `@`):
+  `near-miss-need-tag`. Fix: write `@needs:` and the name, or rename the tag.
+- **A step that ends the process with code 0** (`std::process::exit(0)`)
+  while a scenario is running, or after a scenario failed: `early-exit`, exit
+  status 101. In 0.12.0 such a run was green. Fix: remove the exit call, or
+  let the step panic.
+- **Something that ends the test process early in another way** (another exit
+  code, a signal, an abort): one `copy-stopped` line is added to the output.
+  Such a run was red before too; an exit code other than 0 is kept.
+- **A script that stops the test process by its process id** now stops the
+  supervising process only: the copy runs on to its end, and its manifest is
+  not placed. In 0.12.0 there was one process, and the run stopped. Until the
+  copy ends, a script that reads the run's output waits for it, also past a
+  time limit of its own. Fix: send the signal to the process group of the test,
+  which holds both processes.
+- **Code before `run()` in a test target's `main`** now runs twice, once in
+  each process. Code there that must run once (it takes a port or a lock, it
+  creates a folder that must not exist) fails the second time. Fix: move it
+  into a step, or into a definer (the function given to `.feature`): both run
+  in the copy only.
+- **A `main` that changes the working folder** before `run()` now runs that
+  change twice: the second process starts in the folder the first had changed
+  to. When the two processes reach `run()` in different folders (a relative
+  path or a path joined to `current_dir()` that can be followed twice, a
+  temporary folder made afresh by each), the run is refused with
+  `copy-start-failed` and no scenario runs. Where the second change fails and
+  `main` panics or exits, the run is red with `copy-stopped`. Fix: change the
+  folder first of all, and to one fixed folder, the same in both processes (a
+  path under `env!("CARGO_MANIFEST_DIR")`, for example). A temporary folder
+  needs one path for both processes, made with `create_dir_all`, not a new name
+  for each: two runs at once then share it. Or change it in a definer or a
+  step. A definer or a step runs after `run()` has listed the feature folder,
+  so then give the feature folder and the manifest as paths from the package
+  folder. A definer runs once for each feature and a step once for each
+  scenario that has it: change the folder there only to one that comes out the
+  same each time.
+- **A `main` that takes a path from the working folder and then changes to an
+  absolute folder** before `run()` (`current_dir().join("features")`, then
+  `set_current_dir`) gets the path from the new folder in the second process.
+  Nothing is refused: the run reads and writes there, and can be green over
+  other feature files; where there is no such feature folder, it is red (the
+  feature directory does not exist). The same holds for anything else `main`
+  takes from the working folder before the move, such as a file it reads to
+  choose a `.wip` entry or a need's answer. Fix: take the paths from
+  `env!("CARGO_MANIFEST_DIR")`.
+- **A `main` that clears the environment** before `run()` must keep the
+  variable `GCT_SUPERVISED_RUN`. Without it each copy starts another copy, and
+  the run is refused with `copy-start-failed` after 32 of them.
+- **A temporary folder inside the project** (`TMPDIR` set to a folder of the
+  package, for example): `copy-start-failed`, and no scenario runs. Fix: set
+  the temporary folder outside the project.
+- **Code that reads the manifest inside the run that writes it** (a step, a
+  cleanup) finds no manifest of this run: it is placed after the copy has
+  ended. Fix: read it after the test process has ended.
+- **A project that calls `Features::run_with` or `Features::build_trials`
+  with `.manifest(...)`** gets no manifest from them. Only `run()` places one.
+- **A file of your own named `<manifest>.pending`**: `foreign-pending-file`,
+  and no scenario runs. Fix: move or remove it.
+- **Code that builds a `ParsedFeature` field by field, or takes one apart
+  without `..`**, no longer compiles: the struct has the new public field
+  `tag_lines`. **Code that matches `LintRule` without a `_` arm** no longer
+  compiles: the enum has the new variants `InvisibleCharacter` and
+  `NearMissNeedTag`. Fix: add `..` or the arm.
+- **A script that reads the error stream of `gct-lint` for a file that is not
+  UTF-8**: the line is now a finding on standard output, with the name
+  `not-utf8`, and counts as one error.
+- Add `*.ndjson.pending` and `*.ndjson.pending.*` to `.gitignore`. A run that
+  was killed, or whose manifest could not be placed, leaves
+  `<manifest>.pending` beside the manifest; a run killed while it writes can
+  leave `<manifest>.pending.<id>`. The next run that places the manifest
+  clears both, the second once it is more than 60 seconds old; on Windows it
+  also stays while another program has it open.
+
+Refusals that existed in 0.12.0 keep their words and have no name. In 0.13.0
+only the refusals it adds carry one.
+
+### Every new refusal, its message and its fix
+
+The message as printed after `error[<name>]: `; `<...>` marks what the runner
+fills in. The message says what to do, in its last sentences.
+
+| Name | Message |
+|---|---|
+| `whole-sentence` | the pattern `<pattern>` is not written in the whole-sentence form: `<each fault: it does not start with ^ / it does not end with $ / it has a bar outside every group / it has the multi-line flag>`. Write it as `<the accepted form>`. The pattern may still be correct; it is refused because the check reads how a pattern is written, never what it means. |
+| `invisible-character` | column `<column>` holds U+`<code point>` `<name>`, a character a reader cannot see for what it is. Nothing from this file runs. Remove or replace it; a text that needs it names it by its number and builds it in step code. |
+| `not-utf8` | the file holds a sequence of bytes that is not valid UTF-8, beginning with the byte 0x`<byte>` (a file saved in an older encoding holds bytes like it). Nothing from this file runs, and no bad byte is read as a replacement character. Save the file as UTF-8. |
+| `duplicate-feature-name` | the feature name "`<name>`" is also declared by `<file>:<line>`. Give each feature file in a folder a name of its own. |
+| `duplicate-test-name` | the scenario "`<title>`" has the test name "`<test name>`", which the scenario "`<other title>`" at `<file>:<line>` also has. A test name points at one scenario; rename one of them, avoiding " :: " inside a feature name or title. |
+| `undeclared-need` | the tag @needs:`<name>` names the need "`<name>`", which the needs of "`<dir>`" do not declare. Declare it there once, with a sentence and a check, or pass the existing declaration to "`<dir>`", or remove the tag. |
+| `unused-need` | the needs of "`<dir>`" declare "`<name>`", and no scenario in "`<dir>`" carries @needs:`<name>`. Remove it from the needs of "`<dir>`", or tag the scenarios there that need it. |
+| `unexplained-need` | the need "`<name>`" `<has no explanation / is explained in one word ("<word>")>`. Explain it in a sentence, such as "These scenarios start a sandbox, and this host cannot make one." |
+| `undecided-need` | the check of the need "`<name>`" raised an error: `<the panic's message>`. A need is never taken as present or lacking on a guess. Make the check answer true or false, at once and without waiting. |
+| `duplicate-need` | the need "`<name>`" is declared a second time; the first declaration is at `<place>`. A need has one declaration: keep one. |
+| `invalid-need-name` | the need name "`<name>`" cannot be written in a need tag. Use lowercase letters, digits and hyphens, beginning with a letter, such as "sandbox-tool". |
+| `near-miss-need-tag` | `<the tag <tag> / the word <word> on this tag line>` looks like a need tag and is not one. Write a need tag as @needs: and the need's name, in lowercase letters, digits and hyphens, beginning with a letter, such as @needs:sandbox; put each tag after its own @. |
+| `host-lacks-need` | this host is declared to have every need, and the check of the need "`<name>`" answered no. Give the host what it lacks, or stop declaring that it has every need. |
+| `all-unmet` | no scenario ran in "`<dir>`"`< under the name filter "<filter>">`: `<count>` scenario(s) need what this host lacks (`<needs>`)`< and the rest are skipped>`. A run in which nothing ran is never green. Run it on a host that has `<needs>`, or choose other scenarios. |
+| `early-exit` | the process ended early, with code 0, `<while the scenario "<test name>" was running / while these scenarios were running: "<test name>"; "<test name>" / after the scenario "<test name>" had failed>`. The run is red. Remove the exit call, or let the step throw. |
+| `copy-stopped` | the supervised copy `<was stopped by signal <number> / ended with code <code>>` before it finished. The run is red`< with code <code>>`. A step may have ended the process, or something outside stopped it, such as a job's time limit: find which in the output above. |
+| `copy-start-failed` | the supervised copy of `<test binary>` could not start: `<why>`. No scenario ran; the runner never runs without supervision. Fix the cause named and run again. |
+| `unplaced-manifest` | the run ended before its manifest `<path>` was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario. |
+| `manifest-placing-failed` | the manifest could not be placed when the process ended: `<reason>`. The run is red. Make the manifest's path one this process can write, a file in a folder that exists, and run again. |
+| `foreign-pending-file` | this file has the name of the manifest's pending file and does not carry the runner's mark, so the runner does not touch it and writes no manifest. Move or remove it. |
+
+`manifest-placing-failed` has a second message, for a manifest that is in its
+place while the run's own pending file could not be removed: "the manifest was
+placed, and its pending file could not be removed: `<reason>`. The run is red.
+Remove that file, make sure this process can remove files in its folder, and
+run again."
+
+A step in Rust fails with a panic. The words "let the step throw" in
+`early-exit` are the words both runners print; read them as "let the step
+panic".
+
+### A wrapper skip becomes a declared host need
+
+This heading is in the JavaScript runner's notes. It has no Rust form: a Rust
+test file has no wrapper around the test function that could skip a scenario,
+so there is nothing to turn into a need. A project that kept such scenarios
+out of a host's run in another way (a name filter in a script, a `@skip` tag
+on some hosts) can now tag them `@needs:<name>` and declare the need:
+
+```rust
+use gherkin_cargo_test::{Features, StepRegistry};
+use std::process::Command;
+
+#[derive(Default)]
+struct Jobs;
+
+fn job_steps(_reg: &mut StepRegistry<Jobs>) {}
+
+fn main() {
+    Features::new("features")
+        .feature("jobs", job_steps)
+        .need(
+            "sandbox",
+            "These scenarios start a sandbox, and this host cannot make one.",
+            || Command::new("bwrap").arg("--version").output().is_ok_and(|o| o.status.success()),
+        )
+        .manifest("features/run-manifest.ndjson")
+        .run()
+}
+```
+
+The check depends on the host only, and answers `true` or `false` at once.
+
+**An outline row that needs something its neighbours do not.** A need tag
+stands on a feature, a scenario or an outline, not on one row. Move such a row
+into a scenario of its own, or into an outline of its own that carries the
+tag.
+
+### The new manifest status `unmet`, and its readers
+
+A scenario this host could not run is recorded with the status `unmet`. The
+manifest's format version does not change (`{"run-manifest":1}`): a new status
+value is not a format change. Manifests of two hosts can now differ (`unmet`
+on one, `passed` on the other).
+
+- **gherkin-trace 0.4.0** reads `unmet` and the need tags: upgrade to it before
+  you adopt them. 0.3.0 reads the status only, and older versions refuse a
+  manifest that holds it.
+- From 0.4.0 it lists a change of a scenario's needs as a change after review.
+  Adopting need tags on scenarios already reviewed is such a change: sanction
+  it in gherkin-trace as you sanction any reviewed change.
+
+### The differences between the runners
+
+The README table
+[Deviations from gherkin-node-test](../README.md#deviations-from-gherkin-node-test)
+lists each difference from the JavaScript runner. Among the rows that 0.13.0
+adds: the run is supervised by a second process; at an early exit every
+scenario that was running is named; an exit with code 0 between two scenarios
+is red here and green in the JavaScript runner on Node; the check of a need is a function that returns
+`bool`, so an answer other than yes or no does not compile; a refusal that a
+step raised from a registry of its own, and caught, withholds the manifest,
+which the JavaScript runner places on Node, Deno and vitest without the
+reporter; `--list` of a target with a refusal
+other than `all-unmet` ends with exit status 101.
+[What the JavaScript runner has alone](../README.md#what-the-javascript-runner-has-alone)
+says, for each refusal of the JavaScript runner that this runner does not
+print, why it is absent or what this runner does in its place.
+
+### What a project must do
+
+1. Ignore `*.ndjson.pending` and `*.ndjson.pending.*` in git.
+2. Keep `GCT_SUPERVISED_RUN` in the environment that reaches `run()`. Every
+   process a step starts inherits it; nothing but the runner should set it.
+3. Keep code that must run once out of `main` before `run()`: it runs in both
+   processes.
+4. Call `run()` for a manifest. `run_with` and `build_trials` place none.
+5. Add `..` where code builds or takes apart a `ParsedFeature`, and a `_` arm
+   where it matches `LintRule`.
+6. Upgrade gherkin-trace to 0.4.0 before the first need tag.
+
+## Names whose words the build chose or changed (for the owner's reading)
+
+The two runners share one list of names, each with the pattern of its message.
+Its names were approved on 2026-11-30, except three that are still proposed:
+`not-utf8`, `unreadable-pattern` (a name of the JavaScript runner only) and
+`manifest-placing-failed`. The words below were chosen in the build, or differ
+from that list. `RefusalName` in `src/refusal.rs` holds the
+names that are printed.
+
+- `not-utf8`: a name not in that list, with the JavaScript runner's
+  words. Proposed, not yet approved.
+- `manifest-placing-failed`: the JavaScript runner's name and words, which the
+  list gives to that runner only. Proposed for this runner, not yet
+  approved.
+- `manifest-placing-failed` when the manifest is in its place and its pending
+  file cannot be removed: words of this runner; the JavaScript runner has none
+  of its own for the case.
+- `GCT_SUPERVISED_RUN`: the name of the variable that tells a copy it is
+  supervised. Chosen in the build.
+- `copy-stopped`: the signal is printed as its number. An exit with code 0
+  between two scenarios, with none running and none failed, is printed as
+  `copy-stopped` with "ended with code 0"; the list names
+  `early-exit` for an exit with 0 and has no words for this case. A check of
+  the runner's own that failed, followed by an exit with 0, is printed the
+  same way.
+- `copy-start-failed`: every reason after "could not start: " that is not a
+  system error was worded in the build: the temporary folder inside the
+  project, too many runs waiting, more than 8 runs nested, and `run()` reached
+  in another working folder than the first process's.
+- `early-exit`: the form for several scenarios running at once (each test name
+  in quotes, joined by "; "); after a failure, the scenario named is the one
+  that failed last.
+- `duplicate-test-name`: the text adds the other scenario's title to the
+  message in the list, as the JavaScript runner's built text does.
+- `whole-sentence`: every Rust spelling of the multi-line flag is "it has the
+  multi-line flag"; the pattern is printed as the value of the string.
+- `all-unmet`: `--skip` alone is printed as "under the name filter", with no
+  pattern.
+- `duplicate-need`: a check that answers otherwise than it did earlier in the
+  same process is refused under this name.
+- Lines with no name: `refused: <name>`, the name of the failing test that
+  carries a refusal of a folder; the label `[unmet]` in test names;
+  `<file>:<line>: unmet: "<test name>" was not run on this host. It needs
+  <need>: <explanation>`; "this scenario was not run: its tag @needs:`<name>`
+  names a need that the needs of "`<dir>`" do not declare"; "the supervised
+  copy ran, but the system does not say how it ended"; the prefix
+  `gherkin-cargo-test: ` before a refusal that no failing test showed.
+- New public names of the library: `Features::need`,
+  `Features::every_need_met`, `decode_feature`, `ParsedFeature::tag_lines`,
+  `TagLine`, `LintRule::InvisibleCharacter` and `LintRule::NearMissNeedTag`
+  (printed `invisible-character` and `near-miss-need-tag`).
+- The words of a check that finds a sentence with no step code differ between
+  the runners, as they did in 0.12.0 ("would register as ignored (reported
+  green) ... mark '`<file>`' as .wip()" here). They are unchanged.
+
+## Known limits
+
+The README states every limit in one place:
+[Known limits](../README.md#known-limits). The ones a project meets first:
+
+- The runner guards against accident and against the cheap shortcut to a green
+  result, not against code written to deceive it.
+- A panic on a thread that no step joined, and a thread still running when the
+  last scenario ends, are not seen.
+- An early end is seen by `run()` only, not by `run_with` or `build_trials`.
+- `--list` of a test target with a refusal other than `all-unmet` ends with
+  exit status 101, so cargo-nextest cannot list such a target.
+- Under cargo-nextest a manifest is refused (as in 0.12.0), `unused-need` is
+  never judged, and the line of a scenario this host cannot run is not
+  printed.
+
+## How it was checked
+
+Each behaviour is proved by tests that run a real test binary in a child
+process, as cargo runs it, and read its output and exit status. Before each
+part of the release was merged, the whole suite ran green on Linux with the
+stable toolchain and with Rust 1.85, with `cargo clippy` and `cargo fmt`
+clean. The contract's scenarios are shared with the JavaScript runner and run
+here through the runner itself (`tests/features-0.13.rs`); those not built
+here are held in its register, each under the reason. An outline that holds
+rows of both runners is held there whole; its rows for this runner are proved
+by other tests of this repository. Two rows of the scenario "The Rust runner's
+supervised copy stopped from outside is red" (an interrupt from the keyboard, a
+kill from a job that timed out) are proved with a signal to the second process
+alone. One that reaches both processes, as an interrupt from the keyboard does,
+ends the run with no line of the runner, and the system records how the test
+process ended.
+
+Not run:
+
+- **Windows and macOS.** 0.13.0 has run there only in this repository's CI
+  (every test target, and the targets that start processes or race ten times
+  each), never in another project. On Windows a killed process has a code, 1,
+  and no signal: a killed copy ends the run with exit status 1, and its line
+  reads "ended with code 1".
+- **cargo-nextest.** It was not installed on the build machine. Its case was
+  imitated by setting its variable and passing `--exact`.
+- The suites of other projects, apart from the one named in the upgrade
+  section. The other measurements there were made by reading.

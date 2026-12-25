@@ -6,7 +6,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
 
+# One run is to answer every question about a system, whether or not a test
+# fails: nobody who works on this crate may have that system at hand. How to
+# fetch and read a run: tools/probe/README.md.
 jobs:
   test:
     strategy:
@@ -14,13 +18,64 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --all-targets --no-fail-fast
+      # What this system answers to the assumptions the runner's code makes.
+      # It judges nothing, so it never fails the job.
+      - name: platform probe
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          mkdir -p target/ci
+          cargo run --quiet --manifest-path tools/probe/Cargo.toml --target-dir target/probe \
+            > target/ci/probe.md 2> target/ci/probe.stderr.txt || echo "the probe ended with $?" >> target/ci/probe.md
+          cat target/ci/probe.md target/ci/probe.stderr.txt
+          cat target/ci/probe.md >> "$GITHUB_STEP_SUMMARY"
+      - name: every test target by itself
+        timeout-minutes: 60
+        run: tools/ci/run-targets.sh target/ci
       # The crate's own features + the accepted fixtures must keep parsing.
-      - run: cargo run --example parse -- features/*.feature tests/fixtures/good/*.feature
+      - name: the example parses the features
+        if: ${{ !cancelled() }}
+        run: cargo run --example parse -- features/*.feature tests/fixtures/good/*.feature
+      - name: upload the outputs, the probe's table and the kept folders
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-${{ matrix.os }}
+          path: target/ci
+          include-hidden-files: true
+
+  # The targets that start processes or race, ten times each: a fault that
+  # shows in one run of five is seen here, and not by the next change.
+  repeat:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
         shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: ten times each
+        timeout-minutes: 120
+        env:
+          RUN_LIMIT: "300"
+        run: tools/ci/run-targets.sh target/ci 10 racing
+      - name: upload the outputs and the kept folders
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: repeat-${{ matrix.os }}
+          path: target/ci
+          include-hidden-files: true
 
   lint:
     runs-on: ubuntu-latest
@@ -31,6 +86,9 @@ jobs:
           components: clippy, rustfmt
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo fmt --check
+      # The probe is a package of its own (tools/probe), so it is checked by itself.
+      - run: cargo clippy --manifest-path tools/probe/Cargo.toml --target-dir target/probe -- -D warnings
+      - run: cargo fmt --manifest-path tools/probe/Cargo.toml --check
 
   msrv:
     runs-on: ubuntu-latest

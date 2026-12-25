@@ -19,7 +19,9 @@
 //! bootstrapped opts out of the unbound-step ratchet by name via `.wip(base)`.
 //! `.manifest(path)` opts into the run manifest — a committed record of what
 //! ran, one sorted `{file, title, status}` row per scenario (see
-//! `ManifestRecorder`), byte-compatible with the node sibling's.
+//! `ManifestRecorder`), byte-compatible with the node sibling's. It is written
+//! beside its place as `<manifest>.pending` and moved in at the end of a
+//! complete run; only `run()` places it.
 //!
 //! SUPPORTED grammar (the practical core, guarded loudly):
 //!   Feature:            one per file, required
@@ -43,6 +45,11 @@
 //!                       on Feature: apply to all its scenarios; all other tags
 //!                       (e.g. @AC3) are carried but have no effect. @only is
 //!                       REJECTED loudly — use `cargo test <name filter>`.
+//!                       `@needs:<name>` says the scenario needs something
+//!                       of the host (`Features::need`): where the need's
+//!                       check answers no, the scenario is not run, its trial
+//!                       is ignored under the label `[unmet]`, and its
+//!                       manifest status is `unmet`.
 //!                       Combining @skip/@todo/@only on one scenario is a loud
 //!                       parse error — runners disagree on which would win.
 //!   Comments (# ...) and the Feature narrative are ignored.
@@ -77,6 +84,19 @@
 //! change no verdict. The `harness` module is one way to wait, with a machine
 //! time factor read from `ABDD_TIME_SCALE`. See README.md for the detail.
 //!
+//! 0.13.0. `Features::run()` is supervised: the process cargo started runs
+//! no scenario; it starts this binary again and that copy runs the trials, so
+//! the code before `run()` in `main` runs twice. A copy that something ends
+//! early is red (`early-exit`, `copy-stopped`). `run_with` and `build_trials`
+//! are not supervised and place no manifest. A refusal that 0.13.0 adds
+//! prints `<place>: error[<name>]: <message>` and the name does not change: a
+//! pattern given to `define` that is not written in the whole-sentence form
+//! (`^...$`), a feature file that holds a character a reader cannot see or
+//! bytes that are not UTF-8, two feature files with one feature name, two
+//! scenarios with one test name, and the faults of a host need. Refusals
+//! older than 0.13.0 keep their words and have no name. The README lists
+//! every name, and every known limit.
+//!
 //! Two boring dependencies — `regex` (step matching) and `libtest-mimic`
 //! (per-scenario Trials under `cargo test`). Zero-dependency is a non-goal here:
 //! hand-rolling a regex engine or a test protocol would be its own foot-gun.
@@ -85,7 +105,7 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, AssertUnwindSafe, Location};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -93,7 +113,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use libtest_mimic::{Arguments, Conclusion, Failed, Trial};
 use regex::Regex;
 
+mod characters;
 pub mod harness;
+mod names;
+mod needs;
+mod placing;
+mod refusal;
+mod sha256;
+mod supervise;
 
 // --- Error --------------------------------------------------------------------
 
@@ -106,12 +133,24 @@ pub struct GherkinSyntaxError {
     /// Which lint rule this refusal surfaces as — the parser's refusals are
     /// the error tier of the lint, and lint_feature must not re-derive the
     /// rule from message text. "dialect" unless the refusal has its own
-    /// ratified rule name (today: "no-scenarios").
+    /// ratified rule name (today: "no-scenarios", "invisible-character",
+    /// "near-miss-need-tag", and "not-utf8" from `decode_feature`, which is no
+    /// lint rule).
     pub rule: &'static str,
     message: String,
 }
 
 impl GherkinSyntaxError {
+    /// A refusal that has its own short name (0.13.0): the message is the
+    /// whole framed text, `file:line: error[name]: sentence`.
+    fn framed(rule: &'static str, line: usize, text: String) -> Self {
+        Self {
+            line,
+            rule,
+            message: text,
+        }
+    }
+
     fn new(filename: &str, line: usize, msg: &str) -> Self {
         Self {
             line,
@@ -184,6 +223,16 @@ pub struct NarrativeLine {
     pub in_body: bool,
 }
 
+/// One tag as written in the source, with the line it stands on: a tag above
+/// `Feature:`, `Scenario:` or `Scenario Outline:`. A `Scenario`'s own `tags`
+/// carry no line, and the refusal of a need tag names the tag's (D119).
+/// Mirrors the node sibling's `ParsedFeature.tagLines`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagLine {
+    pub tag: String,
+    pub line: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFeature {
     pub feature: String,
@@ -194,6 +243,8 @@ pub struct ParsedFeature {
     pub scenarios: Vec<Scenario>,
     pub outlines: Vec<OutlineMeta>,
     pub narrative: Vec<NarrativeLine>,
+    /// Every tag of the file, in source order.
+    pub tag_lines: Vec<TagLine>,
 }
 
 // --- Data tables ----------------------------------------------------------------
@@ -262,11 +313,23 @@ fn placeholder_re() -> &'static Regex {
 
 /// `Given I add 5` → `("Given", "I add 5")`; None for narrative/other lines.
 /// `line` must already be trimmed.
+///
+/// The blanks of a feature file are the space and the tab, by the contract's
+/// own rule (D16): no Unicode property decides what white space is here.
+fn is_blank(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// A line or a name without the blanks at its ends.
+fn trim_blank(s: &str) -> &str {
+    s.trim_matches(is_blank)
+}
+
 fn step_keyword(line: &str) -> Option<(&str, &str)> {
     for kw in ["Given", "When", "Then", "And", "But", "*"] {
         if let Some(rest) = line.strip_prefix(kw) {
-            if rest.starts_with(char::is_whitespace) {
-                let text = rest.trim_start();
+            if rest.starts_with(is_blank) {
+                let text = rest.trim_start_matches(is_blank);
                 if !text.is_empty() {
                     return Some((kw, text));
                 }
@@ -436,6 +499,12 @@ fn flush_outline(
     Ok(())
 }
 
+/// A cell without the blanks at its ends; a line feed made by the `\n` escape
+/// is an end too (what JavaScript's own trim does with it).
+fn trim_cell(s: &str) -> &str {
+    s.trim_matches(|c| is_blank(c) || c == '\n')
+}
+
 /// Split one `| a | b |` row into trimmed cells. Honors Gherkin cell escapes
 /// (\| → |, \\ → \, \n → newline); a backslash before any other character is
 /// literal. A row that does not end with a closing | is a loud error — the
@@ -465,13 +534,13 @@ fn split_row(
             }
         }
         if c == '|' {
-            cells.push(buf.trim().to_string());
+            cells.push(trim_cell(&buf).to_string());
             buf.clear();
             continue;
         }
         buf.push(c);
     }
-    if !buf.trim().is_empty() {
+    if !trim_cell(&buf).is_empty() {
         return Err(GherkinSyntaxError::new(
             filename,
             line_no,
@@ -488,8 +557,52 @@ fn split_row(
     Ok(cells)
 }
 
+/// The text of a feature file's bytes, or the refusal `not-utf8` (D149;
+/// PROPOSED NAME, NOT YET APPROVED BY THE OWNER): the error's text is
+/// `file:line: error[not-utf8]: ...`, the line that of the first bad byte
+/// (line feed bytes counted), its `rule` is "not-utf8" and `filename` is
+/// printed as given. No bad byte is ever read as a replacement character.
+/// `parse_feature` and `lint_feature` take text and cannot meet such a file;
+/// this is how a caller that reads files gets the same refusal as the runner.
+pub fn decode_feature<'a>(bytes: &'a [u8], filename: &str) -> Result<&'a str, GherkinSyntaxError> {
+    characters::decode(bytes).map_err(|bad| {
+        GherkinSyntaxError::framed(
+            "not-utf8",
+            bad.line,
+            characters::not_utf8_refusal(&bad, filename),
+        )
+    })
+}
+
 /// Parse raw .feature file contents. `filename` is used only to prefix errors.
+///
+/// The text is scanned first (D16): the first character from the fixed list
+/// of 236 refused numbers (invisible, direction-changing, look-alike spaces,
+/// terminal control codes, a carriage return not followed by a line feed, a
+/// byte-order mark after the first character) is an error with the rule
+/// `invisible-character`, whose message is `file:line: error[invisible-character]: ...`
+/// and nothing is read. One byte-order mark as the very first character is
+/// skipped. Lines end at a line feed only; the blanks are the space and the
+/// tab. Text only: bytes that are not UTF-8 are `decode_feature`'s.
+///
+/// A word of a tag line that is nearly a need tag (`@need:x`, `@needs`,
+/// `@needs:Upper`, a word with no `@` beside a need tag) is an error with the
+/// rule `near-miss-need-tag`, framed the same way (D141, D144).
 pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, GherkinSyntaxError> {
+    // D15, D16, D65, D150: before anything is read, so nothing from a file
+    // that holds a refused character is ever used. After this scan the only
+    // white space left in the text is the space, the tab, the line feed and a
+    // carriage return before one.
+    if let Some((line, framed)) = characters::invisible_refusal(text, filename) {
+        return Err(GherkinSyntaxError::framed(
+            "invisible-character",
+            line,
+            framed,
+        ));
+    }
+    // The one byte-order mark that is skipped, explicitly (Rust's trim does
+    // not strip it); it has taken column 1 of line 1 above.
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut feature = String::new();
     let mut feature_seen = false;
     let mut feature_line = 0;
@@ -503,6 +616,7 @@ pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, Gherki
     let mut in_examples = false;
     let mut feature_tags: Vec<String> = Vec::new();
     let mut pending_tags: Vec<String> = Vec::new();
+    let mut tag_lines: Vec<TagLine> = Vec::new();
 
     let fail = |line: usize, msg: &str| -> GherkinSyntaxError {
         GherkinSyntaxError::new(filename, line, msg)
@@ -550,21 +664,44 @@ pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, Gherki
     let mut line_no = 0;
     for raw in text.split('\n') {
         line_no += 1;
-        let line = raw.trim_end_matches('\r').trim();
+        // Lines end at a line feed only; a carriage return left in the text
+        // stands before one (the scan above refuses every other).
+        let line = trim_blank(raw.strip_suffix('\r').unwrap_or(raw));
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line.starts_with('@') {
-            for t in line.split_whitespace() {
+            let tags: Vec<&str> = line.split(is_blank).filter(|t| !t.is_empty()).collect();
+            for t in &tags {
                 // A near-miss of a semantic tag (@Skip, @SKIP, @Todo…) would be
                 // silently inert. Reject it loudly.
                 let lower = t.to_lowercase();
-                if ["@skip", "@todo", "@only"].contains(&lower.as_str()) && t != lower {
+                if ["@skip", "@todo", "@only"].contains(&lower.as_str()) && *t != lower {
                     return Err(fail(
                         line_no,
                         &format!("tag {t} looks like {lower} but isn't exact — a near-miss tag is silently inert; use lowercase"),
                     ));
                 }
+            }
+            // D141, D144: a word of the line that is nearly a need tag, in the
+            // shapes that need no declaration to be judged. The other shapes
+            // are judged where the declarations are known (`needs::Host`).
+            if let Some(message) = needs::near_miss_on_line(&tags) {
+                let place = refusal::Place::Line {
+                    file: filename.to_string(),
+                    line: line_no as u32,
+                };
+                return Err(GherkinSyntaxError::framed(
+                    "near-miss-need-tag",
+                    line_no,
+                    refusal::frame_text(refusal::RefusalName::NearMissNeedTag, &place, &message),
+                ));
+            }
+            for t in tags {
+                tag_lines.push(TagLine {
+                    tag: t.to_string(),
+                    line: line_no,
+                });
                 pending_tags.push(t.to_string());
             }
             continue;
@@ -586,7 +723,7 @@ pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, Gherki
                 return Err(fail(line_no, "multiple Feature: blocks in one file"));
             }
             flush_outline(&mut outline, &mut scenarios, &mut outlines, filename)?;
-            feature = rest.trim().to_string();
+            feature = trim_blank(rest).to_string();
             feature_seen = true;
             feature_line = line_no;
             feature_tags = std::mem::take(&mut pending_tags);
@@ -616,7 +753,7 @@ pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, Gherki
             tags.extend(std::mem::take(&mut pending_tags));
             no_tag_conflict(&tags, line_no)?;
             outline = Some(OutlineAcc {
-                name: rest.trim().to_string(),
+                name: trim_blank(rest).to_string(),
                 steps: Vec::new(),
                 header: None,
                 header_line: 0,
@@ -635,7 +772,7 @@ pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, Gherki
             tags.extend(std::mem::take(&mut pending_tags));
             no_tag_conflict(&tags, line_no)?;
             scenarios.push(Scenario {
-                name: rest.trim().to_string(),
+                name: trim_blank(rest).to_string(),
                 steps: Vec::new(),
                 line: line_no,
                 tags,
@@ -802,6 +939,7 @@ pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, Gherki
         scenarios,
         outlines,
         narrative,
+        tag_lines,
     })
 }
 
@@ -813,6 +951,10 @@ pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, Gherki
 pub enum LintRule {
     Dialect,
     NoScenarios,
+    /// A character from the fixed list of refused characters (0.13.0).
+    InvisibleCharacter,
+    /// A tag, or a word of a tag line, that is nearly a need tag (0.13.0).
+    NearMissNeedTag,
     NoThen,
     VagueThen,
     SingleRowOutline,
@@ -828,6 +970,8 @@ impl LintRule {
         match self {
             LintRule::Dialect => "dialect",
             LintRule::NoScenarios => "no-scenarios",
+            LintRule::InvisibleCharacter => "invisible-character",
+            LintRule::NearMissNeedTag => "near-miss-need-tag",
             LintRule::NoThen => "no-then",
             LintRule::VagueThen => "vague-then",
             LintRule::SingleRowOutline => "single-row-outline",
@@ -1188,14 +1332,25 @@ fn lint_feature_impl(text: &str, filename: &str, strict: bool) -> Vec<LintFindin
             // The structured finding already carries .line; strip the parser's
             // file:line prefix so consumers composing "file:line: message"
             // from the finding don't print it twice.
+            // A named refusal also drops its `error[name]: ` (A1): the finding's
+            // rule is the name, so the printed line says it once.
             let msg = e.to_string();
-            let prefix = format!("{filename}:{}: ", e.line);
+            let rule = match e.rule {
+                "no-scenarios" => LintRule::NoScenarios,
+                "invisible-character" => LintRule::InvisibleCharacter,
+                "near-miss-need-tag" => LintRule::NearMissNeedTag,
+                _ => LintRule::Dialect,
+            };
+            let named = match rule {
+                LintRule::InvisibleCharacter | LintRule::NearMissNeedTag => {
+                    format!("error[{}]: ", rule.as_str())
+                }
+                _ => String::new(),
+            };
+            let prefix = format!("{filename}:{}: {named}", e.line);
             let message = msg.strip_prefix(&prefix).unwrap_or(&msg).to_string();
             return vec![LintFinding {
-                rule: match e.rule {
-                    "no-scenarios" => LintRule::NoScenarios,
-                    _ => LintRule::Dialect,
-                },
+                rule,
                 severity: LintSeverity::Error,
                 line: e.line,
                 message,
@@ -1461,7 +1616,8 @@ type StepFn<W> = Box<dyn Fn(&mut Ctx<W>, &[String], Option<&DataTable>) + Send +
 /// There is no global registry: each feature gets its own, so one feature's
 /// patterns can never match another feature's steps.
 pub struct StepRegistry<W> {
-    defs: Vec<(Regex, StepFn<W>)>,
+    /// Each definition with the place of the line that defined it (`#[track_caller]`).
+    defs: Vec<(Regex, StepFn<W>, &'static Location<'static>)>,
 }
 
 impl<W> Default for StepRegistry<W> {
@@ -1478,6 +1634,20 @@ impl<W> StepRegistry<W> {
     /// Register a step by regex source. Capture groups become the step's
     /// `args` (as strings — parse them in the step). An invalid pattern is a
     /// configuration error and panics loudly.
+    ///
+    /// The pattern must be written in the whole-sentence form (0.13.0, D4,
+    /// D5): it starts with `^`, ends with `$`, keeps every `|` inside a group,
+    /// and has no multi-line flag (`(?m)`, `(?m:...)`). A flag marker goes
+    /// after the `^`: `^(?i)the counter is (\d+)$` (D6). Any other pattern is
+    /// refused here, binds nothing, and panics with
+    /// `<file>:<line>: error[whole-sentence]: ...`, naming every fault and the
+    /// pattern in the accepted form. The check reads how the pattern is
+    /// written, never what it means. The refusal is on record for the rest of
+    /// the process: a run that holds one is red and places no manifest, even
+    /// if the panic is caught. The place is the line that called `define`; a
+    /// helper of your own that calls `define` is that place, unless the helper
+    /// is itself `#[track_caller]`.
+    #[track_caller]
     pub fn define(
         &mut self,
         pattern: &str,
@@ -1485,23 +1655,31 @@ impl<W> StepRegistry<W> {
     ) -> &mut Self {
         let re =
             Regex::new(pattern).unwrap_or_else(|e| panic!("invalid step pattern {pattern:?}: {e}"));
-        self.defs.push((re, Box::new(f)));
+        if let Some(message) = refusal::whole_sentence_message(pattern) {
+            let place = refusal::caller_place(Location::caller(), "definition");
+            refusal::raise(refusal::RefusalName::WholeSentence, place, &message);
+        }
+        self.defs.push((re, Box::new(f), Location::caller()));
         self
     }
 
     /// Register a step matched as an exact literal (escaped and anchored).
+    /// A literal is not a pattern: the whole-sentence check never refuses it.
+    #[track_caller]
     pub fn define_exact(
         &mut self,
         text: &str,
         f: impl Fn(&mut Ctx<W>, &[String], Option<&DataTable>) + Send + Sync + 'static,
     ) -> &mut Self {
         let pattern = format!("^{}$", regex::escape(text));
-        self.define(&pattern, f)
+        let re = Regex::new(&pattern).expect("an escaped, anchored literal is a valid pattern");
+        self.defs.push((re, Box::new(f), Location::caller()));
+        self
     }
 
     /// First definition matching `text` → (definition index, capture args).
     pub fn find(&self, text: &str) -> Option<(usize, Vec<String>)> {
-        for (i, (re, _)) in self.defs.iter().enumerate() {
+        for (i, (re, _, _)) in self.defs.iter().enumerate() {
             if let Some(c) = re.captures(text) {
                 let args = (1..c.len())
                     .map(|g| c.get(g).map(|m| m.as_str().to_string()).unwrap_or_default())
@@ -1517,7 +1695,7 @@ impl<W> StepRegistry<W> {
         self.defs
             .iter()
             .enumerate()
-            .filter(|(_, (re, _))| re.is_match(text))
+            .filter(|(_, (re, _, _))| re.is_match(text))
             .map(|(i, _)| i)
             .collect()
     }
@@ -1726,20 +1904,23 @@ struct ManifestState {
 ///    the same bytes on every platform, at every checkout path, and however
 ///    the caller spelled the feature dir — an absolute dir argument must not
 ///    leak machine paths into committed bytes.
-///  - `@skip` / `@todo` / unbound are recorded at REGISTRATION, never from
+///  - `@skip` / unmet / unbound are recorded at REGISTRATION, never from
 ///    body execution: gct's ignored trials have live bodies that
 ///    `--include-ignored` executes, and `@todo` trials run on every
 ///    invocation — statuses must not depend on run mode (a normal run and an
-///    `--include-ignored` run write identical bytes). Only a plain bound
-///    scenario records from execution: passed or failed.
-///  - The file is written exactly ONCE, when every wrapped trial's outcome
-///    has been observed. A name-filtered, `--list`, or `--ignored` run
-///    leaves `pending > 0` and never writes — a partial account must not
-///    overwrite a full one. Zero rows write a ZERO-BYTE file (visibly empty
-///    is an account; an absent file would read as "never ran").
-///  - A write failure surfaces as the completing trial's failure — unless
-///    that trial's own scenario failed, which outranks it (the same
-///    precedence `execute_steps` gives step failures over cleanup panics).
+///    `--include-ignored` run write identical bytes). Only a bound scenario
+///    that is not parked records from execution: passed or failed, and with
+///    `@todo` todo or failed.
+///  - The account is read exactly ONCE, at the end of the supervised copy,
+///    after every scenario and every check trial. A name-filtered, `--list`,
+///    or `--ignored` run leaves `pending > 0` and never writes — a partial
+///    account must not overwrite a full one. NOT SO when every row is known at
+///    registration (all scenarios parked or unbound): there is nothing to
+///    leave pending, and `--list` or an empty selection writes, as 0.12.0 did.
+///  - The copy writes it whole beside its place, under the pending name; the
+///    supervisor moves it in when the copy ended as it said it would
+///    (`placing`, `supervise`). A placing that fails has no trial left to
+///    fail in: it is one line and exit status 101.
 ///
 /// The node sibling's re-invocation refusal (vitest retry/repeats) has no
 /// code here: libtest-mimic invokes each trial closure at most once, so the
@@ -1747,8 +1928,16 @@ struct ManifestState {
 /// nextest's one-test-per-process model — is refused at build time instead
 /// (see `Features::build_trials`).
 struct ManifestRecorder {
+    /// The manifest's path, made absolute when the recorder was made: a step
+    /// can change the working folder.
     path: PathBuf,
-    /// The manifest file's own directory, lexically resolved — every row's
+    /// The manifest as a message names it.
+    place: String,
+    /// The working folder the recorder was made in: the moment the run builds
+    /// its trials. Both paths, the rows' and the manifest's, are resolved from
+    /// it.
+    cwd: PathBuf,
+    /// The manifest file's own directory (`absolute_beside`) — every row's
     /// `file` is recorded relative to here.
     base: PathBuf,
     state: Mutex<ManifestState>,
@@ -1777,6 +1966,60 @@ fn lexical_absolute(p: &Path) -> PathBuf {
     out
 }
 
+/// A given path, made absolute when it is relative to a Windows drive
+/// (`C:features`: a drive and no root). Joined to a working folder such a path
+/// replaces it, so it would never be resolved (D174). Every other path stays
+/// as given. One that the system cannot resolve does too: the call that reads
+/// it then says so.
+fn off_the_drive(given: PathBuf) -> PathBuf {
+    let on_drive = matches!(
+        given.components().next(),
+        Some(std::path::Component::Prefix(_))
+    );
+    if !on_drive || given.has_root() {
+        return given;
+    }
+    std::path::absolute(&given).unwrap_or(given)
+}
+
+/// `lexical_absolute`, for a path that is then made relative to the working
+/// folder `cwd` or to a folder in it. A path GIVEN absolute can lead there by
+/// another name: a link on the way (macOS: `/var` is `/private/var`, and the
+/// working folder is always the resolved one), or a Windows short name
+/// (`RUNNER~1`). Compared as text the two share nothing, and the place becomes
+/// a climb to the root and down again. So such a path is written as `cwd` is,
+/// from the deepest folder of `cwd` that it passes through; what follows that
+/// folder stays as given, a link in it too. A relative path, and one that is
+/// in `cwd` as written, touches no file system.
+fn absolute_beside(cwd: &Path, p: &Path) -> PathBuf {
+    // A relative path is one from `cwd`, whatever the working folder is by now.
+    let abs = lexical_absolute(&cwd.join(p));
+    if !p.is_absolute() || abs.starts_with(cwd) {
+        return abs;
+    }
+    let real = |folder: &Path| fs::canonicalize(folder).ok();
+    let mut passed: Vec<(&Path, PathBuf)> = abs
+        .ancestors()
+        .filter_map(|folder| Some((folder, real(folder)?)))
+        .collect();
+    // The first folder of the path wins where a link leads back up.
+    passed.reverse();
+    // Without the root, which every path passes through.
+    for folder in cwd.ancestors().filter(|f| f.parent().is_some()) {
+        if abs.starts_with(folder) {
+            return abs;
+        }
+        let Some(folder_is) = real(folder) else {
+            continue;
+        };
+        let same = passed.iter().find(|(_, is)| *is == folder_is);
+        if let Some(rest) = same.and_then(|(given, _)| abs.strip_prefix(given).ok()) {
+            return folder.join(rest);
+        }
+    }
+    abs
+}
+
 /// The node sibling's `path.relative(base, target)` over already-resolved
 /// absolute paths: shared prefix dropped, one `..` per remaining base
 /// component. Roots that cannot reach each other (Windows drives) fall back
@@ -1798,14 +2041,50 @@ fn relative_to(base: &Path, target: &Path) -> PathBuf {
     out
 }
 
+/// The place text of a feature file in a refusal: relative to the working
+/// directory (cargo runs a test target in its package folder), `/` on every
+/// operating system; the file as resolved when it is on another root.
+fn place_path(p: &Path) -> String {
+    place_path_from(&lexical_absolute(Path::new(".")), p)
+}
+
+/// `place_path` as seen from the folder `cwd`.
+fn place_path_from(cwd: &Path, p: &Path) -> String {
+    place_text_of(&relative_to(cwd, &absolute_beside(cwd, p)))
+}
+
+/// The text of a place path already made relative where it could be.
+fn place_text_of(rel: &Path) -> String {
+    if rel.is_absolute() {
+        // Roots that cannot reach each other (two Windows drives): the path
+        // as resolved, with `/` (as `refusal::place_file`).
+        // On Unix a backslash is part of a name and stays.
+        let text = rel.to_string_lossy();
+        return if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text.into_owned()
+        };
+    }
+    // A backslash is a separator only where the operating system says so: on
+    // Unix it is part of a file's name and stays (as `refusal::place_file`).
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 impl ManifestRecorder {
     fn new(path: PathBuf) -> Arc<Self> {
-        let base = lexical_absolute(&path)
+        let cwd = lexical_absolute(Path::new("."));
+        let base = absolute_beside(&cwd, &path)
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
         Arc::new(Self {
-            path,
+            place: place_path_from(&cwd, &path),
+            path: lexical_absolute(&path),
+            cwd,
             base,
             state: Mutex::new(ManifestState {
                 rows: Vec::new(),
@@ -1817,12 +2096,12 @@ impl ManifestRecorder {
     }
 
     fn norm(&self, file: &str) -> String {
-        relative_to(&self.base, &lexical_absolute(Path::new(file)))
+        relative_to(&self.base, &absolute_beside(&self.cwd, Path::new(file)))
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/")
     }
 
-    /// Record a status known at registration time (@skip / @todo / unbound).
+    /// Record a status known at registration time (@skip / unmet / unbound).
     fn record_static(&self, file: &str, title: &str, status: &'static str) {
         let mut st = self.state.lock().unwrap();
         st.rows.push((self.norm(file), title.to_string(), status));
@@ -1833,32 +2112,39 @@ impl ManifestRecorder {
         self.state.lock().unwrap().pending += 1;
     }
 
-    /// Record a wrapped trial's outcome; the last one to land writes. The
-    /// returned error is the write failure, for the caller to rank against
-    /// the scenario's own result.
-    fn finish_trial(&self, file: &str, title: &str, status: &'static str) -> Result<(), String> {
+    /// Record a wrapped trial's outcome.
+    fn finish_trial(&self, file: &str, title: &str, status: &'static str) {
         let mut st = self.state.lock().unwrap();
         st.rows.push((self.norm(file), title.to_string(), status));
         st.pending -= 1;
-        self.maybe_write(&mut st)
     }
 
-    /// Every registration has happened; write now if nothing is pending.
-    fn done(&self) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        st.registered = true;
-        self.maybe_write(&mut st)
+    /// Every registration has happened.
+    fn done(&self) {
+        self.state.lock().unwrap().registered = true;
     }
 
     /// The account cannot be complete (a feature failed to read or parse):
-    /// never write.
+    /// never write. This is the one call that withholds the placing.
     fn disable(&self) {
         self.state.lock().unwrap().disabled = true;
     }
 
-    fn maybe_write(&self, st: &mut ManifestState) -> Result<(), String> {
-        if st.disabled || !st.registered || st.pending > 0 {
-            return Ok(());
+    /// Whether this run may still come to owe a manifest: nothing withholds
+    /// it so far. Read before the first trial.
+    fn enabled(&self) -> bool {
+        !self.state.lock().unwrap().disabled && refusal::recorded() == 0
+    }
+
+    /// The manifest's text, when the run owes one: every row source known,
+    /// every wrapped trial's outcome observed, nothing on record. Read once,
+    /// after every scenario and every check trial.
+    fn account(&self) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        // A refusal on record (0.13.0): the run is red and places no
+        // manifest; an older one is left exactly as it was (D21, D152).
+        if st.disabled || !st.registered || st.pending > 0 || refusal::recorded() > 0 {
+            return None;
         }
         let mut rows = st.rows.clone();
         rows.sort();
@@ -1878,8 +2164,105 @@ impl ManifestRecorder {
                 json_string(status)
             ));
         }
-        fs::write(&self.path, text)
-            .map_err(|e| format!("run manifest: cannot write {}: {e}", self.path.display()))
+        Some(text)
+    }
+}
+
+/// One trial as the runner built it, and what it is to the run's account.
+struct Planned {
+    trial: Trial,
+    role: Role,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Role {
+    /// A check of the runner's own: the guards, the refusals of a file.
+    Check,
+    /// A scenario whose manifest row is known at registration (parked,
+    /// unbound), or one of a run that owes no manifest (an undeclared need).
+    Scenario,
+    /// A scenario this host cannot run (D35): its row is known at
+    /// registration too, and the run says why it was not run.
+    Unmet(needs::Unmet),
+    /// A scenario whose manifest row comes from its execution.
+    Recorded,
+}
+
+impl Planned {
+    fn check(trial: Trial) -> Planned {
+        Planned {
+            trial,
+            role: Role::Check,
+        }
+    }
+
+    fn unmet(&self) -> Option<&needs::Unmet> {
+        match &self.role {
+            Role::Unmet(unmet) => Some(unmet),
+            _ => None,
+        }
+    }
+}
+
+/// What watches the scenarios of a run: a counter every scenario's body
+/// bumps, and the supervised copy's reports when this process is one.
+#[derive(Clone)]
+struct Watch {
+    ran: Arc<AtomicUsize>,
+    copy: Option<&'static supervise::Copy>,
+}
+
+impl Watch {
+    fn new(copy: Option<&'static supervise::Copy>) -> Watch {
+        Watch {
+            ran: Arc::new(AtomicUsize::new(0)),
+            copy,
+        }
+    }
+
+    /// A check trial of the runner's own: `body`, with its failure reported.
+    /// A refusal is on record instead and needs no such report.
+    fn check(
+        &self,
+        name: impl Into<String>,
+        body: impl FnOnce() -> Result<(), Failed> + Send + 'static,
+    ) -> Planned {
+        let copy = self.copy;
+        Planned::check(Trial::test(name, move || {
+            let outcome = body();
+            if let (Err(_), Some(copy)) = (&outcome, copy) {
+                // The trial fails already: the copy ends red by itself.
+                let _ = copy.check_failed();
+            }
+            outcome
+        }))
+    }
+
+    /// A scenario's trial: `body`, with its start and its end reported.
+    fn scenario(
+        &self,
+        name: String,
+        body: impl FnOnce() -> Result<(), Failed> + Send + 'static,
+    ) -> Trial {
+        let watch = self.clone();
+        let reported = name.clone();
+        Trial::test(name, move || watch.observe(&reported, body))
+    }
+
+    fn observe(&self, name: &str, body: impl FnOnce() -> Result<(), Failed>) -> Result<(), Failed> {
+        self.ran.fetch_add(1, Ordering::Relaxed);
+        let Some(copy) = self.copy else {
+            return body();
+        };
+        let number = copy.start(name).map_err(Failed::from)?;
+        // A panic outside the steps (a World's `default`) is the harness's to
+        // report, as it was; the scenario has ended all the same.
+        let outcome = catch_unwind(AssertUnwindSafe(body));
+        let reported = copy.ended(number, matches!(outcome, Ok(Ok(()))));
+        match outcome {
+            Ok(result) => result.and(reported.map_err(Failed::from)),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 }
 
@@ -2047,19 +2430,128 @@ pub fn check_bindings<W>(
     Ok(())
 }
 
+/// The feature files of one folder as the checks that span files read them
+/// (the names that collide, the need tags): every file read and parsed once
+/// more, in one linear pass, with its place. A file that cannot be read or
+/// parsed is left out: its own `parses` trial refuses it.
+fn readable_features(files: &[PathBuf]) -> Vec<(String, ParsedFeature)> {
+    files
+        .iter()
+        .filter_map(|path| {
+            let text = fs::read_to_string(path).ok()?;
+            let parsed = parse_feature(&text, &path.display().to_string()).ok()?;
+            Some((place_path(path), parsed))
+        })
+        .collect()
+}
+
+/// Whether `feature_trials` refuses this file with a named refusal, which is
+/// on record and so red under every selection.
+fn is_refused_on_record(path: &Path, host: &needs::Host) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let file = path.display().to_string();
+    let Ok(text) = characters::decode(&bytes) else {
+        return true;
+    };
+    characters::invisible_refusal(text, &file).is_some()
+        || match parse_feature(text, &file) {
+            Ok(parsed) => host.refused_file(&parsed).is_some(),
+            Err(e) => e.rule == "near-miss-need-tag",
+        }
+}
+
+/// The cross-file name check of one folder (see `names`).
+fn name_collision(readable: &[(String, ParsedFeature)]) -> Option<names::Collision> {
+    let facts = readable
+        .iter()
+        .map(|(file, parsed)| names::NameFacts {
+            file: file.clone(),
+            tests: parsed
+                .scenarios
+                .iter()
+                .map(|sc| names::TestFacts {
+                    title: sc.name.clone(),
+                    name: format!("{} :: {}", parsed.feature, sc.name),
+                    line: sc.line,
+                })
+                .collect(),
+            feature: parsed.feature.clone(),
+            feature_line: parsed.feature_line,
+        })
+        .collect();
+    names::collision(facts)
+}
+
 // --- High-level runner --------------------------------------------------------
 
+/// The one failing check trial of a file that holds a refusal of its own
+/// (a named refusal of 0.13.0): the refusal is put on record and the manifest
+/// writer is turned off.
+fn refused_file_trial(
+    base: &str,
+    recorder: &Option<Arc<ManifestRecorder>>,
+    framed: String,
+) -> Vec<Planned> {
+    refusal::put_text_on_record(&framed);
+    if let Some(r) = recorder {
+        r.disable();
+    }
+    vec![Planned::check(Trial::test(
+        format!("{base} :: parses"),
+        move || {
+            // libtest prints the text as the trial fails: the end of the run
+            // need not say it.
+            refusal::mark_shown(&framed);
+            Err(Failed::from(framed))
+        },
+    ))]
+}
+
+/// The one check trial of a folder that holds a fault: the refusal is put on
+/// record, and the trial carries its text.
+fn refused_folder_trial(
+    name: refusal::RefusalName,
+    place: &refusal::Place,
+    message: &str,
+) -> Trial {
+    let text = refusal::put_on_record(name, place, message);
+    Trial::test(format!("refused: {}", name.as_str()), move || {
+        refusal::mark_shown(&text);
+        Err(Failed::from(text))
+    })
+}
+
+/// The text of `all-unmet` for a folder of which this host can run no
+/// scenario and lacks what at least one needs, or None.
+fn no_runnable_scenario(dir: &Path, trials: &[Planned]) -> Option<String> {
+    let scenarios: Vec<&Planned> = trials.iter().filter(|p| p.role != Role::Check).collect();
+    if scenarios.iter().any(|p| !p.trial.has_ignored_flag()) {
+        return None;
+    }
+    let unmet: Vec<&needs::Unmet> = scenarios.iter().filter_map(|p| p.unmet()).collect();
+    if unmet.is_empty() {
+        return None;
+    }
+    let dir = dir.display().to_string();
+    let rest = scenarios.len() > unmet.len();
+    Some(needs::all_unmet(&dir, needs::Under::Nothing, &unmet, rest))
+}
+
 fn feature_trials<W: Default + 'static>(
-    path: &Path,
+    source: &Source,
     reg: StepRegistry<W>,
     base: &str,
     wip: Wip,
     recorder: Option<Arc<ManifestRecorder>>,
-    ran: Arc<AtomicUsize>,
-) -> Vec<Trial> {
+    watch: Watch,
+    host: &needs::Host,
+) -> Vec<Planned> {
+    let path = source.path;
     let file = path.display().to_string();
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
+    let bytes = match fs::read(&source.read) {
+        Ok(b) => b,
         Err(e) => {
             // The manifest's account cannot be complete without this
             // feature's rows — never write one that omits them (the node
@@ -2068,23 +2560,58 @@ fn feature_trials<W: Default + 'static>(
                 r.disable();
             }
             let msg = format!("cannot read {file}: {e}");
-            return vec![Trial::test(format!("{base} :: parses"), move || {
-                Err(Failed::from(msg))
-            })];
+            return vec![watch.check(format!("{base} :: parses"), move || Err(Failed::from(msg)))];
         }
     };
-    let parsed = match parse_feature(&text, &file) {
+    // 0.13.0: a fault in the file's bytes or characters fails this file's own
+    // check trial with the framed text, is on record (so the run places no
+    // manifest and an older one stays: D21, D152), and leaves the other files
+    // running. Narrowest reading for Rust of D61 (one refusal per run); map
+    // question 10.
+    let shown = source.shown.clone();
+    let text = match characters::decode(&bytes) {
+        Ok(t) => t,
+        Err(bad) => {
+            let framed = characters::not_utf8_refusal(&bad, &shown);
+            return refused_file_trial(base, &recorder, framed);
+        }
+    };
+    if let Some((_, framed)) = characters::invisible_refusal(text, &shown) {
+        return refused_file_trial(base, &recorder, framed);
+    }
+    let parsed = match parse_feature(text, &file) {
         Ok(p) => p,
+        // A near miss of a need tag is a named refusal of the file, as a
+        // refused character is: framed with the file's place, on record.
+        Err(GherkinSyntaxError {
+            rule: "near-miss-need-tag",
+            message,
+            ..
+        }) => {
+            let framed = match message.strip_prefix(&file) {
+                Some(rest) => format!("{shown}{rest}"),
+                None => message,
+            };
+            return refused_file_trial(base, &recorder, framed);
+        }
         Err(e) => {
             if let Some(r) = &recorder {
                 r.disable();
             }
             let msg = e.to_string();
-            return vec![Trial::test(format!("{base} :: parses"), move || {
-                Err(Failed::from(msg))
-            })];
+            return vec![watch.check(format!("{base} :: parses"), move || Err(Failed::from(msg)))];
         }
     };
+    // The near misses that only a declaration makes one (`@needs-<n>`,
+    // `@requires:<n>`) refuse the whole file too (D144).
+    if let Some((line, fault)) = host.refused_file(&parsed) {
+        let place = refusal::Place::Line {
+            file: shown,
+            line: line as u32,
+        };
+        let framed = refusal::frame_text(fault.name, &place, &fault.message);
+        return refused_file_trial(base, &recorder, framed);
+    }
     let reg = Arc::new(reg);
     let parsed = Arc::new(parsed);
     let mut trials = Vec::new();
@@ -2099,7 +2626,7 @@ fn feature_trials<W: Default + 'static>(
             Wip::Scenarios(_) => "complete outside wip and unambiguous",
             Wip::No => "complete and unambiguous",
         };
-        trials.push(Trial::test(
+        trials.push(watch.check(
             format!("{base} :: step definitions are {mode}"),
             move || check_bindings(&parsed, &reg, &base, &wip).map_err(Failed::from),
         ));
@@ -2115,10 +2642,11 @@ fn feature_trials<W: Default + 'static>(
         let msg = format!(
             "{file}: @only is not supported; run one scenario with `cargo test -- '<name substring>'`"
         );
-        trials.push(Trial::test(
-            format!("{base} :: @only is not supported"),
-            move || Err(Failed::from(msg)),
-        ));
+        trials.push(
+            watch.check(format!("{base} :: @only is not supported"), move || {
+                Err(Failed::from(msg))
+            }),
+        );
     }
 
     // Duplicate titles are rejected the same way as @only, and for the same
@@ -2138,7 +2666,7 @@ fn feature_trials<W: Default + 'static>(
         let msg = format!(
             "{file}: duplicate scenario title(s): {list} — the title is how one scenario is focused (`cargo test -- '<name substring>'`) and how failures are reported; rename the copies apart"
         );
-        trials.push(Trial::test(
+        trials.push(watch.check(
             format!("{base} :: scenario titles must be unique"),
             move || Err(Failed::from(msg)),
         ));
@@ -2160,7 +2688,7 @@ fn feature_trials<W: Default + 'static>(
         let mut consumed = vec![false; reg.defs.len()];
         for sc in &parsed.scenarios {
             for step in parsed.background.iter().chain(sc.steps.iter()) {
-                for (i, (re, _)) in reg.defs.iter().enumerate() {
+                for (i, (re, _, _)) in reg.defs.iter().enumerate() {
                     if re.is_match(&step.text) {
                         consumed[i] = true;
                     }
@@ -2172,14 +2700,14 @@ fn feature_trials<W: Default + 'static>(
             .iter()
             .enumerate()
             .filter(|(i, _)| !consumed[*i])
-            .map(|(_, (re, _))| re.as_str())
+            .map(|(_, (re, _, _))| re.as_str())
             .collect();
         if !unused.is_empty() {
             let msg = format!(
                 "{file}: unused step definition(s) registered by the \"{base}\" definer: {} — matched by no scenario step; delete the definition, or restore the scenario meant to consume it (a spec-first consumer can be held in the wip register while the code catches up)",
                 unused.join("; ")
             );
-            trials.push(Trial::test(
+            trials.push(watch.check(
                 format!("{base} :: every definition has a consumer"),
                 move || Err(Failed::from(msg)),
             ));
@@ -2213,15 +2741,13 @@ fn feature_trials<W: Default + 'static>(
             if let Some(r) = &recorder {
                 r.record_static(&file, &sc.name, "unbound");
             }
-            let ran = Arc::clone(&ran);
-            trials.push(
-                Trial::test(title, move || {
-                    ran.fetch_add(1, Ordering::Relaxed);
-                    Err(Failed::from(reason))
-                })
-                .with_kind("unbound")
-                .with_ignored_flag(true),
-            );
+            trials.push(Planned {
+                trial: watch
+                    .scenario(title, move || Err(Failed::from(reason)))
+                    .with_kind("unbound")
+                    .with_ignored_flag(true),
+                role: Role::Scenario,
+            });
             continue;
         }
         // Ambiguity is a BINDING defect, so it is detected at registration
@@ -2237,14 +2763,49 @@ fn feature_trials<W: Default + 'static>(
             let r = recorder.clone();
             let file2 = file.clone();
             let scenario_name = sc.name.clone();
-            let ran = Arc::clone(&ran);
-            trials.push(Trial::test(title, move || {
-                ran.fetch_add(1, Ordering::Relaxed);
-                if let Some(r) = &r {
-                    let _ = r.finish_trial(&file2, &scenario_name, "failed");
-                }
-                Err(Failed::from(amb))
-            }));
+            trials.push(Planned {
+                trial: watch.scenario(title, move || {
+                    if let Some(r) = &r {
+                        r.finish_trial(&file2, &scenario_name, "failed");
+                    }
+                    Err(Failed::from(amb))
+                }),
+                role: Role::Recorded,
+            });
+            continue;
+        }
+        // A tag that names a need nobody declared here (D36, D139): whether
+        // this host can run the scenario is not known, so its body never runs
+        // and its trial fails. The refusal is on record, said once by its own
+        // check trial (`Features::build`), and withholds the manifest.
+        if let Some(why) = host.undeclared_by(&sc.tags) {
+            trials.push(Planned {
+                trial: watch.scenario(title, move || Err(Failed::from(why))),
+                role: Role::Scenario,
+            });
+            continue;
+        }
+        // A scenario this host cannot run (D35, D49): after the two binding
+        // checks above, so its sentences must have step code here too (D38),
+        // and before the other tags (D51). Ignored, and the body never runs
+        // its steps: under `--ignored` and `--include-ignored` it fails with
+        // the same words, as an unbound scenario does. DECIDED IN UNIT G, for
+        // review (map question 3, the narrowest reading): the need forbids
+        // running them on this host, and an Ok(()) would pass vacuously.
+        let lacked = host.lacked_by(&sc.tags);
+        if !lacked.is_empty() {
+            if let Some(r) = &recorder {
+                r.record_static(&file, &sc.name, "unmet");
+            }
+            let unmet = needs::Unmet::new(&shown, sc.line, &title, &lacked);
+            let line = unmet.line.clone();
+            trials.push(Planned {
+                trial: watch
+                    .scenario(title, move || Err(Failed::from(line)))
+                    .with_kind("unmet")
+                    .with_ignored_flag(true),
+                role: Role::Unmet(unmet),
+            });
             continue;
         }
         // The @skip status comes from the TAG, never the body — a parked
@@ -2257,17 +2818,17 @@ fn feature_trials<W: Default + 'static>(
                 r.record_static(&file, &sc.name, "skipped");
             }
             let reg = Arc::clone(&reg);
-            let ran = Arc::clone(&ran);
-            trials.push(
-                Trial::test(title, move || {
-                    ran.fetch_add(1, Ordering::Relaxed);
-                    execute_steps(&steps, &reg, W::default())
-                        .map(|_| ())
-                        .map_err(Failed::from)
-                })
-                .with_kind("skip")
-                .with_ignored_flag(true),
-            );
+            trials.push(Planned {
+                trial: watch
+                    .scenario(title, move || {
+                        execute_steps(&steps, &reg, W::default())
+                            .map(|_| ())
+                            .map_err(Failed::from)
+                    })
+                    .with_kind("skip")
+                    .with_ignored_flag(true),
+                role: Role::Scenario,
+            });
             continue;
         }
         let todo = sc.tags.iter().any(|t| t == "@todo");
@@ -2279,18 +2840,13 @@ fn feature_trials<W: Default + 'static>(
         // deterministic: 'todo' while the declared debt still fails, and
         // 'failed' when the tag has gone stale, so a red run's account
         // explains itself (ratified 2026-08-03, owner queue; lockstep with
-        // the node sibling's wrap mapping). The slot is reserved at build;
-        // the last slot to land writes the manifest, and a write failure
-        // surfaces as that trial's failure unless the scenario itself failed
-        // (which outranks it).
+        // the node sibling's wrap mapping). The slot is reserved at build.
         let trial_recorder = recorder.clone();
         if let Some(r) = &trial_recorder {
             r.begin_trial();
         }
         let scenario_name = sc.name.clone();
-        let ran = Arc::clone(&ran);
-        let mut trial = Trial::test(title, move || {
-            ran.fetch_add(1, Ordering::Relaxed);
+        let mut trial = watch.scenario(title, move || {
             match execute_steps(&steps, &reg, W::default()) {
                 // The stale half of the @todo inversion, checked FIRST: the
                 // run that would silently turn a declared expected-fail
@@ -2299,7 +2855,7 @@ fn feature_trials<W: Default + 'static>(
                 // looking declaration.
                 Ok(_) if todo => {
                     if let Some(r) = &trial_recorder {
-                        let _ = r.finish_trial(&file, &scenario_name, "failed");
+                        r.finish_trial(&file, &scenario_name, "failed");
                     }
                     Err(Failed::from(format!(
                         "{file}: @todo scenario \"{scenario_name}\" now passes — the tag is stale; remove @todo so the scenario gates the run"
@@ -2307,8 +2863,7 @@ fn feature_trials<W: Default + 'static>(
                 }
                 Ok(_) => {
                     if let Some(r) = &trial_recorder {
-                        r.finish_trial(&file, &scenario_name, "passed")
-                            .map_err(Failed::from)?;
+                        r.finish_trial(&file, &scenario_name, "passed");
                     }
                     Ok(())
                 }
@@ -2316,14 +2871,13 @@ fn feature_trials<W: Default + 'static>(
                     let first = e.lines().next().unwrap_or("");
                     eprintln!("@todo \"{trial_title}\" fails as declared — gating nothing until it passes: {first}");
                     if let Some(r) = &trial_recorder {
-                        r.finish_trial(&file, &scenario_name, "todo")
-                            .map_err(Failed::from)?;
+                        r.finish_trial(&file, &scenario_name, "todo");
                     }
                     Ok(())
                 }
                 Err(e) => {
                     if let Some(r) = &trial_recorder {
-                        let _ = r.finish_trial(&file, &scenario_name, "failed");
+                        r.finish_trial(&file, &scenario_name, "failed");
                     }
                     Err(Failed::from(format!("{e}\n  in {file}")))
                 }
@@ -2332,13 +2886,26 @@ fn feature_trials<W: Default + 'static>(
         if todo {
             trial = trial.with_kind("todo");
         }
-        trials.push(trial);
+        trials.push(Planned {
+            trial,
+            role: Role::Recorded,
+        });
     }
     trials
 }
 
-type EntryBuilder =
-    Box<dyn FnOnce(&Path, Wip, Option<Arc<ManifestRecorder>>, Arc<AtomicUsize>) -> Vec<Trial>>;
+/// One feature file: as the runner found it, which is what a message names, its
+/// place text, and where it is read. All three are taken from the folder of the
+/// build, so a definer that changes the working folder changes none of them.
+struct Source<'a> {
+    path: &'a Path,
+    shown: String,
+    read: PathBuf,
+}
+
+type EntryBuilder = Box<
+    dyn FnOnce(&Source, Wip, Option<Arc<ManifestRecorder>>, Watch, &needs::Host) -> Vec<Planned>,
+>;
 
 /// Discover and run every *.feature in a directory, each against its OWN
 /// scoped registry and typed World. Guards registered alongside the scenarios:
@@ -2353,7 +2920,10 @@ type EntryBuilder =
 ///  - the wip register itself is ratcheted: an entry whose feature (or
 ///    scenario) has become fully bound FAILS until the entry is removed — an
 ///    allowlist that could rot silently would hold the ratchet open for
-///    nothing.
+///    nothing;
+///  - a scenario that some hosts cannot run carries `@needs:<name>`, and each
+///    such need is declared here (`need`): one used and not declared, or
+///    declared and not used, turns the run red.
 ///
 /// ```no_run
 /// // tests/features.rs   (Cargo.toml: [[test]] name = "features", harness = false)
@@ -2380,6 +2950,8 @@ pub struct Features {
     wip: HashSet<String>,
     wip_scenarios: HashMap<String, HashSet<String>>,
     manifest: Option<PathBuf>,
+    needs: Vec<needs::Need>,
+    every_need_met: bool,
 }
 
 impl Features {
@@ -2390,6 +2962,8 @@ impl Features {
             wip: HashSet::new(),
             wip_scenarios: HashMap::new(),
             manifest: None,
+            needs: Vec::new(),
+            every_need_met: false,
         }
     }
 
@@ -2399,6 +2973,13 @@ impl Features {
     /// notice what DIDN'T run. See `ManifestRecorder` for the format and
     /// determinism rules (the parity contract with the node sibling's
     /// `runFeatures(..., { manifest })`).
+    ///
+    /// Only `run()` writes it: `run_with` and `build_trials` are seams for
+    /// testing and place nothing. It is written whole under a pending name
+    /// beside its place (`<file name>.pending`) and moved in at the end of the
+    /// run, so a reader finds the whole older file or the whole new one. A full
+    /// run that asked for a manifest and that something ends before it is
+    /// placed is red.
     ///
     /// One manifest per runner — one per feature directory. The path's
     /// directory must exist (the writer never creates directories — a write
@@ -2432,10 +3013,22 @@ impl Features {
         let base_owned = base.to_string();
         self.entries.push((
             base.to_string(),
-            Box::new(move |path, wip, recorder, ran| {
+            Box::new(move |source, wip, recorder, watch, host| {
                 let mut reg = StepRegistry::new();
-                definer(&mut reg);
-                feature_trials(path, reg, &base_owned, wip, recorder, ran)
+                // The frame's boundary: a refusal raised while the definer
+                // ran stops the test target here, before any trial is built,
+                // whether the definer let the panic through or caught it
+                // (`catch_unwind`, a thread nobody joined): the refusal is on
+                // record either way. Map question 9, the narrowest choice
+                // (decided in unit A): it arrives as an invalid pattern does,
+                // a loud stop before any scenario runs.
+                let before = refusal::recorded();
+                let outcome = catch_unwind(AssertUnwindSafe(|| definer(&mut reg)));
+                refusal::stop_if_recorded_since(before);
+                if let Err(panic) = outcome {
+                    std::panic::resume_unwind(panic);
+                }
+                feature_trials(source, reg, &base_owned, wip, recorder, watch, host)
             }),
         ));
         self
@@ -2493,6 +3086,81 @@ impl Features {
         self
     }
 
+    /// Declare a need: something a scenario needs of the host it runs on, and
+    /// that some hosts lack. A scenario says it needs it with the tag
+    /// `@needs:<name>` (on a feature or an outline, every scenario or row).
+    ///
+    /// ```no_run
+    /// # use gherkin_cargo_test::Features;
+    /// # use std::process::Command;
+    /// Features::new("features")
+    ///     .need(
+    ///         "sandbox",
+    ///         "These scenarios start a sandbox, and this host cannot make one.",
+    ///         || Command::new("bwrap").arg("--version").output().is_ok_and(|o| o.status.success()),
+    ///     )
+    ///     .run()
+    /// ```
+    ///
+    /// `name` is lowercase letters, digits and hyphens and begins with a
+    /// letter. `explanation` is a sentence (two words or more), written once
+    /// here and printed beside each scenario the host cannot run. `check`
+    /// answers whether this host has it; it must depend on the host only. It
+    /// writes nothing to standard output, which `--list` reads: run a program
+    /// with `output()`, not `status()`.
+    ///
+    /// Where the check answers no, the scenario is not run: its trial is
+    /// ignored under the label `[unmet]`, its manifest status is `unmet`, and
+    /// the end of the run names it with the needs this host lacks. Its
+    /// sentences must have step code all the same, and that step code counts
+    /// as used. A run in which every scenario is one this host cannot run, or a
+    /// name filter or `--skip` reaches only such scenarios, is red
+    /// (`all-unmet`) and places no manifest.
+    ///
+    /// Red as well: a tag that names a need not declared here
+    /// (`undeclared-need`, in every run); a need declared here that no
+    /// scenario of the directory is tagged with (`unused-need`, in a full run
+    /// only: no name filter, no `--skip`, `--ignored` or `--list`); a check
+    /// that panics (`undecided-need`).
+    ///
+    /// The check runs once for each run, before any scenario, and not at all
+    /// when no scenario of the directory is tagged with the need, unless
+    /// `every_need_met` asks for every answer. `--list` runs it too: the
+    /// listing shows the label. Under cargo-nextest every test is a process,
+    /// so it runs once in each. Nothing puts a time limit on it.
+    ///
+    /// Panics, with the refusal on record, on a name a tag cannot spell
+    /// (`invalid-need-name`), an explanation of fewer than two words
+    /// (`unexplained-need`), and a need declared a second time
+    /// (`duplicate-need`): in this directory, or anywhere else in the process
+    /// from another place or with another explanation. A check that answers
+    /// otherwise than it did before in this process is a `duplicate-need` too,
+    /// said by the folder's check trial.
+    #[track_caller]
+    pub fn need(
+        mut self,
+        name: &str,
+        explanation: &str,
+        check: impl Fn() -> bool + 'static,
+    ) -> Self {
+        let need = needs::declare(name, explanation, Box::new(check), &self.needs);
+        self.needs.push(need);
+        self
+    }
+
+    /// Say that this host is expected to have everything its scenarios need:
+    /// a declared need whose check answers no then turns the run red
+    /// (`host-lacks-need`, naming the declaration) and no scenario runs,
+    /// instead of leaving that need's scenarios unrun. For the one host, such
+    /// as a CI job, on which every scenario must run. Without a declared need
+    /// it changes nothing. One refusal is said for a run: a fault of a tag or
+    /// of a feature file that is refused comes first, and the run then goes on
+    /// as for that fault alone, red.
+    pub fn every_need_met(mut self) -> Self {
+        self.every_need_met = true;
+        self
+    }
+
     /// Set the project's default patience factor: every
     /// `harness::patience` limit (and so every `harness::wait_for`) is
     /// `base × this × the machine's ABDD_TIME_SCALE`. Absence windows
@@ -2509,17 +3177,57 @@ impl Features {
 
     /// Build every trial (guards + scenarios) without running them. Public so
     /// the guard behavior itself is testable; normal callers use `run()`.
+    ///
+    /// A seam for testing the runner: no supervisor watches these trials, so
+    /// they write neither the run manifest nor its pending file, whatever
+    /// `.manifest()` asked for. Only `run()` places a manifest.
     pub fn build_trials(self) -> Vec<Trial> {
-        self.build_trials_counting(Arc::new(AtomicUsize::new(0)))
+        // Working assumption 3 of scope/0.13/FIVE-QUESTIONS.md, accepted by
+        // the owner and not a ruling: only a supervised copy writes.
+        let (planned, _) = self.off_the_drives().build(&Watch::new(None), None);
+        planned.into_iter().map(|p| p.trial).collect()
     }
 
-    /// `build_trials`, with a counter every SCENARIO trial bumps when its body
-    /// runs. The runner's own check trials (the orphan guard, the binding
+    /// Both paths of the call `off_the_drive`: done once, by each of the two
+    /// callers of `build`, before anything reads them. DECIDED BY THE BUILDER
+    /// OF UNIT S, for review: messages then show such a folder, its feature
+    /// files and (under cargo-nextest) such a manifest as whole paths, where
+    /// D174 says that a message prints a path as before.
+    fn off_the_drives(mut self) -> Self {
+        self.dir = off_the_drive(self.dir);
+        self.manifest = self.manifest.map(off_the_drive);
+        self
+    }
+
+    /// `build_trials`, with what watches each SCENARIO trial when its body
+    /// runs (a counter, and the supervised copy's reports), and the manifest's
+    /// recorder when this process is a supervised copy that was asked for one.
+    /// The runner's own check trials (the orphan guard, the binding
     /// guard, the @only / duplicate-title / unused-definition refusals, the
     /// manifest's) never touch it — which is how `run_with` tells "a scenario
     /// ran" from "only the runner's checks ran" without parsing a trial name.
-    fn build_trials_counting(self, ran: Arc<AtomicUsize>) -> Vec<Trial> {
+    ///
+    /// `args` are the run's arguments, None for a caller that has none (it
+    /// gets the trials of a full run).
+    fn build(
+        self,
+        watch: &Watch,
+        args: Option<&Arguments>,
+    ) -> (Vec<Planned>, Option<Arc<ManifestRecorder>>) {
+        let only = |trial| (vec![Planned::check(trial)], None);
+        // A fault of the directory is a check of the runner's own: its
+        // failure is reported as every other's is.
+        let fault = |title: &str, msg: String| {
+            let check = watch.check(title, move || Err(Failed::from(msg)));
+            (vec![check], None)
+        };
+        // A refusal already on record in this process (raised by code that
+        // caught it, outside any definer) stops this run too.
+        refusal::stop_if_recorded_since(0);
         let mut trials = Vec::new();
+        // The folder a relative feature folder is one of, taken once: a definer
+        // can change the working folder, and the files are read after it.
+        let cwd = lexical_absolute(Path::new("."));
         let mut files: Vec<PathBuf> = match fs::read_dir(&self.dir) {
             Ok(rd) => rd
                 .filter_map(|e| e.ok().map(|e| e.path()))
@@ -2551,7 +3259,7 @@ impl Features {
                         format!("cannot read feature dir {}: {e}", self.dir.display()),
                     ),
                 };
-                return vec![Trial::test(title, move || Err(Failed::from(msg)))];
+                return fault(title, msg);
             }
         };
         files.sort();
@@ -2563,9 +3271,21 @@ impl Features {
                 "no .feature files were found in {:?} — nothing was enforced; add the feature files there, or point the runner at the directory holding them",
                 self.dir.display().to_string()
             );
-            return vec![Trial::test("the feature directory is empty", move || {
-                Err(Failed::from(msg))
-            })];
+            return fault("the feature directory is empty", msg);
+        }
+
+        // Names that collide in this folder (D96, D145): a fault of the
+        // folder, known before any scenario runs. ONE failing check trial
+        // carries the framed text and is the only trial returned, so no
+        // scenario of either file runs; the refusal is on record, so the run
+        // places no manifest (an older one stays) and is red whatever a name
+        // filter hides (D21, D152). A file that cannot be read or parsed is
+        // left to its own `parses` trial; it has no names to compare.
+        // Decided by the unit D builder, for review (the contract does not
+        // say how a folder's fault arrives): see the hand-over.
+        let readable = readable_features(&files);
+        if let Some(c) = name_collision(&readable) {
+            return only(refused_folder_trial(c.name, &c.place, &c.message));
         }
 
         // The run manifest requires one process to observe every scenario's
@@ -2584,7 +3304,7 @@ impl Features {
         let recorder = match &self.manifest {
             Some(path) if nextest => {
                 let path = path.display().to_string();
-                trials.push(Trial::test(
+                trials.push(watch.check(
                     "run manifest: requires a single-process full run",
                     move || {
                         Err(Failed::from(format!(
@@ -2598,9 +3318,83 @@ impl Features {
                 ));
                 None
             }
-            Some(path) => Some(ManifestRecorder::new(path.clone())),
-            None => None,
+            // Outside a supervised copy nothing is written (see
+            // `build_trials`), so nothing is recorded.
+            Some(path) if watch.copy.is_some() => Some(ManifestRecorder::new(path.clone())),
+            _ => None,
         };
+        // D132: a file under the pending name that is not the runner's. The
+        // run refuses at its start and touches nothing. It arrives as the
+        // other faults of a folder do (one failing check trial, no scenario
+        // runs, on record): decided in unit EF, as unit D decided for names;
+        // the sibling refuses the call at the same moment. A pending name that
+        // cannot be read is left to the end of the run, which reads it again.
+        if let Some(r) = &recorder {
+            if let Ok(real) = placing::real_place(&r.path) {
+                if let Ok(placing::Pending::Foreign) = placing::pending_state(&real) {
+                    let place = refusal::Place::File(place_path(&placing::pending_path(&real)));
+                    return only(refused_folder_trial(
+                        refusal::RefusalName::ForeignPendingFile,
+                        &place,
+                        supervise::FOREIGN_PENDING,
+                    ));
+                }
+            }
+        }
+        // Host needs: what this host has, asked once. A check that gives no
+        // answer, or two, is a fault of the declarations of this folder, as is
+        // a no on a host said to have everything: one failing check trial, no scenario
+        // runs, on record (as the sibling, which refuses the call at load).
+        // Decided in unit G, for review: see the hand-over.
+        let tags: Vec<needs::FileTags> = readable
+            .iter()
+            .map(|(file, parsed)| needs::FileTags {
+                file: file.clone(),
+                parsed,
+            })
+            .collect();
+        let host = match needs::Host::judge(
+            self.dir.display().to_string(),
+            self.needs,
+            self.every_need_met,
+            &tags,
+        ) {
+            Ok(host) => host,
+            Err(f) => return only(refused_folder_trial(f.name, &f.place, &f.message)),
+        };
+        // D77: a host said to have everything that lacks a need. A fault of a
+        // tag or of a file that is put on record is said instead (D61, and
+        // the sibling's order), and the run goes on as for that fault alone. A
+        // file that fails without a record would be hidden by a name filter,
+        // so it does not take this refusal's place.
+        if self.every_need_met {
+            if let Some(f) = host.lacks_a_need() {
+                if host.undeclared(&tags).is_none()
+                    && !files
+                        .iter()
+                        .any(|p| is_refused_on_record(&cwd.join(p), &host))
+                {
+                    return only(refused_folder_trial(f.name, &f.place, &f.message));
+                }
+            }
+        }
+        // A tag that names a need nobody declared: red in every run (D139),
+        // so on record; the scenarios without such a tag still run.
+        if let Some(f) = host.undeclared(&tags) {
+            trials.push(Planned::check(refused_folder_trial(
+                f.name, &f.place, &f.message,
+            )));
+        }
+        // A declared need no tag names: judged in a full run only (D139), and
+        // only when every file could be read, for the tag may be in the other.
+        let full_run = args.is_none_or(|a| !a.list && !a.ignored && Selection::of(a).is_none());
+        if full_run && readable.len() == files.len() {
+            if let Some(f) = host.unused(&tags) {
+                trials.push(Planned::check(refused_folder_trial(
+                    f.name, &f.place, &f.message,
+                )));
+            }
+        }
         let bases: Vec<String> = files
             .iter()
             .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
@@ -2624,7 +3418,7 @@ impl Features {
             .collect();
         wip_orphaned.sort();
         let dir = self.dir.display().to_string();
-        trials.push(Trial::test(
+        trials.push(watch.check(
             "step definers and wip entries map only to existing feature files",
             move || {
                 if !orphaned.is_empty() {
@@ -2653,34 +3447,62 @@ impl Features {
             } else {
                 Wip::No
             };
+            // Read and placed from the folder of the build; other messages keep
+            // `path` as given.
+            let source = Source {
+                path,
+                shown: place_path_from(&cwd, path),
+                read: cwd.join(path),
+            };
             match entry_map.remove(base) {
-                Some(builder) => {
-                    trials.extend(builder(path, wip, recorder.clone(), Arc::clone(&ran)))
-                }
+                Some(builder) => trials.extend(builder(
+                    &source,
+                    wip,
+                    recorder.clone(),
+                    watch.clone(),
+                    &host,
+                )),
                 // No definer: run against an empty registry — every scenario is
                 // unbound (ignored) and the binding guard fails unless wip.
                 None => trials.extend(feature_trials::<()>(
-                    path,
+                    &source,
                     StepRegistry::new(),
                     base,
                     wip,
                     recorder.clone(),
-                    Arc::clone(&ran),
+                    watch.clone(),
+                    &host,
                 )),
             }
         }
-        // Every row source is now known. If nothing is pending (every
-        // scenario was @skip/@todo/unbound — or the directory was empty),
-        // this is also the write; a write failure here becomes a failing
-        // trial, since there is no scenario trial left to carry it.
-        if let Some(r) = recorder {
-            if let Err(e) = r.done() {
-                trials.push(Trial::test("run manifest: written", move || {
-                    Err(Failed::from(e))
-                }));
+        // This host can run no scenario of the folder (D48), whatever is
+        // selected: the run places no manifest (D165), and a check trial says
+        // so, which cargo-nextest runs too. `--include-ignored` runs the
+        // bodies of the unmet trials, and they fail.
+        // Not claimed beside a file that gave no scenarios (unreadable, or
+        // refused): what it holds is not known, and it is red by itself.
+        let every_file_gave = || {
+            readable.len() == files.len()
+                && !files
+                    .iter()
+                    .any(|p| is_refused_on_record(&cwd.join(p), &host))
+        };
+        if let Some(text) = no_runnable_scenario(&self.dir, &trials).filter(|_| every_file_gave()) {
+            if let Some(r) = &recorder {
+                r.disable();
+            }
+            if !args.is_some_and(|a| a.include_ignored) {
+                let name = refusal::RefusalName::AllUnmet.as_str();
+                let body = move || Err(Failed::from(text));
+                trials.push(watch.check(format!("refused: {name}"), body));
             }
         }
-        trials
+        // Every row source is now known. The account is read at the end of
+        // the run (`end_of_copy`).
+        if let Some(r) = &recorder {
+            r.done();
+        }
+        (trials, recorder)
     }
 
     /// Run under `cargo test` (in a `harness = false` test target) and exit
@@ -2696,6 +3518,10 @@ impl Features {
     ///    SCENARIO ran fails the run with exit status 101, naming what was
     ///    given (see `run_with`). libtest's own answer to a mistyped filter is
     ///    `ok. 0 passed` and exit 0 — green, having observed nothing.
+    ///
+    /// Each scenario this host could not run (`need`) is named at the end, one
+    /// line each on stderr. A run in which this host could run no scenario at
+    /// all is red, with no selection too.
     ///
     /// The settings are resolved for every project, whether or not it uses
     /// `harness`. A settings error (`ABDD_TIME_SCALE` not a number from 0.01
@@ -2713,13 +3539,54 @@ impl Features {
     ///
     /// Otherwise the exit status is libtest's: 101 when a trial failed, 0
     /// when none did.
+    ///
+    /// THE RUN IS SUPERVISED (0.13.0). The process cargo started runs no
+    /// scenario: it starts this same binary again, with the same arguments,
+    /// environment and standard streams, and that copy runs the trials. So the
+    /// code before `run()` in a target's `main` runs twice, once in each
+    /// process. Both must reach `run()` in the same working folder, or nothing
+    /// runs (`copy-start-failed`). So a `main` that changes it does so first of
+    /// all, and to one fixed folder, the same in both processes (a path under
+    /// `env!("CARGO_MANIFEST_DIR")`, for example; for a temporary folder, one
+    /// path for both, made with `create_dir_all`, not a new name for each). Or
+    /// change it in a definer or a step, and then give the feature folder and
+    /// the manifest as paths from the package folder. A second relative change
+    /// that finds no folder fails in `main` itself instead (`copy-stopped`). A
+    /// path that `main` takes from the working folder before it changes to an
+    /// absolute folder is taken from that folder in the copy, and nothing is
+    /// refused: take it from `env!("CARGO_MANIFEST_DIR")`. The first process
+    /// then judges how the copy ended:
+    ///
+    ///  - a copy that something ended with code 0 while a scenario was running,
+    ///    or after one failed, is red (`early-exit`);
+    ///  - one that ended with 0 between scenarios, before every scenario had
+    ///    run, is red (`copy-stopped`);
+    ///  - a copy that ended early with another code keeps that code, and one
+    ///    that a signal stopped is red (`copy-stopped`);
+    ///  - a copy that cannot start is red and nothing runs
+    ///    (`copy-start-failed`). Nothing turns the supervision off;
+    ///  - a run whose every scenario passed and that something then ended with
+    ///    0 stays green, unless a check of the runner's own had failed
+    ///    (`copy-stopped`) or `.manifest()` asked for a manifest and it is
+    ///    not placed (`unplaced-manifest`).
+    ///
+    /// The copy writes the manifest whole under a pending name beside its
+    /// place, and the first process moves it in once the copy has ended as it
+    /// said it would.
     pub fn run(self) -> ! {
         let argv: Vec<String> = std::env::args().skip(1).collect();
+        // The supervised copy: its supervisor has read the arguments and the
+        // settings, refused what they refuse, and printed the header. The copy
+        // reads the settings again when a step first asks for them.
+        if let Some(copy) = supervise::this_copy() {
+            self.run_as_copy(copy)
+        }
         if let Some(refusal) = second_filter_refusal(&argv) {
             eprintln!("{refusal}");
             std::process::exit(2);
         }
-        let args = Arguments::from_args();
+        // Read here for its own refusals and `--help`, which end the process.
+        let _ = Arguments::from_args();
         match harness::run_header() {
             Err(e) => {
                 eprintln!("gherkin-cargo-test: settings error, no trial ran: {e}");
@@ -2728,16 +3595,97 @@ impl Features {
             Ok(Some(header)) => eprintln!("{header}"),
             Ok(None) => {}
         }
-        let report = self.run_with(&args);
-        if let Some(note) = &report.note {
-            eprintln!("{note}");
-        }
-        if let Some(refusal) = &report.refusal {
-            eprintln!("{refusal}");
-            // libtest's own exit code for a failed run.
+        // A refusal on record already (raised by the code before the run, and
+        // caught there): the run is red, and a copy would only say it again.
+        if refusal::recorded() > 0 {
+            refusal::say_at_the_end(false);
             std::process::exit(101);
         }
-        report.conclusion.exit()
+        supervise::supervise()
+    }
+
+    /// The run itself, in the supervised copy.
+    fn run_as_copy(self, copy: &'static supervise::Copy) -> ! {
+        // Before anything is built: a copy in another folder than the first
+        // process's reads and writes nothing of it. The supervisor adds no
+        // line: the copy ends as it says.
+        if !copy.in_the_first_folder() {
+            end_of_copy(copy, 101);
+        }
+        let args = Arguments::from_args();
+        // A refusal on record ends the run red, with libtest's code for a
+        // failed run, and no unwinding leaves `run()`: a caller's
+        // `catch_unwind` around it cannot turn the run green. A refusal that
+        // was raised was printed then, by the panic hook; one put on record
+        // without a panic (a file's, a folder's) is said by its check trial,
+        // or here at the end.
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.run_guarded(&args, &Watch::new(Some(copy)))
+        }));
+        let (report, recorder) = match outcome {
+            Ok(done) => done,
+            Err(panic) => {
+                if refusal::recorded() > 0 {
+                    // A refusal on record stops a LATER `Features` in the
+                    // same process, by an unwind that no panic hook prints.
+                    // If the refusal's own check trial never ran, nobody has
+                    // said it yet: say it here, so the red run is never
+                    // silent (second-read finding 2.1). A raised refusal was
+                    // printed by the hook and is not among the unshown.
+                    refusal::print_unshown();
+                    end_of_copy(copy, 101);
+                }
+                // A definer's own panic, printed by the hook: the process ends
+                // with 101 when nothing catches it.
+                let _ = copy.finished(101);
+                std::panic::resume_unwind(panic)
+            }
+        };
+        // The scenarios this host did not run are named whatever else the run
+        // says (D41): no other line of the run does.
+        if let (Some(note), false) = (&report.note, args.list) {
+            eprintln!("{note}");
+        }
+        if refusal::recorded() > 0 {
+            // Raised during the trials (step code that defined a pattern and
+            // caught the refusal): the run is red all the same. Every refusal
+            // of a folder or a feature file whose check trial this call did
+            // not run (a selection left it out) is printed here, once each,
+            // in the order they were put on record (the folder's first, then
+            // the files' in their order); it is the same text `run_with` puts
+            // in its report. With no failed trial of THIS run the end names
+            // every refusal on record that no check trial showed, the ones
+            // that step code caught too.
+            refusal::say_at_the_end(report.conclusion.has_failed());
+            end_of_copy(copy, 101);
+        }
+        // The note about an empty selection stays after the record: with a
+        // refusal on record the selection is not the cause (second read, 1.3).
+        if let (Some(note), true) = (&report.note, args.list) {
+            eprintln!("{note}");
+        }
+        // libtest's own exit code for a failed run.
+        let mut code = if report.conclusion.has_failed() {
+            101
+        } else {
+            0
+        };
+        if let Some(refusal) = &report.refusal {
+            eprintln!("{refusal}");
+            code = 101;
+        }
+        // Every scenario and every check trial has ended: the manifest, if
+        // this run owes one, is written whole beside its place. The supervisor
+        // moves it in, if the copy then ends with the code it reports here
+        // (working assumption 3 of scope/0.13/FIVE-QUESTIONS.md, accepted by
+        // the owner and not a ruling).
+        if let Some(r) = recorder {
+            if let Some(Err(fault)) = r.account().map(|text| copy.write_pending(&r.path, &text)) {
+                supervise::say_fault(&r.cwd, &r.place, &fault);
+                code = 101;
+            }
+        }
+        end_of_copy(copy, code)
     }
 
     /// Run the trials under `args` and apply the filter guard, without
@@ -2752,7 +3700,9 @@ impl Features {
     /// one level up. The filter is matched against the trial's full name,
     /// kind label included (`[skip] …`, `[unbound] …`). When the selection
     /// matched only parked scenarios (`@skip`, or unbound) and left them
-    /// parked, the message says so instead.
+    /// parked, the message says so instead. When every scenario it matched is
+    /// one this host cannot run (`need`), the message is `all-unmet` and names
+    /// the needs this host lacks.
     ///
     /// `--ignored` and `--include-ignored` get no exemption: under them a
     /// parked scenario's body really runs and counts, so a selection that
@@ -2769,48 +3719,227 @@ impl Features {
     ///    `--exact`, as nextest always passes it: nextest runs every trial in
     ///    its own process, check trials included, so "this process ran no
     ///    scenario" is its normal case. A leaked variable under an ordinary
-    ///    substring filter is still refused.
+    ///    substring filter is still refused, and so is a process that reached
+    ///    only a scenario this host cannot run, without `--ignored` or
+    ///    `--include-ignored` (nextest starts one only when the check answered
+    ///    otherwise while it listed).
     ///
     /// The guard is per test target, because that is all one process can
     /// see. `cargo test -- "<filter>"` hands the filter to EVERY target, so
     /// with two runner targets the one that does not hold the scenario is
     /// refused, and cargo stops there. The message says to name the target.
+    ///
+    /// A refusal of a feature file, or of a folder (names that collide, a
+    /// fault of a need), is on the process-wide record and fails its check
+    /// trial. When that trial did not run in this call (a selection left it
+    /// out) nobody has said the refusal: the report's `refusal` holds its text,
+    /// with the runner's prefix, one line per refusal, the folder's first and
+    /// then the files' in their order, and under any selection (`--list` and
+    /// `--ignored` too, and when another trial failed). It is then the
+    /// report's `refusal` and the filter guard's verdict is not: the narrowest
+    /// choice, since the run is red for the refusal and the guard's "pick
+    /// another target" would point the wrong way. The call does not print the
+    /// text; `run` does, once, at its end.
+    ///
+    /// A seam for testing the runner: the trials run in this process with no
+    /// supervisor, so an exit from a step ends the caller, and neither the run
+    /// manifest nor its pending file is written, whatever `.manifest()` asked
+    /// for. Only `run()` places a manifest.
     pub fn run_with(self, args: &Arguments) -> RunReport {
-        let dir = self.dir.display().to_string();
-        let ran = Arc::new(AtomicUsize::new(0));
-        let trials = self.build_trials_counting(Arc::clone(&ran));
-        let listed = trials.iter().filter(|t| !args.is_filtered_out(t)).count();
-        let conclusion = libtest_mimic::run(args, trials);
-        let nextest = (std::env::var_os("NEXTEST").is_some()
-            || std::env::var_os("NEXTEST_EXECUTION_MODE").is_some())
-            && args.exact;
-        let mut report = RunReport {
-            conclusion,
-            refusal: None,
-            note: None,
-        };
-        let Some(sel) = Selection::of(args) else {
-            return report;
-        };
-        let what = &sel.subject;
-        if args.list {
-            if listed == 0 {
-                report.note = Some(format!("gherkin-cargo-test: {what} lists nothing in {dir}"));
+        let (mut report, _) = self.run_guarded(args, &Watch::new(None));
+        // A refusal on record whose check trial did not run in this call:
+        // the report says it, whatever the guard concluded.
+        if let Some(lines) = refusal::unshown_lines() {
+            report.refusal = Some(lines);
+        }
+        report
+    }
+
+    fn run_guarded(
+        self,
+        args: &Arguments,
+        watch: &Watch,
+    ) -> (RunReport, Option<Arc<ManifestRecorder>>) {
+        let this = self.off_the_drives();
+        let dir = this.dir.display().to_string();
+        let owed = this.manifest.as_deref().map(place_path);
+        let (planned, recorder) = this.build(watch, Some(args));
+        let will_run = |t: &Trial| !args.list && !args.is_filtered_out(t) && !args.is_ignored(t);
+        if let Some(copy) = watch.copy {
+            // A full run: every scenario whose row comes from its execution is
+            // to run, and nothing withholds the manifest so far.
+            let every_row = recorder.is_some()
+                && planned
+                    .iter()
+                    .all(|p| p.role != Role::Recorded || will_run(&p.trial));
+            let full = every_row && recorder.as_ref().is_some_and(|r| r.enabled());
+            let to_run = planned
+                .iter()
+                .filter(|p| p.role != Role::Check && will_run(&p.trial))
+                .count();
+            if let Err(e) = copy.plan(to_run, owed.as_deref().filter(|_| full)) {
+                panic!("{e}");
             }
-            return report;
+            // Every scenario runs and the writer is off (a file that does not
+            // parse, say), or the directory itself is at fault and there is no
+            // writer at all: an early end is still no green run (D134). A
+            // `--list` run is no full run, so it has nothing to withhold.
+            let no_writer = recorder.is_none() && !args.ignored && Selection::of(args).is_none();
+            let withheld = !args.list && ((every_row && !full) || no_writer);
+            if let (true, Some(owed)) = (withheld, &owed) {
+                if let Err(e) = copy.withheld(owed) {
+                    panic!("{e}");
+                }
+            }
         }
-        if nextest || report.conclusion.num_failed > 0 {
-            return report;
+        let host = HostReport::of(args, &planned, &dir);
+        let trials: Vec<Trial> = planned.into_iter().map(|p| p.trial).collect();
+        let report = guarded_report(args, watch, trials, &dir, host);
+        (report, recorder)
+    }
+}
+
+/// End the supervised copy with this code, said to its supervisor first.
+fn end_of_copy(copy: &supervise::Copy, code: i32) -> ! {
+    if let Err(e) = copy.finished(code) {
+        eprintln!("{}{e}", refusal::PREFIX);
+        std::process::exit(101);
+    }
+    std::process::exit(code)
+}
+
+/// What a run says about the scenarios this host could not run, read from the
+/// planned trials and the selection before anything runs.
+struct HostReport {
+    /// One line for each such scenario the selection reached and whose body
+    /// does not run (a body that runs, under `--ignored`, fails with the same
+    /// words), with the runner's prefix. None when there is none, and under
+    /// `--list`, which runs nothing.
+    lines: Option<String>,
+    /// The line for a selection that reached scenarios of this kind only.
+    only_unmet: Option<String>,
+    /// cargo-nextest asked for a scenario by the name its listing showed, and
+    /// this process holds it under another label, so it ran nothing: the check
+    /// of a need answered otherwise here than while nextest listed.
+    relabelled: bool,
+}
+
+/// cargo-nextest runs this process for one trial: its variable and `--exact`.
+fn nextest_exact(args: &Arguments) -> bool {
+    (std::env::var_os("NEXTEST").is_some() || std::env::var_os("NEXTEST_EXECUTION_MODE").is_some())
+        && args.exact
+}
+
+/// The scenarios an exact name means when no trial answers to it and it is a
+/// label and the name of a scenario, `[unmet]` being the one label or the
+/// other. Empty otherwise: a name this process does not hold at all is
+/// another directory's.
+fn under_another_label<'a>(args: &Arguments, planned: &'a [Planned]) -> Vec<&'a Planned> {
+    let asked = args.filter.as_deref().filter(|_| nextest_exact(args));
+    let Some((label, name)) = asked
+        .and_then(|f| f.strip_prefix('['))
+        .and_then(|f| f.split_once("] "))
+        .filter(|_| planned.iter().all(|p| args.is_filtered_out(&p.trial)))
+    else {
+        return Vec::new();
+    };
+    planned
+        .iter()
+        .filter(|p| p.role != Role::Check && p.trial.name() == name)
+        .filter(|p| label == "unmet" || p.unmet().is_some())
+        .collect()
+}
+
+impl HostReport {
+    fn of(args: &Arguments, planned: &[Planned], dir: &str) -> HostReport {
+        let scenarios = planned.iter().filter(|p| p.role != Role::Check).count();
+        let mut reached: Vec<&Planned> = planned
+            .iter()
+            .filter(|p| p.role != Role::Check && !args.is_filtered_out(&p.trial))
+            .collect();
+        let others = under_another_label(args, planned);
+        let relabelled = !others.is_empty();
+        reached.extend(others);
+        let unmet: Vec<&needs::Unmet> = reached.iter().filter_map(|p| p.unmet()).collect();
+        let lines: Vec<String> = reached
+            .iter()
+            .filter(|p| !args.list && args.is_ignored(&p.trial))
+            .filter_map(|p| p.unmet())
+            .map(|u| format!("{}{}", refusal::PREFIX, u.line))
+            .collect();
+        // The names proposal, A2 row 19: this line "replaces the older filter
+        // line when every scenario the filter matched is unmet". A selection
+        // that also reached a parked scenario keeps the older line.
+        let only_unmet = (!unmet.is_empty() && unmet.len() == reached.len()).then(|| {
+            let under = match &args.filter {
+                Some(f) => needs::Under::Filter(f),
+                None => needs::Under::Skips,
+            };
+            let text = needs::all_unmet(dir, under, &unmet, scenarios > unmet.len());
+            format!("{}{text}", refusal::PREFIX)
+        });
+        HostReport {
+            lines: (!lines.is_empty()).then(|| lines.join("\n")),
+            only_unmet,
+            relabelled,
         }
-        if ran.load(Ordering::Relaxed) == 0 {
-            let parked_left_parked =
-                report.conclusion.num_ignored > 0 && !args.ignored && !args.include_ignored;
-            report.refusal = Some(if parked_left_parked {
-                format!(
-                    "gherkin-cargo-test: {what} matched only ignored scenarios in {dir}; nothing ran"
-                )
-            } else {
-                format!(
+    }
+}
+
+/// Run the trials and apply the filter guard (see `Features::run_with`).
+fn guarded_report(
+    args: &Arguments,
+    watch: &Watch,
+    trials: Vec<Trial>,
+    dir: &str,
+    host: HostReport,
+) -> RunReport {
+    let listed = trials.iter().filter(|t| !args.is_filtered_out(t)).count();
+    let conclusion = libtest_mimic::run(args, trials);
+    let nextest = nextest_exact(args);
+    let mut report = RunReport {
+        conclusion,
+        refusal: None,
+        note: host.lines,
+    };
+    let Some(sel) = Selection::of(args) else {
+        return report;
+    };
+    let what = &sel.subject;
+    if args.list {
+        if listed == 0 {
+            report.note = Some(format!("gherkin-cargo-test: {what} lists nothing in {dir}"));
+        }
+        return report;
+    }
+    if report.conclusion.num_failed > 0 {
+        return report;
+    }
+    // nextest starts a process for one trial, a check's too, so a process that
+    // ran no scenario is its normal case. Not one that reached only an unmet
+    // scenario without `--ignored`: nextest starts it only when the check
+    // answered yes in the listing's process, and would count exit 0 as a pass
+    // (D48, D50). Nor one that was asked for under a label the scenario does
+    // not have here: it ran nothing for the same reason. DECIDED IN UNIT G,
+    // for review: where the scenario is not unmet here (the check answered no
+    // to the listing), the older "ran no scenario" line says it.
+    if nextest
+        && !host.relabelled
+        && (args.ignored || args.include_ignored || host.only_unmet.is_none())
+    {
+        return report;
+    }
+    if watch.ran.load(Ordering::Relaxed) == 0 {
+        let parked_left_parked =
+            report.conclusion.num_ignored > 0 && !args.ignored && !args.include_ignored;
+        report.refusal = Some(if let Some(line) = host.only_unmet {
+            line
+        } else if parked_left_parked {
+            format!(
+                "gherkin-cargo-test: {what} matched only ignored scenarios in {dir}; nothing ran"
+            )
+        } else {
+            format!(
                     "gherkin-cargo-test: {what} ran no scenario in {dir}; {}, pick that target: cargo test --test <target> -- {}",
                     if args.filter.is_some() {
                         "if it names a scenario of another test target"
@@ -2819,10 +3948,9 @@ impl Features {
                     },
                     sel.command
                 )
-            });
-        }
-        report
+        });
     }
+    report
 }
 
 /// A run's selection as the guard's messages name it.
@@ -2861,18 +3989,38 @@ impl Selection {
     }
 }
 
-/// What `Features::run_with` concluded: libtest-mimic's counts, plus the
-/// filter guard's verdict.
+/// What `Features::run_with` concluded: libtest-mimic's counts, why the run
+/// must fail although no trial said so, and what fails nothing.
 pub struct RunReport {
     pub conclusion: Conclusion,
-    /// Set when the run must fail although no trial failed: a selection (a
-    /// name filter, a `--skip`, or both) under which no scenario ran. The
-    /// text names the filter and the skip patterns that were given, and the
-    /// feature directory. Never set when a trial failed, under `--list`, or
-    /// under cargo-nextest with `--exact`.
+    /// Set in two cases where the run must fail although no trial said why. A
+    /// refusal that a step raised and caught (a pattern refused by a
+    /// `StepRegistry` of the step's own) is not one of them: nothing in the
+    /// report tells of it, and only `run` ends red for it.
+    ///
+    /// 1. A refusal of a feature file or of a folder (a character a reader
+    ///    cannot see, a file that is not UTF-8, names that collide, a need
+    ///    that is undeclared, unused, undecided, lacking on a host said to
+    ///    have everything, or declared twice with two answers, a tag that is
+    ///    nearly a need tag) is on
+    ///    the process-wide record and its failing check trial did not run in
+    ///    this call (a selection left it out: a name filter, `--skip`,
+    ///    `--exact`, `--ignored`, `--list`; or `--bench`, which runs none).
+    ///    The text is the refusal's, with the runner's prefix, one line per
+    ///    refusal: the folder's first, then the files' in their order. Set also
+    ///    when another trial failed. If the filter guard's verdict applies
+    ///    too, this is the one shown.
+    /// 2. Otherwise, a selection (a name filter, a `--skip`, or both) under
+    ///    which no scenario ran: the filter guard. The text names the filter
+    ///    and the skip patterns that were given, and the feature directory.
+    ///    Never set then when a trial failed, under `--list`, or under
+    ///    cargo-nextest with `--exact` (but see `run_with`). When every scenario the selection
+    ///    reached is one this host cannot run, it is the `all-unmet` text.
     pub refusal: Option<String>,
     /// Something to say that fails nothing: under `--list`, a selection that
-    /// lists nothing.
+    /// lists nothing; otherwise the scenarios this host could not run, one
+    /// line each, with the needs it lacks (those the selection reached and
+    /// whose body did not run).
     pub note: Option<String>,
 }
 
@@ -2919,6 +4067,48 @@ fn second_filter_refusal(argv: &[String]) -> Option<String> {
         "gherkin-cargo-test: {} name filters were given ({named}); a run takes one filter — run them one at a time",
         filters.len()
     ))
+}
+
+#[cfg(test)]
+mod characters_unit {
+    use super::*;
+
+    /// A feature file that holds a refused character fails its own check
+    /// trial and is on record, so the run places no manifest (D21, D152).
+    #[test]
+    fn a_refused_file_is_on_record_and_fails_its_own_check_trial() {
+        let dir = std::env::temp_dir().join(format!("gct-characters-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("c.feature");
+        fs::write(&file, "Feature: C\u{200B}\n").unwrap();
+        let before = refusal::recorded();
+        let Ok(host) = needs::Host::judge("c".into(), Vec::new(), false, &[]) else {
+            panic!("no need is declared, so nothing is asked");
+        };
+        let trials = feature_trials::<()>(
+            &Source {
+                path: &file,
+                shown: place_path(&file),
+                read: file.clone(),
+            },
+            StepRegistry::new(),
+            "c",
+            Wip::No,
+            None,
+            Watch::new(None),
+            &host,
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(trials.len(), 1);
+        assert_eq!(trials[0].trial.name(), "c :: parses");
+        assert_eq!(refusal::recorded(), before + 1);
+        let said = refusal::unshown_lines().expect("a file refusal not yet shown");
+        assert!(
+            said.contains(": error[invisible-character]: column 11 holds U+200B "),
+            "{said}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3079,5 +4269,258 @@ mod second_filter_unit {
         assert_eq!(refuse(&["Counter :: increment once"]), None);
         let m = refuse(&["Counter :: a b", "other one"]).expect("refused");
         assert!(m.contains("\"Counter :: a b\" and \"other one\""), "{m}");
+    }
+}
+
+#[cfg(test)]
+mod name_check_unit {
+    use super::{name_collision, off_the_drive, place_path, readable_features};
+    use std::path::{Component, Path, PathBuf, Prefix};
+
+    #[test]
+    fn a_place_path_is_the_same_whatever_way_the_folder_was_given() {
+        for given in [
+            "features/counter.feature",
+            "./features/counter.feature",
+            "features/../features/counter.feature",
+        ] {
+            assert_eq!(place_path(Path::new(given)), "features/counter.feature");
+        }
+        let abs = std::env::current_dir()
+            .unwrap()
+            .join("features/counter.feature");
+        assert_eq!(place_path(&abs), "features/counter.feature");
+    }
+
+    /// Only Windows has paths relative to a drive, so only there can this test
+    /// show that one is made absolute (CI runs it), and only in a build folder
+    /// that begins with a drive's letter. On every system it shows that no
+    /// other path changes.
+    #[test]
+    fn a_path_relative_to_a_drive_is_made_absolute_and_no_other_path_changes() {
+        for given in [
+            "features",
+            "./features",
+            "../features/.",
+            "/features",
+            r"\features",
+            r"C:\features",
+            r"C:\features\..\other",
+            r"\\server\share\features",
+            r"\\?\C:\features",
+            "",
+        ] {
+            let resolved = off_the_drive(PathBuf::from(given));
+            assert_eq!(resolved.as_os_str(), given);
+        }
+        let cwd = std::env::current_dir().unwrap();
+        match cwd.components().next() {
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => {
+                let mut given = p.as_os_str().to_os_string();
+                given.push("features");
+                assert_eq!(off_the_drive(given.into()), cwd.join("features"));
+            }
+            // A network share, or the verbatim form (`\\?\C:\...`): no path is
+            // relative to it.
+            Some(Component::Prefix(_)) => {}
+            // A name with a colon is an ordinary one here.
+            _ => {
+                let resolved = off_the_drive(PathBuf::from("C:features"));
+                assert_eq!(resolved.as_os_str(), "C:features");
+            }
+        }
+    }
+
+    /// A path given through a link to the working folder, or to a folder above
+    /// it, has the place it has without the link; a link inside the project
+    /// keeps its own name, and a path elsewhere stays as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_given_through_a_link_has_the_place_it_has_without_it() {
+        use std::os::unix::fs::symlink;
+        let top = std::env::temp_dir().join(format!("gct-by-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        for folder in ["real/project/features", "real/shared", "elsewhere"] {
+            std::fs::create_dir_all(top.join(folder)).unwrap();
+        }
+        let top = std::fs::canonicalize(&top).unwrap();
+        symlink(top.join("real"), top.join("link")).unwrap();
+        symlink("../shared", top.join("real/project/cases")).unwrap();
+        symlink(".", top.join("real/project/again")).unwrap();
+        let cwd = top.join("real/project");
+        for (given, place) in [
+            ("link/project/features/a.feature", "features/a.feature"),
+            ("link/project/cases/a.feature", "cases/a.feature"),
+            ("link/project/again/a.feature", "again/a.feature"),
+            ("link/project/not/there/yet.ndjson", "not/there/yet.ndjson"),
+            ("link/shared/a.feature", "../shared/a.feature"),
+            ("real/project/cases/a.feature", "cases/a.feature"),
+            ("elsewhere/a.feature", "../../elsewhere/a.feature"),
+        ] {
+            let file = super::absolute_beside(&cwd, &top.join(given));
+            assert_eq!(super::relative_to(&cwd, &file), Path::new(place), "{given}");
+        }
+        // Through the working folder of this process, as the refusals do.
+        let here = top.join("here");
+        symlink(std::env::current_dir().unwrap(), &here).unwrap();
+        assert_eq!(
+            place_path(&here.join("features/a.feature")),
+            "features/a.feature"
+        );
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_a_backslash_is_part_of_a_file_name() {
+        assert_eq!(
+            place_path(Path::new("cases/a\\b.feature")),
+            "cases/a\\b.feature"
+        );
+    }
+
+    fn folder(tag: &str, files: &[(&str, &str)]) -> Vec<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("gct-name-check-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        files
+            .iter()
+            .map(|(name, text)| {
+                let p = dir.join(name);
+                std::fs::write(&p, text).unwrap();
+                p
+            })
+            .collect()
+    }
+
+    /// A file this release refuses (an invisible character, a byte-order mark
+    /// after the first character, bytes that are not UTF-8) has no names: it
+    /// is left out of the check, adds no second record and does not panic;
+    /// its own `:: parses` trial reports it.
+    #[test]
+    fn a_refused_file_is_left_out_of_the_name_check_without_a_record() {
+        let good = "Feature: N\n  Scenario: s\n    Given a step\n";
+        let files = folder(
+            "refused",
+            &[
+                ("a.feature", good),
+                (
+                    "b.feature",
+                    "Feature: N\n  Scenario: s\u{200B}\n    Given a step\n",
+                ),
+                (
+                    "c.feature",
+                    "Feature: N\u{FEFF}\n  Scenario: s\n    Given a step\n",
+                ),
+            ],
+        );
+        let bytes = files[0].with_file_name("d.feature");
+        std::fs::write(&bytes, b"Feature: N\n  Scenario: s\n    Given a step\xFF\n").unwrap();
+        let mut all = files;
+        all.push(bytes);
+        assert!(name_collision(&readable_features(&all)).is_none());
+        // The record is process-wide and other tests of this binary push onto
+        // it at any time: look only for a text about THIS test's own folder.
+        let mine = format!("gct-name-check-{}-refused", std::process::id());
+        let said = super::refusal::unshown_lines().unwrap_or_default();
+        assert!(!said.contains(&mine), "{said}");
+    }
+
+    #[test]
+    fn the_feature_line_is_the_line_of_the_feature_keyword() {
+        // Tags and a comment above `Feature:` (the Feature line is not line 1).
+        let files = folder(
+            "line",
+            &[
+                (
+                    "a.feature",
+                    "@x\n# c\nFeature: N\n  Scenario: s\n    Given a step\n",
+                ),
+                (
+                    "b.feature",
+                    "\n\n\nFeature: N\n  Scenario: t\n    Given a step\n",
+                ),
+            ],
+        );
+        let c = name_collision(&readable_features(&files)).expect("a collision");
+        assert!(c.message.contains("b.feature:4"), "{}", c.message);
+        match &c.place {
+            crate::refusal::Place::Line { file, line } => {
+                assert_eq!(*line, 3);
+                // Relative to the working directory, not as given.
+                #[cfg(unix)]
+                assert!(!Path::new(file).is_absolute(), "{file}");
+                #[cfg(not(unix))]
+                let _ = file;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Second read, claim 6.1: two files whose names are not UTF-8 print as the
+    // same text, and must still be two files to the test-name pass.
+    #[cfg(unix)]
+    #[test]
+    fn two_files_with_one_lossy_name_are_still_two_files() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("gct-name-check-{}-lossy", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join(std::ffi::OsStr::from_bytes(b"\x80.feature"));
+        let b = dir.join(std::ffi::OsStr::from_bytes(b"\x81.feature"));
+        let one = "Feature: Counter\n  Scenario: totals :: a total is shown\n    Given a step\n";
+        let two = "Feature: Counter :: totals\n  Scenario: a total is shown\n    Given a step\n";
+        if let Err(e) = std::fs::write(&a, one) {
+            // EILSEQ, on macOS and on Linux: a file system that takes no such
+            // name, so there the case cannot arise. Any other error is a fault.
+            assert!(matches!(e.raw_os_error(), Some(92 | 84)), "{e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            // Past the test harness, which hides what a passing test prints.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "two_files_with_one_lossy_name_are_still_two_files: NOT PROVED here: this file \
+                 system refuses a name that is not valid UTF-8 ({e})"
+            );
+            return;
+        }
+        std::fs::write(&b, two).unwrap();
+        let c = name_collision(&readable_features(&[a, b]))
+            .expect("the test name is shared by two files");
+        assert_eq!(c.name.as_str(), "duplicate-test-name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Second read, claim 2.3: a place that stays absolute (no working
+    // directory to be relative to) keeps a Unix backslash.
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_place_keeps_a_unix_backslash() {
+        assert_eq!(
+            super::place_text_of(Path::new("/d/a\\b.feature")),
+            "/d/a\\b.feature"
+        );
+    }
+
+    #[test]
+    fn outline_rows_are_compared_by_the_names_the_parser_expands() {
+        // `A :: b :: c 1 [1]` is the expanded name of the outline's row and the
+        // name of the other file's scenario.
+        let outline = "Feature: A\n  Scenario Outline: b :: c <n>\n    Given a step\n    Examples:\n      | n |\n      | 1 |\n";
+        let plain = "Feature: A :: b\n  Scenario: c 1 [1]\n    Given a step\n";
+        let files = folder("o1", &[("a.feature", outline), ("b.feature", plain)]);
+        let c = name_collision(&readable_features(&files)).expect("the expanded name collides");
+        assert_eq!(c.name.as_str(), "duplicate-test-name");
+        // The place is the outline's line (the scenario line), not the
+        // feature line (second read, claim 8.2).
+        match &c.place {
+            crate::refusal::Place::Line { line, .. } => assert_eq!(*line, 2),
+            other => panic!("{other:?}"),
+        }
+        assert!(c.message.contains("b.feature:2"), "{}", c.message);
+        // A row that expands to another name does not.
+        let other = "Feature: A :: b\n  Scenario: c 1 [2]\n    Given a step\n";
+        let files = folder("o2", &[("a.feature", outline), ("b.feature", other)]);
+        assert!(name_collision(&readable_features(&files)).is_none());
     }
 }

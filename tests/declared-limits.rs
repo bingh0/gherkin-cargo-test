@@ -1,0 +1,768 @@
+// What the README declares that this runner does not see, or does in place of
+// a refusal that only the JavaScript runner prints ("What the JavaScript
+// runner has alone", "Known limits"). Each case expects exactly what the
+// runner does today. It passes while the limit exists. When a later release
+// closes the limit the case turns red, and that is the signal to remove the
+// sentence from the README.
+//
+// Every case is a run in a child process: this binary again, started in a
+// folder of its own outside the repository, as cargo starts a project's test
+// target.
+
+use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::process::{exit, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use gherkin_cargo_test::{Features, StepRegistry};
+use libtest_mimic::{Arguments, Trial};
+
+#[path = "evidence/evidence.rs"]
+mod evidence;
+
+use evidence::Command;
+
+const CHILD_VAR: &str = "GCT_DECLARED_LIMITS_CHILD";
+const PREFIX: &str = "gherkin-cargo-test: ";
+const MANIFEST: &str = "features/run-manifest.ndjson";
+
+// --- The child: a project's test target ----------------------------------------
+
+#[derive(Default)]
+struct World;
+
+const NOTHING: &str = "nothing happens";
+const OUTLIVES: &str = "a step starts a thread that outlives the run";
+const PANICS: &str = "a step starts a thread that panics and does not join it";
+const CATCHES: &str = "a step defines a loose pattern and catches the refusal";
+const FAILS: &str = "a step fails";
+const CATCHES_ANOTHER: &str = "a step defines another loose pattern and catches the refusal";
+const OWN_RUN_FAILS: &str = "a step runs a failing run of its own";
+
+/// The step code of a case: only the sentences its feature file holds, since
+/// the runner refuses a definition that no scenario uses.
+fn steps(reg: &mut StepRegistry<World>) {
+    let text = fs::read_to_string("features/limits.feature").expect("the feature file");
+    if text.contains(NOTHING) {
+        reg.define_exact(NOTHING, |_, _, _| {});
+    }
+    // A thread that is still running when the last scenario ends.
+    if text.contains(OUTLIVES) {
+        reg.define_exact(OUTLIVES, |_, _, _| {
+            std::thread::spawn(|| std::thread::sleep(Duration::from_secs(60)));
+        });
+    }
+    // A panic on a thread that the step does not join. The step waits until
+    // the thread has ended, so the panic is over before the scenario is.
+    if text.contains(PANICS) {
+        reg.define_exact(PANICS, |_, _, _| {
+            static OVER: AtomicBool = AtomicBool::new(false);
+            struct Mark;
+            impl Drop for Mark {
+                fn drop(&mut self) {
+                    OVER.store(true, Ordering::SeqCst);
+                }
+            }
+            std::thread::spawn(|| {
+                let _mark = Mark;
+                panic!("a panic on a thread nobody joined");
+            });
+            while !OVER.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
+    if text.contains(FAILS) {
+        reg.define_exact(FAILS, |_, _, _| panic!("a step that fails"));
+    }
+    if text.contains(OWN_RUN_FAILS) {
+        reg.define_exact(OWN_RUN_FAILS, |_, _, _| a_failing_run_of_its_own());
+    }
+    if text.contains(CATCHES_ANOTHER) {
+        reg.define_exact(CATCHES_ANOTHER, |_, _, _| {
+            let caught = catch_unwind(|| {
+                let mut own: StepRegistry<World> = StepRegistry::new();
+                own.define("another part of a sentence", |_, _, _| {});
+            });
+            assert!(caught.is_err(), "the loose pattern is refused");
+        });
+    }
+    // A refusal raised by a registry that the step makes, and caught there.
+    if text.contains(CATCHES) {
+        reg.define_exact(CATCHES, |_, _, _| {
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                let mut own: StepRegistry<World> = StepRegistry::new();
+                own.define("a part of a sentence", |_, _, _| {});
+            }));
+            assert!(caught.is_err(), "the loose pattern is refused");
+        });
+    }
+}
+
+/// A `run_with` over a folder of its own whose one scenario fails, on purpose,
+/// as a proof of a helper does.
+fn a_failing_run_of_its_own() {
+    let args = Arguments::from_iter(["t", "--test-threads=1"]);
+    let report = Features::new("inner")
+        .feature("inner", |r: &mut StepRegistry<World>| {
+            r.define_exact("it is wrong", |_, _, _| panic!("wrong on purpose"));
+        })
+        .run_with(&args);
+    assert!(report.conclusion.has_failed(), "the inner scenario fails");
+}
+
+/// The code before the run raises a refusal and catches it.
+fn catch_before_the_run() {
+    let caught = catch_unwind(|| {
+        let mut own: StepRegistry<World> = StepRegistry::new();
+        own.define("a part of a sentence", |_, _, _| {});
+    });
+    assert!(caught.is_err(), "the loose pattern is refused");
+}
+
+/// `main` takes its paths from the working folder, then moves by an absolute
+/// path, before `run()`.
+fn takes_paths_then_moves() -> ! {
+    let here = std::env::current_dir().expect("the working folder");
+    let to = std::env::var_os("GCT_MOVE_TO").expect("where to");
+    std::env::set_current_dir(to).expect("change the folder");
+    Features::new(here.join("features"))
+        .feature("limits", steps)
+        .manifest(here.join(MANIFEST))
+        .run()
+}
+
+fn loose(reg: &mut StepRegistry<World>) {
+    reg.define("a part of a sentence", |_, _, _| {});
+}
+
+fn unknown_flag(reg: &mut StepRegistry<World>) {
+    reg.define("(?y)^nothing happens$", |_, _, _| {});
+}
+
+fn child(case: &str) -> ! {
+    let features = || Features::new("features").feature("limits", steps);
+    match case {
+        "run" => features().run(),
+        "manifest" => features().manifest(MANIFEST).run(),
+        "held" => features().wip_scenarios("limits", ["held one"]).run(),
+        "run-with" => {
+            let report = features().run_with(&Arguments::from_args());
+            println!(
+                "run_with: failed={} refusal={}",
+                report.conclusion.num_failed,
+                report.refusal.is_some()
+            );
+            exit(0)
+        }
+        // The tests run by the caller itself, all of them.
+        "own-run" => {
+            let trials = features().build_trials();
+            libtest_mimic::run(&Arguments::from_args(), trials).exit()
+        }
+        "leave-out" => {
+            let trials: Vec<Trial> = features()
+                .manifest(MANIFEST)
+                .build_trials()
+                .into_iter()
+                .filter(|t| !t.name().contains("left out"))
+                .collect();
+            libtest_mimic::run(&Arguments::from_args(), trials).exit()
+        }
+        "late-definition" => {
+            let mut reg: StepRegistry<World> = StepRegistry::new();
+            reg.define("^first$", |_, _, _| {});
+            let looked_up = reg.find("first").is_some();
+            reg.define("^second$", |_, _, _| {});
+            println!(
+                "registry: looked up={looked_up} defined after={}",
+                reg.find("second").is_some()
+            );
+            exit(0)
+        }
+        "caught-before-run" => {
+            catch_before_the_run();
+            features().run()
+        }
+        "own-run-fails-before-run" => {
+            a_failing_run_of_its_own();
+            catch_before_the_run();
+            features().run()
+        }
+        "takes-paths-then-moves" => takes_paths_then_moves(),
+        "main-catches" => {
+            let caught = catch_unwind(|| {
+                Features::new("features").feature("limits", loose).run();
+            });
+            println!("main: caught={}", caught.is_err());
+            exit(0)
+        }
+        "unknown-flag" => Features::new("features")
+            .feature("limits", unknown_flag)
+            .run(),
+        other => panic!("which case is {other}?"),
+    }
+}
+
+// --- The parent: one run of the child, in a folder of its own ------------------
+
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    dir: PathBuf,
+}
+
+impl Ran {
+    fn all(&self) -> String {
+        format!("{}{}", self.stdout, self.stderr)
+    }
+
+    /// The lines the runner printed on its own.
+    fn said(&self) -> Vec<String> {
+        self.all()
+            .lines()
+            .filter_map(|l| l.strip_prefix(PREFIX))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[track_caller]
+    fn ends(&self, code: i32) {
+        assert_eq!(self.code, Some(code), "the exit status:\n{}", self.all());
+    }
+
+    #[track_caller]
+    fn names_no_refusal(&self) {
+        assert!(
+            !self.all().contains("error["),
+            "no named refusal:\n{}",
+            self.all()
+        );
+    }
+}
+
+impl Drop for Ran {
+    fn drop(&mut self) {
+        evidence::gone(&self.dir);
+        if !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// The project's folder of the case `name`.
+fn folder_of(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("gct-declared-limits-{}-{name}", std::process::id()))
+}
+
+/// Run the child `mode` over one feature file with these scenario lines, as
+/// cargo would run a project's test target.
+fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
+    let dir = folder_of(name);
+    let _ = fs::remove_dir_all(&dir);
+    evidence::folder(&dir);
+    fs::create_dir_all(dir.join("features")).expect("make the project");
+    fs::write(
+        dir.join("features/limits.feature"),
+        format!("Feature: Limits\n{scenarios}"),
+    )
+    .expect("write the feature");
+    // The folder of `a_failing_run_of_its_own`.
+    fs::create_dir(dir.join("inner")).expect("make the inner folder");
+    fs::write(
+        dir.join("inner/inner.feature"),
+        "Feature: Inner\n  Scenario: wrong\n    Then it is wrong\n",
+    )
+    .expect("write the inner feature");
+    // Where `takes-paths-then-moves` goes: `inner`, with a feature of the same
+    // name, or `bare`, with none.
+    if mode == "takes-paths-then-moves" {
+        fs::create_dir(dir.join("inner/features")).expect("make the folder");
+        fs::create_dir(dir.join("bare")).expect("make the folder");
+        fs::write(
+            dir.join("inner/features/limits.feature"),
+            format!("Feature: Limits\n  Scenario: from elsewhere\n    Then {NOTHING}\n"),
+        )
+        .expect("write the feature");
+    }
+    let mut cmd = Command::new(std::env::current_exe().expect("own path"));
+    // Nothing inherited that changes what a run does or prints.
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy();
+        if [
+            "ABDD_",
+            "NEXTEST",
+            "GITHUB_ACTIONS",
+            "CLAUDECODE",
+            "CLICOLOR",
+            "NO_COLOR",
+            "GCT_",
+            "RUST_BACKTRACE",
+        ]
+        .iter()
+        .any(|p| k.starts_with(p))
+            || k == "TERM"
+        {
+            cmd.env_remove(k.as_ref());
+        }
+    }
+    let out = cmd
+        .args(["--test-threads", "1"])
+        .args(args)
+        .current_dir(&dir)
+        .env(CHILD_VAR, mode)
+        // `bare` for the case of that name.
+        .env(
+            "GCT_MOVE_TO",
+            dir.join(if name == "moves-bare" {
+                "bare"
+            } else {
+                "inner"
+            }),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .expect("start the child");
+    Ran {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        dir,
+    }
+}
+
+fn scenario(title: &str, step: &str) -> String {
+    format!("  Scenario: {title}\n    Then {step}\n")
+}
+
+// --- The cases -----------------------------------------------------------------
+
+/// README, "Known limits", Threads; D23. The JavaScript runner's
+/// `pending-timer` has this as its nearest Rust form.
+fn a_thread_still_running_at_the_end_is_not_seen() {
+    let ran = run(
+        "alive",
+        "manifest",
+        &scenario(
+            "work left behind",
+            "a step starts a thread that outlives the run",
+        ),
+        &[],
+    );
+    ran.ends(0);
+    ran.names_no_refusal();
+    assert_eq!(ran.said(), Vec::<String>::new(), "{}", ran.all());
+    assert!(ran.stdout.contains("test result: ok. "), "{}", ran.stdout);
+    let manifest = fs::read_to_string(ran.dir.join(MANIFEST)).expect("a manifest is placed");
+    assert!(
+        manifest.contains(r#""title":"work left behind","status":"passed""#),
+        "{manifest}"
+    );
+}
+
+/// README, "Known limits", Threads; D23. The JavaScript runner's
+/// `failure-outside-step` and `unreported-worker` have this as their Rust form.
+fn a_panic_on_a_thread_nobody_joined_is_not_seen() {
+    let ran = run(
+        "panic",
+        "manifest",
+        &scenario(
+            "a crash nobody waited for",
+            "a step starts a thread that panics and does not join it",
+        ),
+        &[],
+    );
+    assert!(
+        ran.stderr.contains("a panic on a thread nobody joined"),
+        "the thread did panic:\n{}",
+        ran.all()
+    );
+    ran.ends(0);
+    ran.names_no_refusal();
+    assert_eq!(ran.said(), Vec::<String>::new(), "{}", ran.all());
+    assert!(ran.stdout.contains("test result: ok. "), "{}", ran.stdout);
+    let manifest = fs::read_to_string(ran.dir.join(MANIFEST)).expect("a manifest is placed");
+    assert!(
+        manifest.contains(r#""title":"a crash nobody waited for","status":"passed""#),
+        "{manifest}"
+    );
+}
+
+/// README, "What the JavaScript runner has alone": a scenario that the test
+/// file skips itself (`untagged-skip` there). The run asked for a manifest,
+/// and none is placed.
+fn a_test_file_that_leaves_tests_out_is_not_judged() {
+    let scenarios = format!(
+        "{}{}",
+        scenario("kept", NOTHING),
+        scenario("left out", NOTHING)
+    );
+    let ran = run("leave-out", "leave-out", &scenarios, &[]);
+    ran.ends(0);
+    ran.names_no_refusal();
+    assert!(ran.stdout.contains("Limits :: kept"), "{}", ran.stdout);
+    assert!(!ran.stdout.contains("left out"), "{}", ran.stdout);
+    assert!(ran.stdout.contains("test result: ok. "), "{}", ran.stdout);
+    let left: Vec<_> = fs::read_dir(ran.dir.join("features"))
+        .expect("the feature folder")
+        .map(|e| e.expect("an entry").file_name())
+        .collect();
+    assert_eq!(left, ["limits.feature"], "no manifest, no pending file");
+}
+
+/// README, "What the JavaScript runner has alone": a step defined after
+/// matching began (`late-definition` there).
+fn a_registry_used_alone_accepts_a_definition_after_a_lookup() {
+    let ran = run("late", "late-definition", &scenario("one", NOTHING), &[]);
+    ran.ends(0);
+    ran.names_no_refusal();
+    assert!(
+        ran.stdout
+            .contains("registry: looked up=true defined after=true"),
+        "{}",
+        ran.all()
+    );
+}
+
+/// README, "What the JavaScript runner has alone": a refusal at a definition
+/// ends the target with 101 also when `main` catches the panic.
+fn a_refusal_at_a_definition_ends_the_target_also_when_main_catches_it() {
+    let ran = run(
+        "main-catches",
+        "main-catches",
+        &scenario("one", NOTHING),
+        &[],
+    );
+    ran.ends(101);
+    assert!(
+        ran.stderr.contains("error[whole-sentence]: "),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        !ran.stdout.contains("main: caught="),
+        "main did not go on:\n{}",
+        ran.all()
+    );
+    assert!(
+        !ran.stdout.contains("running "),
+        "no test started:\n{}",
+        ran.stdout
+    );
+}
+
+/// README, "Known limits", Refusals: under `run_with` a refusal that a step
+/// raises and catches leaves the report green.
+fn run_with_is_green_over_a_refusal_that_a_step_caught() {
+    let ran = run(
+        "run-with",
+        "run-with",
+        &scenario(
+            "a registry in a step",
+            "a step defines a loose pattern and catches the refusal",
+        ),
+        &[],
+    );
+    assert!(
+        ran.stderr.contains("error[whole-sentence]: "),
+        "{}",
+        ran.all()
+    );
+    ran.ends(0);
+    assert!(
+        ran.stdout.contains("run_with: failed=0 refusal=false"),
+        "{}",
+        ran.all()
+    );
+}
+
+/// README, "What the JavaScript runner has alone": the tests of
+/// `build_trials`, run by the caller, are green over the same refusal.
+fn tests_the_caller_runs_are_green_over_a_refusal_that_a_step_caught() {
+    let ran = run(
+        "own-run",
+        "own-run",
+        &scenario("a registry in a step", CATCHES),
+        &[],
+    );
+    assert!(
+        ran.stderr.contains("error[whole-sentence]: "),
+        "{}",
+        ran.all()
+    );
+    ran.ends(0);
+    assert!(ran.stdout.contains("test result: ok. "), "{}", ran.stdout);
+}
+
+/// The refusal that the step of `CATCHES` and the case `caught-before-run`
+/// raise, as a line of the runner's own says it, without the prefix and the
+/// place.
+const CAUGHT: &str = "error[whole-sentence]: the pattern a part of a sentence is not written";
+
+/// The lines of the runner's own that carry the refusal.
+fn said_refusals(ran: &Ran) -> Vec<String> {
+    let mut said = ran.said();
+    said.retain(|l| l.contains(CAUGHT));
+    said
+}
+
+/// The same under `run()` is red, after "test result: ok", and the refusal is
+/// said at the end, once, though two scenarios raised and caught it.
+fn run_says_a_refusal_that_a_step_caught_at_the_end() {
+    let scenarios = format!(
+        "{}{}",
+        scenario("a registry in a step", CATCHES),
+        scenario("the same again", CATCHES)
+    );
+    for args in [&[][..], &["the same again"][..]] {
+        let ran = run("run-caught", "run", &scenarios, args);
+        ran.ends(101);
+        assert!(ran.stdout.contains("test result: ok. "), "{}", ran.stdout);
+        let said = ran.said();
+        assert_eq!(said.len(), 1, "one line of the runner:\n{}", ran.all());
+        assert_eq!(said_refusals(&ran), said, "{}", ran.all());
+    }
+}
+
+/// Where a trial failed the run already ends with a named failure, and the
+/// refusal is not said again: it stands in the output of the step's own panic,
+/// or in the failing trial's message.
+fn a_run_with_a_failed_trial_adds_no_line_for_a_caught_refusal() {
+    let scenarios = format!(
+        "{}{}",
+        scenario("a registry in a step", CATCHES),
+        scenario("one that fails", FAILS)
+    );
+    let ran = run("caught-and-failed", "run", &scenarios, &[]);
+    ran.ends(101);
+    assert!(
+        ran.stdout.contains("test result: FAILED. "),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(said_refusals(&ran), Vec::<String>::new(), "{}", ran.all());
+}
+
+/// A refusal caught by the code before `run()` is said too: no trial runs.
+fn run_says_a_refusal_that_was_caught_before_it() {
+    let ran = run(
+        "caught-before-run",
+        "caught-before-run",
+        &scenario("one", NOTHING),
+        &[],
+    );
+    ran.ends(101);
+    assert!(!ran.stdout.contains("running "), "{}", ran.stdout);
+    assert_eq!(ran.said().len(), 1, "{}", ran.all());
+    assert_eq!(said_refusals(&ran), ran.said(), "{}", ran.all());
+}
+
+/// Two refusals with different words are both said, in the order they were put
+/// on record.
+fn run_says_two_caught_refusals_in_their_order() {
+    let scenarios = format!(
+        "{}{}",
+        scenario("one", CATCHES),
+        scenario("two", CATCHES_ANOTHER)
+    );
+    let ran = run("two-caught", "run", &scenarios, &[]);
+    ran.ends(101);
+    let said = ran.said();
+    assert_eq!(said.len(), 2, "two lines of the runner:\n{}", ran.all());
+    assert!(said[0].contains(CAUGHT), "{}", ran.all());
+    assert!(
+        said[1].contains("the pattern another part of a sentence is not written"),
+        "{}",
+        ran.all()
+    );
+}
+
+/// A trial that failed in another run of the process does not hold the text:
+/// the refusal is said at the end.
+fn a_failed_trial_of_another_run_does_not_silence_the_refusal() {
+    let in_a_step = format!(
+        "{}{}",
+        scenario("a run of its own", OWN_RUN_FAILS),
+        scenario("a registry in a step", CATCHES)
+    );
+    for (name, mode, scenarios) in [
+        ("inner-step", "run", in_a_step),
+        (
+            "inner-main",
+            "own-run-fails-before-run",
+            scenario("one", NOTHING),
+        ),
+    ] {
+        let ran = run(name, mode, &scenarios, &[]);
+        ran.ends(101);
+        assert!(ran.all().contains("wrong on purpose"), "{}", ran.all());
+        assert_eq!(said_refusals(&ran).len(), 1, "{}", ran.all());
+    }
+}
+
+/// README, "Known limits", The manifest: a path that `main` took from the
+/// working folder before it moved by an absolute path is taken from the new
+/// folder in the copy. Both processes reach `run()` in one folder, so nothing
+/// is refused.
+fn a_path_taken_before_an_absolute_move_is_taken_from_the_new_folder() {
+    let package = scenario("from the package", NOTHING);
+    let ran = run("moves", "takes-paths-then-moves", &package, &[]);
+    ran.ends(0);
+    ran.names_no_refusal();
+    assert!(
+        ran.stdout.contains("Limits :: from elsewhere")
+            && !ran.stdout.contains("Limits :: from the package"),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        ran.dir.join("inner").join(MANIFEST).exists(),
+        "{}",
+        ran.all()
+    );
+    assert!(!ran.dir.join(MANIFEST).exists(), "{}", ran.all());
+
+    // Where the new folder has no such feature folder, the run is red.
+    let ran = run("moves-bare", "takes-paths-then-moves", &package, &[]);
+    ran.ends(101);
+    assert!(
+        ran.all().contains("feature directory") && ran.all().contains("does not exist"),
+        "{}",
+        ran.all()
+    );
+}
+
+/// README, "What the JavaScript runner has alone": the regex engine has no
+/// flag that makes a match depend on an earlier one (`stateful-flag` there).
+/// A flag it does not know is an invalid pattern, in the words of 0.12.0, and
+/// has no name.
+fn an_unknown_flag_is_an_invalid_pattern_with_no_name() {
+    let ran = run("flag", "unknown-flag", &scenario("one", NOTHING), &[]);
+    ran.ends(101);
+    ran.names_no_refusal();
+    assert!(
+        ran.stderr
+            .contains(r#"invalid step pattern "(?y)^nothing happens$""#),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        !ran.stdout.contains("running "),
+        "no test started:\n{}",
+        ran.stdout
+    );
+}
+
+/// README, "What the JavaScript runner has alone": one name-filter message
+/// for a filter that reached only a skipped scenario, only an unbound one held
+/// in the register, and only an unbound one that is not held.
+fn one_message_for_every_filter_that_reached_only_parked_scenarios() {
+    let scenarios = format!(
+        "  @skip\n{}{}{}{}",
+        scenario("skipped one", NOTHING),
+        scenario("held one", "no step code has these words"),
+        scenario("loose one", "no step code has these words either"),
+        scenario("bound one", NOTHING),
+    );
+    let mut lines = Vec::new();
+    for filter in ["skipped one", "held one", "loose one"] {
+        let ran = run("filter", "held", &scenarios, &[filter]);
+        ran.ends(101);
+        ran.names_no_refusal();
+        let said = ran.said();
+        assert_eq!(said.len(), 1, "one line of the runner:\n{}", ran.all());
+        assert!(
+            said[0].contains("matched only ignored scenarios"),
+            "{}",
+            said[0]
+        );
+        lines.push(said[0].replace(filter, "<filter>"));
+    }
+    assert_eq!(lines[0], lines[1], "skipped, and unbound and held");
+    assert_eq!(
+        lines[1], lines[2],
+        "unbound and held, and unbound and not held"
+    );
+}
+
+fn main() {
+    if let Ok(case) = std::env::var(CHILD_VAR) {
+        child(&case);
+    }
+    evidence::on_panic();
+    let cases: [(&str, fn()); 15] = [
+        (
+            "a thread still running at the end is not seen",
+            a_thread_still_running_at_the_end_is_not_seen,
+        ),
+        (
+            "a panic on a thread nobody joined is not seen",
+            a_panic_on_a_thread_nobody_joined_is_not_seen,
+        ),
+        (
+            "a test file that leaves tests out is not judged",
+            a_test_file_that_leaves_tests_out_is_not_judged,
+        ),
+        (
+            "a registry used alone accepts a definition after a lookup",
+            a_registry_used_alone_accepts_a_definition_after_a_lookup,
+        ),
+        (
+            "a refusal at a definition ends the target also when main catches it",
+            a_refusal_at_a_definition_ends_the_target_also_when_main_catches_it,
+        ),
+        (
+            "run_with is green over a refusal that a step caught",
+            run_with_is_green_over_a_refusal_that_a_step_caught,
+        ),
+        (
+            "tests the caller runs are green over a refusal that a step caught",
+            tests_the_caller_runs_are_green_over_a_refusal_that_a_step_caught,
+        ),
+        (
+            "run says a refusal that a step caught at the end",
+            run_says_a_refusal_that_a_step_caught_at_the_end,
+        ),
+        (
+            "a run with a failed trial adds no line for a caught refusal",
+            a_run_with_a_failed_trial_adds_no_line_for_a_caught_refusal,
+        ),
+        (
+            "run says a refusal that was caught before it",
+            run_says_a_refusal_that_was_caught_before_it,
+        ),
+        (
+            "run says two caught refusals in their order",
+            run_says_two_caught_refusals_in_their_order,
+        ),
+        (
+            "a failed trial of another run does not silence the refusal",
+            a_failed_trial_of_another_run_does_not_silence_the_refusal,
+        ),
+        (
+            "a path taken before an absolute move is taken from the new folder",
+            a_path_taken_before_an_absolute_move_is_taken_from_the_new_folder,
+        ),
+        (
+            "an unknown flag is an invalid pattern with no name",
+            an_unknown_flag_is_an_invalid_pattern_with_no_name,
+        ),
+        (
+            "one message for every filter that reached only parked scenarios",
+            one_message_for_every_filter_that_reached_only_parked_scenarios,
+        ),
+    ];
+    let trials = cases
+        .into_iter()
+        .map(|(name, case)| {
+            Trial::test(name, move || {
+                case();
+                Ok(())
+            })
+        })
+        .collect();
+    libtest_mimic::run(&Arguments::from_args(), trials).exit()
+}

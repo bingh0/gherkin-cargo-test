@@ -1,6 +1,6 @@
 [package]
 name = "gherkin-cargo-test"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 rust-version = "1.85"
 readme = "README.md"
@@ -9,8 +9,19 @@ license = "MIT"
 authors = ["Bing Ho <reps-attic-riot@duck.com>"]
 repository = "https://github.com/bingh0/gherkin-cargo-test"
 # The differential parity harness is JS driving both siblings from the repo;
-# it has no business inside the crate tarball. CI config likewise.
-exclude = ["tools/", ".github/"]
+# it has no business inside the crate tarball. CI config likewise. Of the
+# papers under scope/ only the feature files ship: the test target
+# `features-0-13` reads them there, and without them it panics. No pattern
+# leaves out a folder above them: outside a git checkout cargo does not look
+# into such a folder, and they would be missing (tests/package.rs).
+exclude = [
+    "tools/",
+    ".github/",
+    "scope/*",
+    "!scope/0.13/",
+    "scope/0.13/*",
+    "!scope/0.13/features/",
+]
 keywords = ["gherkin", "bdd", "cucumber", "linter", "agent"]
 categories = ["development-tools::testing"]
 
@@ -30,8 +41,65 @@ name = "guards-proof"
 harness = false
 
 # Executed proof of the run manifest: byte-exact accounts, the
-# write-on-complete rule, and the nextest refusal. The mixed fixture is a
+# write-on-complete rule, and the nextest refusal, each a run in a child
+# process. The mixed fixture is a
 # verbatim copy of the node sibling's, so both suites prove the same rows.
 [[test]]
 name = "manifest-proof"
+harness = false
+
+# Executed proof of the refusal frame of 0.13.0: a refusal raised at a
+# definition is on record whatever the code around it does, stops the target
+# before any scenario, prints once, names its place, and places no manifest.
+# Every case is a child process.
+[[test]]
+name = "refusal-frame"
+harness = false
+
+# The 0.13.0 contract: scope/0.13/features run with the runner itself, the
+# scenarios not built here held in its debt register. A crate name cannot
+# hold a dot, so the target is `features-0-13`: cargo test --test features-0-13
+[[test]]
+name = "features-0-13"
+path = "tests/features-0.13.rs"
+harness = false
+
+# The tables of characters a reader cannot see, files that are not UTF-8 and
+# the byte-order mark (0.13.0): every row of the four tables vendored from the
+# JavaScript runner (tests/fixtures/invisible-characters, kept equal by
+# tables.sha256) is run through the parser, the linter, the lint command and
+# the runner's own door (a child process), and the whole message compared.
+[[test]]
+name = "invisible-characters"
+harness = false
+
+# Executed proof of the supervised copy and of the manifest's placing (0.13.0):
+# every way a run can end early, what a run leaves on disk, processes started
+# by a step, and every selection. Each case is a run in a child process.
+[[test]]
+name = "supervised-copy"
+harness = false
+
+# Executed proof of host needs (0.13.0): a declared need and its check, the
+# scenarios a host cannot run, and every red about a need, under every
+# selection. Each case is a run in a child process.
+[[test]]
+name = "host-needs"
+harness = false
+
+# What the README declares that the runner does not see or check, and what it
+# does in place of a refusal that only the JavaScript runner prints (0.13.0).
+# Each case expects what the runner does today: it turns red when a limit is
+# closed, which is the signal to remove the sentence. Each is a run in a child
+# process.
+[[test]]
+name = "declared-limits"
+harness = false
+
+# What Windows and macOS were never asked (0.13.0): the items the hand-overs
+# list as not run there, each as a real run that CI makes on those systems.
+# On Linux only the few cases are asked that no other target has, and the
+# target says how many were not. Each case is a run in a child process.
+[[test]]
+name = "platform-proofs"
 harness = false

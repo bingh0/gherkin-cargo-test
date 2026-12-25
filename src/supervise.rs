@@ -1,0 +1,927 @@
+//! The supervised copy (D18, D20, D59, D99): how the runner sees a process
+//! that something ends early.
+//!
+//! `Features::run()` never runs a scenario in the process cargo started. That
+//! process is the SUPERVISOR: it starts the same test binary again, with the
+//! same arguments, environment and standard streams, waits for it, and judges
+//! how it ended. The second process is the COPY: it runs the trials as an
+//! unsupervised run did and reports each scenario's start and end, and its
+//! own end, in the run's file. No switch turns this off. Only `run()` is
+//! supervised: `run_with` and `build_trials` leave the trials to the caller's
+//! process.
+//!
+//! The run's file (working assumption 5 of scope/0.13/FIVE-QUESTIONS.md,
+//! accepted by the owner and not a ruling): one for each run, in the system's
+//! temporary folder, named from the binary and the run id, made by the
+//! supervisor and named to the copy in one environment variable (`RUN_VAR`).
+//!
+//! Its life. The copy takes it: it opens the file and then REMOVES ITS NAME.
+//! Both processes keep it open, so it lives as long as either needs it, a kill
+//! after that moment leaves nothing behind, and a step that empties the
+//! temporary folder does no harm. Removing a name succeeds for one process
+//! only, so this is also how a copy knows it is the copy: every process a step
+//! starts inherits the variable, finds no file under it, and supervises
+//! itself. A copy that never took the file leaves it to the supervisor, which
+//! removes it at the end. Only a kill before the copy took it leaves a file;
+//! it misleads no later run, which has a file of its own.
+//! On Windows too a removed name is gone at once, for a child process as well,
+//! while other handles are open (seen in CI, on NTFS). By reading only: on a
+//! file system that keeps the name until the last handle is closed, a run
+//! started inside a run would be refused ("cannot be taken").
+//!
+//! A `main` that REMOVES the variable leaves the copy not knowing it is one,
+//! and the depth goes with it. So a supervisor first counts the runs that wait
+//! for a copy to take their file: files in the temporary folder for the same
+//! binary and arguments, whose time is fresh (a waiting supervisor refreshes
+//! its own). A chain that nothing recognises adds one at each level, and is
+//! refused at `MOST_WAITING`.
+//!
+//! A process started before the copy reached `Features::run()` (by the code of
+//! a test target's `main`) could come first. So the file's first line also
+//! says which process it is for: a digest of the binary, the arguments and the
+//! names of the environment's variables (and, for the count above, a digest of
+//! the binary and the arguments alone). A process id is never used: inside a
+//! process namespace two processes can have the same one.
+//!
+//! The first line's last word is a digest of the canonical working folder the
+//! first process was in at `run()`. A copy that comes to `run()` in another one
+//! runs nothing (`Copy::in_the_first_folder`). It is a word of the file and not
+//! a second variable: a variable would change the names the copy is known by,
+//! and every process a step starts would inherit it.
+//!
+//! The lines after the first, each written with a single call:
+//!
+//! ```text
+//! plan <scenarios to run>[ <the path, as shown, of the manifest it owes>]
+//! start <number> <Feature> :: <title>
+//! passed <number>
+//! failed <number>
+//! failed-check
+//! refused
+//! withheld <the path, as shown, of a manifest asked for and withheld>
+//! manifest <length of the path> <length of the text>
+//! <the real path><the manifest's text>
+//! finished <exit code>
+//! ```
+
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command, ExitStatus};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
+
+use crate::placing::{self, Fault};
+use crate::refusal::{self, Place, RefusalName};
+
+/// The variable that names the run's file to the copy: `<depth>:<path>`. Every
+/// process a step starts inherits it, so a user can meet it. NOT YET APPROVED
+/// BY THE OWNER (D116): listed in the hand-over of unit EF.
+pub(crate) const RUN_VAR: &str = "GCT_SUPERVISED_RUN";
+
+/// How many supervised runs may be nested, each started by the one before. A
+/// step may start a test binary whose step starts another; a copy that does
+/// not recognise itself (a `main` that sets a variable with a new name each
+/// time, or empties the temporary folder) would start copies without end, so
+/// the ninth is refused. Decided in unit EF.
+const MOST_NESTED: u32 = 8;
+
+/// How many runs of one binary with one set of arguments may wait at once for
+/// their copy before another is refused: the bound that holds when `main`
+/// removes the variable. Far above what runs started side by side reach, as
+/// each waits only while its copy runs the code before `run()`. Decided in the
+/// fix round of unit EF.
+const MOST_WAITING: usize = 32;
+
+/// A waiting supervisor refreshes its file's time this often; a file not
+/// refreshed for `FRESH` is a killed supervisor's leftover and is not counted.
+const HEARTBEAT: Duration = Duration::from_secs(1);
+const FRESH: Duration = Duration::from_secs(10);
+
+const FILE_HEAD: &str = "gherkin-cargo-test run 1";
+
+/// Names of features and scenarios on one line, as the sibling's `oneLine`.
+fn one_line(text: &str) -> String {
+    text.replace("\r\n", "\\n").replace('\n', "\\n")
+}
+
+/// Print a line of the runner's own, named and framed.
+fn say(name: RefusalName, place: &Place, message: &str) {
+    eprintln!(
+        "{}{}",
+        refusal::PREFIX,
+        refusal::frame_text(name, place, message)
+    );
+}
+
+// --- The copy's side ----------------------------------------------------------
+
+/// The copy's hold on the run's file.
+pub(crate) struct Copy {
+    file: File,
+    run_id: String,
+    /// The digest of the working folder the first process was in at `run()`.
+    folder: String,
+    next: AtomicU64,
+}
+
+static COPY: OnceLock<Option<Copy>> = OnceLock::new();
+
+/// This process as the supervised copy of a run, or None when it is not one.
+/// Settled once, at the first call.
+pub(crate) fn this_copy() -> Option<&'static Copy> {
+    COPY.get_or_init(|| {
+        take_the_file().unwrap_or_else(|why| {
+            // The variable names a file that is there and cannot be taken: to
+            // go on would be to guess which process this is.
+            start_failed(&why)
+        })
+    })
+    .as_ref()
+}
+
+/// The depth and the path in the variable, if it holds what the runner writes.
+fn run_var() -> Option<(u32, PathBuf)> {
+    let value = std::env::var_os(RUN_VAR)?;
+    let value = value.to_str()?;
+    let (depth, path) = value.split_once(':')?;
+    Some((depth.parse().ok()?, PathBuf::from(path)))
+}
+
+fn take_the_file() -> Result<Option<Copy>, String> {
+    let Some((_, path)) = run_var() else {
+        return Ok(None);
+    };
+    let fault =
+        |e: std::io::Error| format!("the run's file {} cannot be taken: {e}", path.display());
+    // Only the variable set by hand names anything else; a pipe would block.
+    if fs::metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(fault(ErrorKind::InvalidInput.into()));
+    }
+    let mut file = match OpenOptions::new().read(true).append(true).open(&path) {
+        Ok(file) => file,
+        // Taken already: this process was started by the copy.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fault(e)),
+    };
+    let mut head = Vec::new();
+    file.read_to_end(&mut head).map_err(fault)?;
+    let Some((run_id, folder)) = read_head(&head) else {
+        return Ok(None);
+    };
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(Some(Copy {
+            file,
+            run_id,
+            folder,
+            next: AtomicU64::new(1),
+        })),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(fault(e)),
+    }
+}
+
+/// The run id and the folder's digest in the first line, when that line is for
+/// this process. NOT SETTLED BY THE CONTRACT: a line with no folder word (only
+/// another build of the runner writes one) is for no process, like any other
+/// line the runner does not write.
+fn read_head(head: &[u8]) -> Option<(String, String)> {
+    let line = std::str::from_utf8(head).ok()?.lines().next()?;
+    let mut words = line.strip_prefix(FILE_HEAD)?.split_whitespace();
+    let (run_id, who, folder) = (words.next()?, words.next()?, words.nth(1)?);
+    let me = identity(&std::env::current_exe().ok()?);
+    (who == me).then(|| (run_id.to_string(), folder.to_string()))
+}
+
+/// The working folder in its canonical form: a folder reached through a link,
+/// and the verbatim form on Windows, are the same folder in both processes.
+fn working_folder() -> Result<PathBuf, String> {
+    std::env::current_dir()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("the working folder cannot be read: {e}"))
+}
+
+/// The working folder as the run's file holds it: a digest, so that the file
+/// holds nothing of the machine in clear.
+fn folder_digest(folder: &Path) -> String {
+    crate::sha256::hex(folder.as_os_str().as_encoded_bytes())
+}
+
+/// A digest of what tells the copy from a process its `main` started before
+/// it came to `Features::run()`: the binary, the arguments, the names of the
+/// variables. Not their values, nor the working folder: a `main` may change
+/// those differently each time it runs. A digest, so that the file holds
+/// nothing of the environment.
+///
+/// The names as a child of this process gets them: `Command` gives one of two
+/// names that the system takes for one (on Windows, two that differ in letter
+/// case only; on Unix, one name given twice), and so the copy has one.
+fn identity(exe: &Path) -> String {
+    let mut as_given = Command::new(exe);
+    as_given.envs(std::env::vars_os());
+    let mut names: Vec<_> = as_given
+        .get_envs()
+        .map(|(name, _)| name.to_os_string())
+        .filter(|name| name != RUN_VAR)
+        .collect();
+    names.sort();
+    digest(exe, names.into_iter().map(|n| (b'n', n)))
+}
+
+/// The binary and the arguments: what a `main` cannot change from one level of
+/// a chain to the next.
+fn kindred(exe: &Path) -> String {
+    digest(exe, std::iter::empty())
+}
+
+fn digest(exe: &Path, more: impl Iterator<Item = (u8, OsString)>) -> String {
+    let mut text = Vec::new();
+    let args = std::env::args_os().skip(1);
+    for (kind, word) in std::iter::once((b'b', exe.as_os_str().to_os_string()))
+        .chain(args.map(|a| (b'a', a)))
+        .chain(more)
+    {
+        text.push(kind);
+        text.extend_from_slice(word.as_encoded_bytes());
+        text.push(0);
+    }
+    crate::sha256::hex(&text)
+}
+
+impl Copy {
+    /// Whether this copy came to `run()` in the folder the first process was
+    /// in; when not, the line is said here. The copy starts in the folder the
+    /// first process had at `run()`, and its `main` runs again, so a `main`
+    /// that moves by a path that depends on the working folder moves twice and
+    /// could run other feature files, green. The first process cannot know
+    /// the folder it started in (no unsafe code, no new dependency).
+    pub(crate) fn in_the_first_folder(&self) -> bool {
+        let why = match working_folder() {
+            Ok(real) if folder_digest(&real) == self.folder => return true,
+            // The words of this cause are NOT YET APPROVED BY THE OWNER: listed
+            // in the hand-over of unit R2. The folder is shown as the system
+            // names it, not in the canonical form (verbatim on Windows).
+            Ok(real) => {
+                let shown = std::env::current_dir().unwrap_or(real);
+                format!(
+                    "it reached run() in the working folder {}, not the folder the first process was in. The code before run() runs in both processes: change the working folder to one that does not depend on the working folder, or change it in a definer or a step",
+                    one_line(&crate::place_text_of(&shown))
+                )
+            }
+            Err(why) => why,
+        };
+        say_start_failed(&why);
+        false
+    }
+
+    /// One report, written with a single call. The error is a failing
+    /// trial's message or a line at the end: a run whose supervisor cannot be
+    /// told what happened is never green.
+    fn tell(&self, report: &[u8]) -> Result<(), String> {
+        (&self.file).write_all(report).map_err(|e| {
+            format!("the runner cannot report to its supervisor, so this run cannot be judged: {e}")
+        })
+    }
+
+    /// Before the first scenario: how many this run is to run, and the
+    /// manifest it owes when every one has ended.
+    pub(crate) fn plan(&self, to_run: usize, owed: Option<&str>) -> Result<(), String> {
+        let owed = owed.map_or_else(String::new, |path| format!(" {}", one_line(path)));
+        self.tell(format!("plan {to_run}{owed}\n").as_bytes())
+    }
+
+    /// A manifest the run asked for, over every scenario, that something
+    /// else withholds: a run that ends early still may not be green (D134).
+    pub(crate) fn withheld(&self, path: &str) -> Result<(), String> {
+        self.tell(format!("withheld {}\n", one_line(path)).as_bytes())
+    }
+
+    /// A check of the runner's own failed: the run is not green, however it
+    /// comes to its end (D17).
+    pub(crate) fn check_failed(&self) -> Result<(), String> {
+        self.tell(b"failed-check\n")
+    }
+
+    /// A scenario starts; its number names it at its end.
+    pub(crate) fn start(&self, name: &str) -> Result<u64, String> {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        self.tell(format!("start {number} {}\n", one_line(name)).as_bytes())?;
+        Ok(number)
+    }
+
+    pub(crate) fn ended(&self, number: u64, passed: bool) -> Result<(), String> {
+        let how = if passed { "passed" } else { "failed" };
+        self.tell(format!("{how} {number}\n").as_bytes())
+    }
+
+    /// Write the pending file and hand its bytes to the supervisor.
+    pub(crate) fn write_pending(&self, manifest: &Path, text: &str) -> Result<(), Fault> {
+        let real = placing::real_place(manifest)?;
+        placing::write_pending(&real, text, &self.run_id)?;
+        self.tell(&manifest_report(&real, text)).map_err(Fault::Io)
+    }
+
+    /// The last report: the code this process is about to end with.
+    pub(crate) fn finished(&self, code: i32) -> Result<(), String> {
+        self.tell(format!("finished {code}\n").as_bytes())
+    }
+}
+
+/// A refusal was put on record in this process. The supervisor must know it
+/// even if something ends the copy before `Features::run` reads the record.
+pub(crate) fn note_refusal() {
+    if let Some(Some(copy)) = COPY.get() {
+        // A report that cannot be written leaves the record itself, which
+        // makes a run that reaches its end red.
+        let _ = copy.tell(b"refused\n");
+    }
+}
+
+/// The report of a manifest: both lengths come first, so that neither the path
+/// nor the text can end it early, whatever bytes they hold.
+fn manifest_report(real: &Path, text: &str) -> Vec<u8> {
+    let path = path_bytes(real);
+    let mut report = format!("manifest {} {}\n", path.len(), text.len()).into_bytes();
+    report.extend_from_slice(&path);
+    report.extend_from_slice(text.as_bytes());
+    report.push(b'\n');
+    report
+}
+
+// On Unix and on Windows a path crosses to the supervisor as the system holds
+// it and never as text: a name need not be Unicode.
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn path_from(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(windows)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    let units = path.as_os_str().encode_wide();
+    units.flat_map(u16::to_le_bytes).collect()
+}
+
+#[cfg(windows)]
+fn path_from(bytes: &[u8]) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    let units = bytes
+        .chunks_exact(2)
+        .map(|u| u16::from_le_bytes([u[0], u[1]]));
+    PathBuf::from(OsString::from_wide(&units.collect::<Vec<u16>>()))
+}
+
+// Any other system: as text, so a path that is not Unicode is changed there.
+
+#[cfg(not(any(unix, windows)))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_from(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// The line for a manifest that was not written or placed (D166): the
+/// sibling's name and words. Working choice, not a ruling (map question 11):
+/// part A2 gives the name to the sibling only. `manifest` is the manifest's
+/// place, and `cwd` the folder places are seen from: the one the run built its
+/// trials in.
+pub(crate) fn say_fault(cwd: &Path, manifest: &str, fault: &Fault) {
+    let (name, place, message) = fault_line(cwd, manifest, fault);
+    say(name, &place, &message);
+}
+
+fn fault_line(cwd: &Path, manifest: &str, fault: &Fault) -> (RefusalName, Place, String) {
+    let first = |reason: &str| reason.lines().next().unwrap_or("").to_string();
+    let (name, message) = match fault {
+        Fault::Foreign(path) => {
+            return (
+                RefusalName::ForeignPendingFile,
+                Place::File(crate::place_path_from(cwd, path)),
+                FOREIGN_PENDING.to_string(),
+            )
+        }
+        Fault::Io(reason) => (
+            RefusalName::ManifestPlacingFailed,
+            format!(
+                "the manifest could not be placed when the process ended: {}. The run is red. \
+                 Make the manifest's path one this process can write, a file in a folder that exists, and run again.",
+                first(reason)
+            ),
+        ),
+        // The sibling has no words of its own for this case (its removal fails
+        // as its placing does). DECIDED BY THE BUILDER OF THE RE-SPIN, for
+        // review: these words, under the name the case had; the run stays red,
+        // decided by its task and a question for the owner.
+        Fault::PendingLeft(reason) => (
+            RefusalName::ManifestPlacingFailed,
+            format!(
+                "the manifest was placed, and its pending file could not be removed: {}. The run is red. \
+                 Remove that file, make sure this process can remove files in its folder, and run again.",
+                first(reason)
+            ),
+        ),
+    };
+    (name, Place::File(manifest.to_string()), message)
+}
+
+/// The sibling's words, byte for byte.
+pub(crate) const FOREIGN_PENDING: &str = "this file has the name of the manifest's pending file and does not carry the runner's mark, so the runner does not touch it and writes no manifest. Move or remove it.";
+
+// --- What the copy reported -----------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Running,
+    Passed,
+    Failed,
+}
+
+/// The manifest the copy wrote as a pending file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Written {
+    real: PathBuf,
+    text: String,
+}
+
+/// The run's file, read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Report {
+    /// How many scenarios the run was to run; None when the copy never came
+    /// to that point.
+    to_run: Option<usize>,
+    /// The manifest the run owes, as a message names it.
+    owed: Option<String>,
+    /// The manifest a full run asked for and may not write.
+    withheld: Option<String>,
+    /// Number, name and state, in the order they started.
+    scenarios: Vec<(u64, String, State)>,
+    /// The scenario that failed last.
+    failed_last: Option<String>,
+    refused: bool,
+    failed_check: bool,
+    written: Option<Written>,
+    finished: Option<i32>,
+}
+
+/// Read the lines after the first. A last line without its line feed was cut
+/// short by a kill and is not read.
+fn read_report(bytes: &[u8]) -> Report {
+    let mut report = Report::default();
+    let mut index = std::collections::HashMap::new();
+    let mut rest = bytes;
+    while let Some(end) = rest.iter().position(|b| *b == b'\n') {
+        let line = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 1..];
+        let (word, tail) = line.split_once(' ').unwrap_or((&line, ""));
+        match word {
+            "plan" => {
+                // More than one only when a `main` calls the runner again
+                // after it caught the first call's panic.
+                let (count, owed) = tail
+                    .split_once(' ')
+                    .map_or((tail, None), |(count, path)| (count, Some(path)));
+                let count: usize = count.parse().unwrap_or(0);
+                report.to_run = Some(report.to_run.unwrap_or(0) + count);
+                report.owed = owed.map(str::to_string);
+            }
+            "start" => {
+                let (number, name) = tail.split_once(' ').unwrap_or((tail, ""));
+                let number = number.parse().unwrap_or(0);
+                index.insert(number, report.scenarios.len());
+                let scenario = (number, name.to_string(), State::Running);
+                report.scenarios.push(scenario);
+            }
+            "passed" | "failed" => {
+                let at = tail.parse().ok().and_then(|n: u64| index.get(&n));
+                if let Some(at) = at {
+                    let (_, name, state) = &mut report.scenarios[*at];
+                    *state = State::Passed;
+                    if word == "failed" {
+                        *state = State::Failed;
+                        report.failed_last = Some(name.clone());
+                    }
+                }
+            }
+            "refused" => report.refused = true,
+            "failed-check" => report.failed_check = true,
+            "withheld" => report.withheld = Some(tail.to_string()),
+            "manifest" => {
+                let sizes = tail
+                    .split_once(' ')
+                    .and_then(|(p, t)| Some((p.parse::<usize>().ok()?, t.parse::<usize>().ok()?)));
+                let Some((path, text)) = sizes.filter(|(p, t)| rest.get(p + t) == Some(&b'\n'))
+                else {
+                    break;
+                };
+                report.written =
+                    std::str::from_utf8(&rest[path..path + text])
+                        .ok()
+                        .map(|t| Written {
+                            real: path_from(&rest[..path]),
+                            text: t.to_string(),
+                        });
+                rest = &rest[path + text + 1..];
+            }
+            "finished" => report.finished = tail.parse().ok(),
+            _ => {}
+        }
+    }
+    report
+}
+
+// --- The judgement --------------------------------------------------------------
+
+/// How the system says the copy ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Code(i32),
+    /// By a signal: its number, when the system gave one.
+    Signal(Option<i32>),
+}
+
+impl Ended {
+    fn of(status: ExitStatus) -> Ended {
+        match status.code() {
+            Some(code) => Ended::Code(code),
+            None => Ended::Signal(signal_of(status)),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_of(status: ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(&status)
+}
+
+#[cfg(not(unix))]
+fn signal_of(_: ExitStatus) -> Option<i32> {
+    None
+}
+
+/// What the supervisor does: the code it ends with, the one line it prints,
+/// and whether it moves the pending file into place.
+#[derive(Debug, PartialEq, Eq)]
+struct Verdict {
+    code: i32,
+    line: Option<String>,
+    place: bool,
+}
+
+/// libtest's code for a failed run.
+const RED: i32 = 101;
+
+fn red(name: RefusalName, message: String) -> Verdict {
+    Verdict {
+        code: RED,
+        line: Some(refusal::frame_text(name, &Place::Unplaced, &message)),
+        place: false,
+    }
+}
+
+fn early_exit(what: String) -> Verdict {
+    // The sibling's words for one scenario, byte for byte.
+    red(
+        RefusalName::EarlyExit,
+        format!(
+            "the process ended early, with code 0, {what}. The run is red. Remove the exit call, or let the step throw."
+        ),
+    )
+}
+
+fn stopped(how: &str, with_code: &str) -> Verdict {
+    red(
+        RefusalName::CopyStopped,
+        format!(
+            "the supervised copy {how} before it finished. The run is red{with_code}. A step may have ended the process, or something outside stopped it, such as a job's time limit: find which in the output above."
+        ),
+    )
+}
+
+/// The verdict of a run, from what the copy reported and how it ended.
+fn judge(report: &Report, ended: Ended) -> Verdict {
+    let code = match ended {
+        Ended::Code(code) => code,
+        // D20: red on every operating system alike.
+        Ended::Signal(signal) => {
+            let signal = signal.map_or("unknown".to_string(), |s| s.to_string());
+            return stopped(&format!("was stopped by signal {signal}"), "");
+        }
+    };
+    let running: Vec<&str> = report
+        .scenarios
+        .iter()
+        .filter(|(_, _, state)| *state == State::Running)
+        .map(|(_, name, _)| name.as_str())
+        .collect();
+    let every_scenario_ended =
+        running.is_empty() && report.to_run.is_some_and(|n| report.scenarios.len() >= n);
+
+    // The copy ended as it said it would: its code is the run's (D17). A
+    // complete run with failed scenarios places its manifest, as in 0.12.0.
+    if report.finished == Some(code) && (code != 0 || running.is_empty()) {
+        if code == 0 && report.refused {
+            // Raised after the copy read its record, by a thread that outlived
+            // the scenarios: the run is red. A raised refusal was printed by
+            // the panic hook.
+            return Verdict {
+                code: RED,
+                line: None,
+                place: false,
+            };
+        }
+        if code == 0 && report.owed.is_some() && report.written.is_none() {
+            return unplaced(report);
+        }
+        return Verdict {
+            code,
+            line: None,
+            place: every_scenario_ended && report.written.is_some() && !report.refused,
+        };
+    }
+    // D18: a failure code is kept, also when the copy was about to end with
+    // another.
+    if code != 0 {
+        let kept = stopped(
+            &format!("ended with code {code}"),
+            &format!(" with code {code}"),
+        );
+        return Verdict { code, ..kept };
+    }
+
+    // From here the copy ended with 0 and never said it would.
+    match running.as_slice() {
+        [] => {}
+        [one] => return early_exit(format!("while the scenario \"{one}\" was running")),
+        // The plural form is this runner's own; its separators are not fixed
+        // (map question 15): quoted and joined as the sibling's
+        // `pending-timer` line does, in the order they started.
+        several => {
+            let names: Vec<String> = several.iter().map(|n| format!("\"{n}\"")).collect();
+            return early_exit(format!(
+                "while these scenarios were running: {}",
+                names.join("; ")
+            ));
+        }
+    }
+    // Map question 16, the narrowest reading: the one that failed last.
+    if let Some(failed) = &report.failed_last {
+        return early_exit(format!("after the scenario \"{failed}\" had failed"));
+    }
+    // NOT SETTLED BY THE CONTRACT, for the owner (hand-over of unit EF): no
+    // scenario was running and none had failed, but the run was not over: some
+    // scenarios had not run, or a refusal was on record, or a check trial had
+    // failed, or the copy was about to end red when something else ended it. Such a
+    // run is not green (D20: a half-finished run reported as a success is what
+    // it forbids). Row 24 of part A2 gives this end the NAME `early-exit`;
+    // the approved words of `early-exit` have no form for it, so the line is
+    // `copy-stopped`, whose every word is true here. For the owner.
+    if !every_scenario_ended || report.refused || report.failed_check || report.finished.is_some() {
+        return stopped("ended with code 0", "");
+    }
+    // Every scenario ended and passed (D103): green and no line, unless a
+    // manifest was asked for and is not placed (D134; map question 19: that
+    // line alone). An exit that leaves out the runner's own check trials
+    // stays green too: map question 18, the narrowest reading, not a ruling.
+    if report.owed.is_some() || report.withheld.is_some() {
+        return unplaced(report);
+    }
+    Verdict {
+        code: 0,
+        line: None,
+        place: false,
+    }
+}
+
+fn unplaced(report: &Report) -> Verdict {
+    // The sibling's words, byte for byte.
+    red(
+        RefusalName::UnplacedManifest,
+        format!(
+            "the run ended before its manifest {} was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario.",
+            report
+                .owed
+                .as_deref()
+                .or(report.withheld.as_deref())
+                .unwrap_or("")
+        ),
+    )
+}
+
+// --- The supervisor ---------------------------------------------------------------
+
+/// D59: the copy could not start, so nothing runs.
+fn start_failed(why: &str) -> ! {
+    say_start_failed(why);
+    exit(RED)
+}
+
+fn say_start_failed(why: &str) {
+    let exe = std::env::current_exe()
+        .map(|p| crate::place_path(&p))
+        .unwrap_or_else(|_| "this test binary".to_string());
+    // The binary's path and the cause may name folders, whose names may hold a
+    // line feed: one line all the same.
+    say(
+        RefusalName::CopyStartFailed,
+        &Place::Unplaced,
+        &one_line(&format!(
+            "the supervised copy of {exe} could not start: {why}. No scenario ran; the runner never runs without supervision. Fix the cause named and run again."
+        )),
+    );
+}
+
+/// The project that holds the temporary folder, if one does: a folder with a
+/// `Cargo.toml` that is above (or is) both the working folder and the
+/// temporary folder. Decided in unit EF: assumption 5 says "inside the
+/// project" and not how the project is found. The working folder alone would
+/// refuse a binary started by hand from `/`.
+fn project_around(cwd: &Path, temp: &Path, is_project: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    cwd.ancestors()
+        .find(|dir| temp.starts_with(dir) && is_project(dir))
+        .map(Path::to_path_buf)
+}
+
+/// The runs that wait, in the folder `temp`, for a copy to take their file:
+/// the fresh files of this binary whose first line names the same binary and
+/// arguments. A file that cannot be read (another user's) is not counted.
+fn waiting(temp: &Path, binary: &str, kin: &str) -> std::io::Result<usize> {
+    let prefix = format!("gherkin-cargo-test-{binary}-");
+    let counted = |entry: &fs::DirEntry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(&prefix) || !name.ends_with(".run") {
+            return false;
+        }
+        // `DirEntry::metadata` follows no link.
+        let fresh = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .is_some_and(|m| {
+                // A time ahead of the clock (it stepped back) counts only
+                // while it is near: a dead file never stays fresh for good.
+                m.modified()
+                    .is_ok_and(|at| at.elapsed().unwrap_or_else(|ahead| ahead.duration()) < FRESH)
+            });
+        let mut head = Vec::new();
+        fresh
+            && File::open(entry.path())
+                .and_then(|f| f.take(256).read_to_end(&mut head))
+                .is_ok()
+            && String::from_utf8_lossy(&head)
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix(FILE_HEAD))
+                .is_some_and(|words| words.split_whitespace().nth(2) == Some(kin))
+    };
+    Ok(fs::read_dir(temp)?.flatten().filter(counted).count())
+}
+
+/// Refresh the file's time while it has its name, that is until a copy takes
+/// it. A thread that cannot start or a time that cannot be set leaves a file
+/// that ages out of the count.
+fn keep_fresh(file: &File, path: PathBuf) {
+    let Ok(file) = file.try_clone() else { return };
+    let _ = std::thread::Builder::new().spawn(move || loop {
+        std::thread::sleep(HEARTBEAT);
+        if !path.exists() || file.set_modified(SystemTime::now()).is_err() {
+            return;
+        }
+    });
+}
+
+/// Make the run's file, with its first line. Gives the file and its path.
+fn make_the_file(exe: &Path) -> Result<(File, PathBuf, String), String> {
+    let temp = std::env::temp_dir();
+    let fault = |e: std::io::Error| {
+        format!(
+            "the run's file cannot be made in the temporary folder {}: {e}",
+            temp.display()
+        )
+    };
+    let real_temp = fs::canonicalize(&temp).map_err(fault)?;
+    let cwd = working_folder()?;
+    let is_project = |dir: &Path| dir.join("Cargo.toml").is_file();
+    if let Some(project) = project_around(&cwd, &real_temp, &is_project) {
+        return Err(format!(
+            "the temporary folder {} is inside the project {}, where a run leaves nothing but its manifest",
+            temp.display(),
+            project.display()
+        ));
+    }
+    let run_id = placing::new_run_id();
+    let binary = exe
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let kin = kindred(exe);
+    if waiting(&real_temp, &binary, &kin).map_err(fault)? >= MOST_WAITING {
+        return Err(format!(
+            "{MOST_WAITING} runs of this binary with these arguments are waiting for their copy to \
+             take its file in {}. Either the code before the run removes the variable {RUN_VAR}, so \
+             that each copy starts another: stop removing it. Or that many runs of this binary were \
+             started at once: start fewer at once",
+            temp.display()
+        ));
+    }
+    // The variable carries the path as text.
+    let path = real_temp.join(format!("gherkin-cargo-test-{binary}-{run_id}.run"));
+    if path.to_str().is_none() {
+        return Err(format!(
+            "the path of the run's file is not valid UTF-8: {}",
+            path.display()
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(fault)?;
+    let head = format!(
+        "{FILE_HEAD} {run_id} {} {kin} {}\n",
+        identity(exe),
+        folder_digest(&cwd)
+    );
+    if let Err(e) = file.write_all(head.as_bytes()) {
+        let _ = fs::remove_file(&path);
+        return Err(fault(e));
+    }
+    Ok((file, path, run_id))
+}
+
+/// Start the copy, wait for it, judge it, place its manifest, and end this
+/// process with the run's code. Called by `Features::run` in every process
+/// that is not a copy.
+pub(crate) fn supervise() -> ! {
+    let depth = run_var().map_or(0, |(depth, _)| depth).saturating_add(1);
+    if depth > MOST_NESTED {
+        start_failed(&format!(
+            "{MOST_NESTED} supervised runs are nested already, each started by the one before, \
+             so a step starts its own test target without end, or the code before the run \
+             empties the temporary folder or gives a variable a new name each time"
+        ));
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|e| start_failed(&e.to_string()));
+    let (mut file, path, run_id) = make_the_file(&exe).unwrap_or_else(|why| start_failed(&why));
+    // The three standard streams are inherited.
+    let spawned = Command::new(&exe)
+        .args(std::env::args_os().skip(1))
+        .env(RUN_VAR, format!("{depth}:{}", path.display()))
+        .spawn();
+    let status = spawned.map(|mut child| {
+        keep_fresh(&file, path.clone());
+        child.wait()
+    });
+    // Gone already when the copy took it.
+    let _ = fs::remove_file(&path);
+    let status = status.unwrap_or_else(|e| start_failed(&e.to_string()));
+    // It started, so "no scenario ran" would be untrue. No approved name has
+    // words for this (decided in the fix round of unit EF, for the owner).
+    let status = status.unwrap_or_else(|e| {
+        eprintln!(
+            "{}the supervised copy ran, but the system does not say how it ended: {e}. The run is \
+             red and places no manifest. Start the test binary without ignoring SIGCHLD.",
+            refusal::PREFIX
+        );
+        exit(RED)
+    });
+
+    let mut bytes = Vec::new();
+    let read = file
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_to_end(&mut bytes));
+    // A file that cannot be read says nothing, and a run that said nothing is
+    // red.
+    let report = read.map_or_else(|_| Report::default(), |_| read_report(&bytes));
+    let mut verdict = judge(&report, Ended::of(status));
+    if verdict.place {
+        if let Some(written) = &report.written {
+            if let Err(fault) = placing::place(&written.real, &written.text, &run_id) {
+                let cwd = crate::lexical_absolute(Path::new("."));
+                say_fault(&cwd, report.owed.as_deref().unwrap_or(""), &fault);
+                verdict.code = RED;
+            }
+        }
+    }
+    if let Some(line) = &verdict.line {
+        eprintln!("{}{line}", refusal::PREFIX);
+    }
+    exit(verdict.code)
+}
+
+#[cfg(test)]
+mod tests;
