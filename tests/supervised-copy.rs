@@ -126,21 +126,31 @@ fn an_exit_with_0_after_the_last_scenario() {
         .is(101, &[&stopped("ended with code 0", "")]);
 }
 
+/// Run until the exit of `later` came before the trial `next`, which follows
+/// the long check, had started. The thread's sleep can take several times what
+/// it asks for (a loaded macOS runner: CI rounds 4 and 5), so that the exit
+/// comes after the check: that try shows another case and is taken again.
+fn until_the_exit_came_before(p: &Project, mode: &str, next: &str) -> Ran {
+    // With one test thread the harness prints a trial's name before it runs it.
+    let started = |ran: &Ran| {
+        let mut trials = ran.stdout.lines().filter(|line| line.starts_with("test "));
+        trials.any(|line| line.contains(next))
+    };
+    (0..10)
+        .map(|_| until_the_exit_came_first(p, mode, Some(OLDER)))
+        .find(|ran| !started(ran))
+        .unwrap_or_else(|| panic!("in ten tries the exit never came before \"{next}\""))
+}
+
 fn an_exit_with_0_between_scenarios() {
     // Nothing running, none failed, scenarios left: the exit comes while the
     // check trial of the second file runs, before its scenario.
     let p = Project::new(&[("saved", "later 0")]).with_a_long_last_check();
     let ledger = p.read("features/ledger.feature").replace("  @skip\n", "");
     p.write("features/ledger.feature", &ledger);
-    // The thread's sleep can take several times what it asks for (a loaded
-    // macOS runner: CI round 4, three runs of ten). The exit then comes after
-    // the check trial, while the second scenario runs: that try shows another
-    // case, the one of "an exit with 0 while scenarios run", and is taken again.
-    let between = (0..10)
-        .map(|_| until_the_exit_came_first(&p, "manifest", Some(OLDER)))
-        .find(|ran| !ran.stdout.contains("test The ledger :: parked"))
-        .expect("in ten tries the exit never came between the two scenarios");
-    between.is(101, &[&stopped("ended with code 0", "")]);
+    // Come later, it shows the case of "an exit with 0 while scenarios run".
+    until_the_exit_came_before(&p, "manifest", "The ledger :: parked")
+        .is(101, &[&stopped("ended with code 0", "")]);
     assert_eq!(p.read(MANIFEST), OLDER);
 }
 
@@ -530,8 +540,10 @@ fn a_failed_check_then_an_exit_with_0() {
     // red all the same, as it places none (D134).
     let p = Project::new(&[("one", "later 0")]).with_a_long_last_check();
     p.write("features/zz.feature", broken);
-    until_the_exit_came_first(&p, "plain", Some(OLDER)).is(0, &[]);
-    until_the_exit_came_first(&p, "manifest", Some(OLDER)).is(101, &[UNPLACED]);
+    // Come later, that check has run and failed, as in the cases above.
+    let zz = "zz :: parses";
+    until_the_exit_came_before(&p, "plain", zz).is(0, &[]);
+    until_the_exit_came_before(&p, "manifest", zz).is(101, &[UNPLACED]);
     assert_eq!(p.read(MANIFEST), OLDER);
 }
 
