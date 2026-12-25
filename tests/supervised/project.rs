@@ -634,15 +634,45 @@ pub fn wait_for(path: &Path) -> String {
 }
 
 /// A run held in a step, with the process id of its copy.
+#[track_caller]
 pub fn held(project: &Project, cmd: &mut Command) -> (Child, String) {
-    let _ = fs::remove_file(project.dir.join("copy.pid"));
-    let child = cmd
+    match held_or_ended(project, cmd) {
+        Ok(held) => held,
+        Err(seen) => panic!("{seen}"),
+    }
+}
+
+/// The same, or what the run was seen to do instead. A run that ended before
+/// its step is read here, so that what it said is in the message and in the
+/// evidence: no other run may show it again.
+pub fn held_or_ended(project: &Project, cmd: &mut Command) -> Result<(Child, String), String> {
+    let pid = project.dir.join("copy.pid");
+    let _ = fs::remove_file(&pid);
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start a run");
-    let pid = wait_for(&project.dir.join("copy.pid"));
-    (child, pid)
+    let began = Instant::now();
+    loop {
+        if let Ok(pid) = fs::read_to_string(&pid) {
+            return Ok((child, pid));
+        }
+        if child.try_wait().expect("ask for the run").is_some() {
+            let ran = Ran::of(child.wait_with_output().expect("read the run"));
+            return Err(format!(
+                "the run ended before it came to its step: exit status {:?}, said {:?}",
+                ran.code,
+                ran.said()
+            ));
+        }
+        if began.elapsed() >= Duration::from_secs(60) {
+            return Err(format!(
+                "the run never came to its step in 60 s and has not ended, so its output is not shown: no {pid:?}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[cfg(unix)]

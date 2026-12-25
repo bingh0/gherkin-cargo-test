@@ -84,3 +84,11 @@ harness = false
 [[test]]
 name = "declared-limits"
 harness = false
+
+# What Windows and macOS were never asked (0.13.0): the items the hand-overs
+# list as not run there, each as a real run that CI makes on those systems.
+# On Linux only the few cases are asked that no other target has, and the
+# target says how many were not. Each case is a run in a child process.
+[[test]]
+name = "platform-proofs"
+harness = false
