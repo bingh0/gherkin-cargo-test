@@ -100,8 +100,10 @@ What turns red, and the fix:
   Such a run was red before too; an exit code other than 0 is kept.
 - **A script that stops the test process by its process id** now stops the
   supervising process only: the copy runs on to its end, and its manifest is
-  not placed. In 0.12.0 there was one process, and the run stopped. Fix: send
-  the signal to the process group of the test, which holds both processes.
+  not placed. In 0.12.0 there was one process, and the run stopped. Until the
+  copy ends, a script that reads the run's output waits for it, also past a
+  time limit of its own. Fix: send the signal to the process group of the test,
+  which holds both processes.
 - **Code before `run()` in a test target's `main`** now runs twice, once in
   each process. Code there that must run once (it takes a port or a lock, it
   creates a folder that must not exist) fails the second time. Fix: move it
@@ -113,11 +115,14 @@ What turns red, and the fix:
   path or a path joined to `current_dir()` that can be followed twice, a
   temporary folder made afresh by each), the run is refused with
   `copy-start-failed` and no scenario runs. Where the second change fails and
-  `main` panics or exits, the run is red with `copy-stopped`. Fix: change to a
-  folder that does not depend on the working folder, or change it in a definer
-  or a step. A definer or a step runs after `run()` has listed the feature
-  folder, so then give the feature folder and the manifest as paths from the
-  package folder. A definer runs once for each feature and a step once for each
+  `main` panics or exits, the run is red with `copy-stopped`. Fix: change the
+  folder first of all, and to one fixed folder, the same in both processes (a
+  path under `env!("CARGO_MANIFEST_DIR")`, for example). A temporary folder
+  needs one path for both processes, made with `create_dir_all`, not a new name
+  for each: two runs at once then share it. Or change it in a definer or a
+  step. A definer or a step runs after `run()` has listed the feature folder,
+  so then give the feature folder and the manifest as paths from the package
+  folder. A definer runs once for each feature and a step once for each
   scenario that has it: change the folder there only to one that comes out the
   same each time.
 - **A `main` that takes a path from the working folder and then changes to an
@@ -242,9 +247,10 @@ manifest's format version does not change (`{"run-manifest":1}`): a new status
 value is not a format change. Manifests of two hosts can now differ (`unmet`
 on one, `passed` on the other).
 
-- **gherkin-trace 0.3.0** reads `unmet`. Older versions refuse a manifest that
-  holds it: upgrade gherkin-trace before you adopt need tags.
-- gherkin-trace lists a change of a scenario's needs as a change after review.
+- **gherkin-trace 0.4.0** reads `unmet` and the need tags: upgrade to it before
+  you adopt them. 0.3.0 reads the status only, and older versions refuse a
+  manifest that holds it.
+- From 0.4.0 it lists a change of a scenario's needs as a change after review.
   Adopting need tags on scenarios already reviewed is such a change: sanction
   it in gherkin-trace as you sanction any reviewed change.
 
@@ -252,9 +258,10 @@ on one, `passed` on the other).
 
 The README table
 [Deviations from gherkin-node-test](../README.md#deviations-from-gherkin-node-test)
-lists each difference from the JavaScript runner. The rows that 0.13.0 adds:
-the run is supervised by a second process; at an early exit every scenario
-that was running is named; the check of a need is a function that returns
+lists each difference from the JavaScript runner. Among the rows that 0.13.0
+adds: the run is supervised by a second process; at an early exit every
+scenario that was running is named; an exit with code 0 between two scenarios
+is red here and green in the JavaScript runner on Node; the check of a need is a function that returns
 `bool`, so an answer other than yes or no does not compile; a refusal that a
 step raised from a registry of its own, and caught, withholds the manifest,
 which the JavaScript runner places on Node, Deno and vitest without the
@@ -274,7 +281,7 @@ print, why it is absent or what this runner does in its place.
 4. Call `run()` for a manifest. `run_with` and `build_trials` place none.
 5. Add `..` where code builds or takes apart a `ParsedFeature`, and a `_` arm
    where it matches `LintRule`.
-6. Upgrade gherkin-trace to 0.3.0 before the first need tag.
+6. Upgrade gherkin-trace to 0.4.0 before the first need tag.
 
 ## Names whose words the build chose or changed (for the owner's reading)
 
@@ -355,7 +362,14 @@ part of the release was merged, the whole suite ran green on Linux with the
 stable toolchain and with Rust 1.85, with `cargo clippy` and `cargo fmt`
 clean. The contract's scenarios are shared with the JavaScript runner and run
 here through the runner itself (`tests/features-0.13.rs`); those not built
-here are held in its register, each under the reason.
+here are held in its register, each under the reason. An outline that holds
+rows of both runners is held there whole; its rows for this runner are proved
+by other tests of this repository. Two rows of the scenario "The Rust runner's
+supervised copy stopped from outside is red" (an interrupt from the keyboard, a
+kill from a job that timed out) are proved with a signal to the second process
+alone. One that reaches both processes, as an interrupt from the keyboard does,
+ends the run with no line of the runner, and the system records how the test
+process ended.
 
 Not run:
 

@@ -385,6 +385,25 @@ fn a_copy_that_cannot_start() {
     assert_eq!(fs::read_dir(p.dir.join("tmp")).unwrap().count(), 0);
 }
 
+/// README, "Named refusals": a copy that cannot take the run's file says so,
+/// and the supervising process adds `copy-stopped`. It cannot tell this end
+/// from a `main` that ends with 101 before `run()`, whose line it must say.
+#[cfg(unix)]
+fn a_copy_that_cannot_take_the_runs_file() {
+    let p = Project::new(&THREE);
+    p.write(MANIFEST, OLDER);
+    let ran = p.run("no-run-file manifest", &[]);
+    assert_eq!((ran.code, ran.stdout.as_str()), (Some(101), ""));
+    let said = ran.said();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(
+        said[0].starts_with("error[copy-start-failed]: ") && said[0].contains(" cannot be taken: "),
+        "{said:?}"
+    );
+    assert_eq!(said[1], stopped("ended with code 101", " with code 101"));
+    assert_eq!(p.read(MANIFEST), OLDER);
+}
+
 /// A run with this temporary folder, written as given.
 fn run_with_tmp(p: &Project, temp: &std::path::Path) -> Ran {
     let mut cmd = p.command("plain", &[]);
@@ -461,6 +480,12 @@ fn a_run_started_inside_a_run() {
 
 /// A copy that never recognises itself does not start copies without end.
 fn copies_without_end() {
+    // README, "Named refusals": where each copy started another, `copy-stopped`
+    // lines follow, one from each process that waits for its copy.
+    let followed_by = |ran: &Ran, waiting: usize| {
+        let line = stopped("ended with code 101", " with code 101");
+        assert_eq!(ran.said()[1..], vec![line; waiting], "{}", ran.stderr);
+    };
     let p = Project::new(&THREE);
     let ran = p.run("new-name", &[]);
     assert_eq!(ran.code, Some(101));
@@ -469,8 +494,24 @@ fn copies_without_end() {
         "{:?}",
         ran.said()
     );
+    followed_by(&ran, 8);
     assert_eq!(p.read("starts.log").lines().count(), 9);
     assert_eq!(p.left_in_tmp(), Vec::<String>::new());
+
+    // README, "Known limits": the first `copy-start-failed` line names the
+    // cause. It is the first refusal, and not always the first line: with a
+    // time scale set, each level prints the header before it.
+    let mut cmd = p.command("new-name", &[]);
+    let ran = Ran::of(cmd.env("ABDD_TIME_SCALE", "2").output().unwrap());
+    let said = ran.said();
+    let first = said.iter().find(|line| line.starts_with("error["));
+    assert_eq!(ran.code, Some(101));
+    assert!(said[0].starts_with("patience x2 "), "{said:?}");
+    assert!(
+        first.is_some_and(|line| line.starts_with("error[copy-start-failed]: ")
+            && line.contains("could not start: 8 supervised runs are nested already")),
+        "{said:?}"
+    );
 
     // The same when `main` removes the variable, and the depth with it.
     let p = Project::new(&THREE);
@@ -489,6 +530,7 @@ fn copies_without_end() {
     ] {
         assert!(ran.said()[0].contains(words), "{:?}", ran.said().first());
     }
+    followed_by(&ran, 32);
     assert_eq!(p.read("starts.log").lines().count(), 33);
     assert_eq!(p.left_in_tmp(), Vec::<String>::new());
 }
@@ -882,6 +924,35 @@ fn a_last_report_that_cannot_be_written() {
             &stopped("ended with code 101", " with code 101"),
         ],
     );
+}
+
+/// The copy cannot write the manifest whole (the same limit on a file's size):
+/// the run is red, the older manifest stays, and the part that was written is
+/// not left beside it. Long file names make the manifest larger than the limit
+/// and the reports smaller.
+#[cfg(target_os = "linux")]
+fn a_manifest_that_cannot_be_written_whole() {
+    let p = Project::new(&[("one", "nothing")]);
+    p.write(MANIFEST, OLDER);
+    let long = format!("features/{}.feature", "n".repeat(200));
+    let titles: Vec<String> = (0..120).map(|n| format!("s{n}")).collect();
+    let scenarios: Vec<_> = titles.iter().map(|t| (t.as_str(), "nothing")).collect();
+    p.write(&long, &feature_text("Long", &scenarios));
+    let before = p.files();
+    let mut cmd = p.command_of(std::path::Path::new("env"), "manifest", &[]);
+    cmd.args(["--ignore-signal=XFSZ", "prlimit", "--fsize=16384"])
+        .arg(std::env::current_exe().unwrap());
+    let ran = Ran::of(cmd.output().expect("run env"));
+    assert!(ran.stdout.contains("test result: ok."), "{}", ran.stdout);
+    let said = ran.said();
+    assert_eq!((ran.code, said.len()), (Some(101), 1), "{said:?}");
+    assert!(
+        said[0].starts_with(&format!("{MANIFEST}: error[manifest-placing-failed]: "))
+            && said[0].contains(": cannot write ")
+            && said[0].contains("File too large (os error 27)"),
+        "{said:?}"
+    );
+    assert_eq!(p.files(), before, "the older manifest, and no other file");
 }
 
 /// Runs of one manifest at once: each is green, and the manifest is whole.
@@ -1333,6 +1404,10 @@ fn main() {
         ),
         ("a killed supervisor", a_killed_supervisor),
         (
+            "a copy that cannot take the run's file",
+            a_copy_that_cannot_take_the_runs_file,
+        ),
+        (
             "a temporary folder that is a link",
             a_temporary_folder_that_is_a_link,
         ),
@@ -1355,6 +1430,10 @@ fn main() {
         (
             "a last report that cannot be written",
             a_last_report_that_cannot_be_written,
+        ),
+        (
+            "a manifest that cannot be written whole",
+            a_manifest_that_cannot_be_written_whole,
         ),
         (
             "a run file another process takes first",

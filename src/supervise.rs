@@ -6,8 +6,9 @@
 //! same arguments, environment and standard streams, waits for it, and judges
 //! how it ended. The second process is the COPY: it runs the trials as an
 //! unsupervised run did and reports each scenario's start and end, and its
-//! own end, in the run's file. No switch turns this off, and there is no path
-//! that runs a scenario without it.
+//! own end, in the run's file. No switch turns this off. Only `run()` is
+//! supervised: `run_with` and `build_trials` leave the trials to the caller's
+//! process.
 //!
 //! The run's file (working assumption 5 of scope/0.13/FIVE-QUESTIONS.md,
 //! accepted by the owner and not a ruling): one for each run, in the system's
@@ -23,8 +24,10 @@
 //! itself. A copy that never took the file leaves it to the supervisor, which
 //! removes it at the end. Only a kill before the copy took it leaves a file;
 //! it misleads no later run, which has a file of its own.
-//! UNPROVEN ON WINDOWS: there a removed name can stay while a handle is open,
-//! and an open of it can then fail with "access denied", not "not found".
+//! On Windows too a removed name is gone at once, for a child process as well,
+//! while other handles are open (seen in CI, on NTFS). By reading only: on a
+//! file system that keeps the name until the last handle is closed, a run
+//! started inside a run would be refused ("cannot be taken").
 //!
 //! A `main` that REMOVES the variable leaves the copy not knowing it is one,
 //! and the depth goes with it. So a supervisor first counts the runs that wait

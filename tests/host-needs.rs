@@ -764,6 +764,29 @@ fn a_host_said_to_have_everything_hides_no_fault_of_a_file() {
     );
 }
 
+/// The fault of a file is found where the run found the file, also after the
+/// check of a need changed the working folder: a relative feature folder is
+/// resolved once (D174).
+fn a_check_that_moves_hides_no_fault_of_a_file() {
+    let mut s = two("moves features").say(&["every"]);
+    s.file("c", "Feature: C\u{200b}\n");
+    for (what, args) in SELECTIONS {
+        let ran = s.run(args);
+        let refusal = "features/c.feature:1: error[invisible-character]";
+        assert_eq!(
+            (
+                ran.code,
+                times(&ran, refusal),
+                times(&ran, "host-lacks-need")
+            ),
+            (Some(101), 1, 0),
+            "{what}: {}{}",
+            ran.stdout,
+            ran.stderr
+        );
+    }
+}
+
 /// D48, D50: nextest starts a process for a scenario only when its listing
 /// showed no `[unmet]`; a check that then answers no must not end it with 0.
 fn a_nextest_process_whose_scenario_is_unmet_after_all_is_red() {
@@ -1195,6 +1218,7 @@ fn main() {
         run_with_reports_what_run_prints,
         build_trials_gives_the_trials_of_a_full_run,
         a_host_said_to_have_everything_hides_no_fault_of_a_file,
+        a_check_that_moves_hides_no_fault_of_a_file,
         a_nextest_process_whose_scenario_is_unmet_after_all_is_red,
         a_need_that_answers_twice_differently_in_one_process_is_refused,
         of_two_faults_of_tags_in_one_file_the_first_line_is_refused,

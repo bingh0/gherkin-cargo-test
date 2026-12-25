@@ -5,8 +5,8 @@
 //! under `duplicate-feature-name`; two scenarios of different files that would
 //! get one test name (`<Feature> :: <title>`; an outline row's is its expanded
 //! name) are refused under `duplicate-test-name`. Pure: this module reads
-//! nothing and records nothing; `Features::build_trials_counting` in `lib.rs`
-//! gathers the facts and puts the answer on record.
+//! nothing and records nothing; in `lib.rs` `name_collision` gathers the facts
+//! and `Features::build` puts the answer on record.
 //!
 //! Only SCENARIOS count for `duplicate-test-name` (D145 says "two scenarios").
 //! The runner's own check trials (`<file stem> :: parses` and the like) share

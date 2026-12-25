@@ -46,6 +46,11 @@ fn check(name: &str, answer: &str) -> Check {
         match answer.split_once(' ').unwrap_or((&answer, "")) {
             ("yes", _) => true,
             ("no", _) => false,
+            // A check that does what the README says it must not do.
+            ("moves", to) => {
+                std::env::set_current_dir(to).expect("change the folder");
+                false
+            }
             ("panic", text) => panic!("{}", text.replace("\\r", "\r").replace("\\n", "\n")),
             // An answer that changes between two asks of one process.
             ("turn", _) => ASKS.fetch_add(1, Ordering::Relaxed) == 0,

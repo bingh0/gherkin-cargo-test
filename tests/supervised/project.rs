@@ -302,6 +302,15 @@ pub fn child_mode() {
         let exe = std::env::current_exe().expect("own path");
         fs::set_permissions(exe, fs::Permissions::from_mode(0o600)).expect("chmod");
     }
+    // In the copy, a folder stands in place of the run's file: any user's
+    // attempt to take the file fails.
+    if mode.contains("no-run-file") {
+        if let Ok(value) = std::env::var("GCT_SUPERVISED_RUN") {
+            let (_, path) = value.split_once(':').expect("a depth and a path");
+            fs::remove_file(path).expect("remove the run's file");
+            fs::create_dir(path).expect("make a folder of its name");
+        }
+    }
     // Last before the run: a `main` that changes the working folder, in each
     // process.
     if mode.contains("moves-") {

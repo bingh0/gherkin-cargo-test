@@ -9,8 +9,19 @@ license = "MIT"
 authors = ["Bing Ho <reps-attic-riot@duck.com>"]
 repository = "https://github.com/bingh0/gherkin-cargo-test"
 # The differential parity harness is JS driving both siblings from the repo;
-# it has no business inside the crate tarball. CI config likewise.
-exclude = ["tools/", ".github/", "scope/"]
+# it has no business inside the crate tarball. CI config likewise. Of the
+# papers under scope/ only the feature files ship: the test target
+# `features-0-13` reads them there, and without them it panics. No pattern
+# leaves out a folder above them: outside a git checkout cargo does not look
+# into such a folder, and they would be missing (tests/package.rs).
+exclude = [
+    "tools/",
+    ".github/",
+    "scope/*",
+    "!scope/0.13/",
+    "scope/0.13/*",
+    "!scope/0.13/features/",
+]
 keywords = ["gherkin", "bdd", "cucumber", "linter", "agent"]
 categories = ["development-tools::testing"]
 

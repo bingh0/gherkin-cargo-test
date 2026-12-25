@@ -11,7 +11,7 @@
 // are of the other kind, or bound, is held scenario by scenario (by source
 // title: an outline's title covers every row). The groups follow
 // scope/0.13/map/*.md: a row the map calls NOT-APPLICABLE is the JavaScript
-// runner's; every other row is the Rust runner's and not built yet.
+// runner's; every other group says beside it why it is held.
 //
 // A scenario whose When runs a suite runs it as a child process: this binary
 // again, in sub-run mode (`GCT_FEATURES_013_CHILD`), with a feature folder in
@@ -1058,11 +1058,9 @@ fn whole_sentence_steps(reg: &mut StepRegistry<Ws>) {
     );
 }
 
-/// how-a-refusal-arrives.feature, the @D71 outline: the two rows of the Rust
-/// runner's built refusal. The row's last Then (the upgrade section of the
-/// release notes) is not bound: the release notes are written in a later
-/// unit, so the outline stays held and these steps are proved by
-/// `prove_d71_rows` below.
+/// how-a-refusal-arrives.feature, the @D71 outline: every step of the four
+/// rows of units A and D. The outline stays held by its one title, for its rows
+/// of the JavaScript runner, so `prove_d71_rows` below runs these.
 fn refusal_name_steps(reg: &mut StepRegistry<Ws>) {
     reg.define(
         r"^a suite for (?:either runner|the Rust runner) that holds (a pattern not written in the whole-sentence form|a pattern whose marker for ignoring case comes before the \^)$",
@@ -1426,14 +1424,13 @@ fn main() {
                 "In the JavaScript runner a whole-sentence pattern that ignores case binds a sentence differing only in capitals",
             ],
         )
-        // --- Not built yet ---------------------------------------------------
+        // --- Held, each for the reason beside it ------------------------------
+        // Not built here: D114 gives the name-filter messages to the
+        // JavaScript runner.
         .wip("name-filters")
         // The @D71 outline: rows of both runners, held by its one title (the
-        // register cannot hold a single row). The rows "a pattern not written
-        // in the whole-sentence form" and "a pattern whose marker for ignoring
-        // case comes before the ^" are bound but their last Then (the release
-        // notes) is not: see `refusal_name_steps` and `prove_d71_rows`. The
-        // JavaScript runner's rows are in it too.
+        // register cannot hold a single row). `prove_d71_rows` runs every row
+        // of the Rust runner whole.
         .wip_scenarios(
             "how-a-refusal-arrives",
             ["A refusal added in 0.13.0 carries its short fixed name: <refusal>"],
@@ -1442,10 +1439,11 @@ fn main() {
         // (the register cannot hold a single row). Bound and run: of the D21
         // outline the rows "something ends the process with a success code"
         // and "the process is killed" (unit EF; the rows of a refused pattern,
-        // a refused character and one feature name twice are proved by
-        // tests/refusal-frame.rs, tests/invisible-characters.rs and
-        // `prove_name_cases`, and not bound), and of the D134 outline the Rust
-        // runner's row. The JavaScript runner's rows are the sibling's.
+        // a refused character, one feature name twice and a need are proved by
+        // tests/refusal-frame.rs, tests/invisible-characters.rs,
+        // `prove_name_cases` and tests/host-needs.rs, and not bound), and of
+        // the D134 outline the Rust runner's row. The JavaScript runner's rows
+        // are the sibling's.
         .wip_scenarios(
             "manifest-integrity",
             [

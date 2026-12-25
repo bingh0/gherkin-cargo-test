@@ -1908,8 +1908,9 @@ struct ManifestState {
 ///    body execution: gct's ignored trials have live bodies that
 ///    `--include-ignored` executes, and `@todo` trials run on every
 ///    invocation — statuses must not depend on run mode (a normal run and an
-///    `--include-ignored` run write identical bytes). Only a plain bound
-///    scenario records from execution: passed or failed.
+///    `--include-ignored` run write identical bytes). Only a bound scenario
+///    that is not parked records from execution: passed or failed, and with
+///    `@todo` todo or failed.
 ///  - The account is read exactly ONCE, at the end of the supervised copy,
 ///    after every scenario and every check trial. A name-filtered, `--list`,
 ///    or `--ignored` run leaves `pending > 0` and never writes — a partial
@@ -1963,6 +1964,22 @@ fn lexical_absolute(p: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// A given path, made absolute when it is relative to a Windows drive
+/// (`C:features`: a drive and no root). Joined to a working folder such a path
+/// replaces it, so it would never be resolved (D174). Every other path stays
+/// as given. One that the system cannot resolve does too: the call that reads
+/// it then says so.
+fn off_the_drive(given: PathBuf) -> PathBuf {
+    let on_drive = matches!(
+        given.components().next(),
+        Some(std::path::Component::Prefix(_))
+    );
+    if !on_drive || given.has_root() {
+        return given;
+    }
+    std::path::absolute(&given).unwrap_or(given)
 }
 
 /// `lexical_absolute`, for a path that is then made relative to the working
@@ -3167,8 +3184,19 @@ impl Features {
     pub fn build_trials(self) -> Vec<Trial> {
         // Working assumption 3 of scope/0.13/FIVE-QUESTIONS.md, accepted by
         // the owner and not a ruling: only a supervised copy writes.
-        let (planned, _) = self.build(&Watch::new(None), None);
+        let (planned, _) = self.off_the_drives().build(&Watch::new(None), None);
         planned.into_iter().map(|p| p.trial).collect()
+    }
+
+    /// Both paths of the call `off_the_drive`: done once, by each of the two
+    /// callers of `build`, before anything reads them. DECIDED BY THE BUILDER
+    /// OF UNIT S, for review: messages then show such a folder, its feature
+    /// files and (under cargo-nextest) such a manifest as whole paths, where
+    /// D174 says that a message prints a path as before.
+    fn off_the_drives(mut self) -> Self {
+        self.dir = off_the_drive(self.dir);
+        self.manifest = self.manifest.map(off_the_drive);
+        self
     }
 
     /// `build_trials`, with what watches each SCENARIO trial when its body
@@ -3342,7 +3370,9 @@ impl Features {
         if self.every_need_met {
             if let Some(f) = host.lacks_a_need() {
                 if host.undeclared(&tags).is_none()
-                    && !files.iter().any(|p| is_refused_on_record(p, &host))
+                    && !files
+                        .iter()
+                        .any(|p| is_refused_on_record(&cwd.join(p), &host))
                 {
                     return only(refused_folder_trial(f.name, &f.place, &f.message));
                 }
@@ -3515,8 +3545,10 @@ impl Features {
     /// environment and standard streams, and that copy runs the trials. So the
     /// code before `run()` in a target's `main` runs twice, once in each
     /// process. Both must reach `run()` in the same working folder, or nothing
-    /// runs (`copy-start-failed`; a folder made afresh by each process too):
-    /// change it to a folder that does not depend on the working folder, or
+    /// runs (`copy-start-failed`). So a `main` that changes it does so first of
+    /// all, and to one fixed folder, the same in both processes (a path under
+    /// `env!("CARGO_MANIFEST_DIR")`, for example; for a temporary folder, one
+    /// path for both, made with `create_dir_all`, not a new name for each). Or
     /// change it in a definer or a step, and then give the feature folder and
     /// the manifest as paths from the package folder. A second relative change
     /// that finds no folder fails in `main` itself instead (`copy-stopped`). A
@@ -3544,7 +3576,8 @@ impl Features {
     pub fn run(self) -> ! {
         let argv: Vec<String> = std::env::args().skip(1).collect();
         // The supervised copy: its supervisor has read the arguments and the
-        // settings, refused what they refuse, and printed the header.
+        // settings, refused what they refuse, and printed the header. The copy
+        // reads the settings again when a step first asks for them.
         if let Some(copy) = supervise::this_copy() {
             self.run_as_copy(copy)
         }
@@ -3582,8 +3615,10 @@ impl Features {
         let args = Arguments::from_args();
         // A refusal on record ends the run red, with libtest's code for a
         // failed run, and no unwinding leaves `run()`: a caller's
-        // `catch_unwind` around it cannot turn the run green. The refusal was
-        // printed once, by the panic hook, when it was raised.
+        // `catch_unwind` around it cannot turn the run green. A refusal that
+        // was raised was printed then, by the panic hook; one put on record
+        // without a panic (a file's, a folder's) is said by its check trial,
+        // or here at the end.
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             self.run_guarded(&args, &Watch::new(Some(copy)))
         }));
@@ -3616,10 +3651,11 @@ impl Features {
             // caught the refusal): the run is red all the same. Every refusal
             // of a folder or a feature file whose check trial this call did
             // not run (a selection left it out) is printed here, once each,
-            // in the order they were put on record (the order of the files);
-            // it is the same text `run_with` put in the report. With no
-            // failed trial of THIS run the end names every refusal on record
-            // that no check trial showed, the ones that step code caught too.
+            // in the order they were put on record (the folder's first, then
+            // the files' in their order); it is the same text `run_with` puts
+            // in its report. With no failed trial of THIS run the end names
+            // every refusal on record that no check trial showed, the ones
+            // that step code caught too.
             refusal::say_at_the_end(report.conclusion.has_failed());
             end_of_copy(copy, 101);
         }
@@ -3693,16 +3729,17 @@ impl Features {
     /// with two runner targets the one that does not hold the scenario is
     /// refused, and cargo stops there. The message says to name the target.
     ///
-    /// A refusal of a feature file (or of a folder: names that collide) is on
-    /// the process-wide record and fails the file's own check trial. When
-    /// that trial did not run in this call (a selection left it out) nobody
-    /// has said the refusal: the report's `refusal` holds its text, with the
-    /// runner's prefix, one line per refusal in file order, and under any
-    /// selection (`--list` and `--ignored` too, and when another trial
-    /// failed). It is then the report's `refusal` and the filter guard's
-    /// verdict is not: the narrowest choice, since the run is red for the
-    /// refusal and the guard's "pick another target" would point the wrong
-    /// way. The call does not print the text; `run` does, once, at its end.
+    /// A refusal of a feature file, or of a folder (names that collide, a
+    /// fault of a need), is on the process-wide record and fails its check
+    /// trial. When that trial did not run in this call (a selection left it
+    /// out) nobody has said the refusal: the report's `refusal` holds its text,
+    /// with the runner's prefix, one line per refusal, the folder's first and
+    /// then the files' in their order, and under any selection (`--list` and
+    /// `--ignored` too, and when another trial failed). It is then the
+    /// report's `refusal` and the filter guard's verdict is not: the narrowest
+    /// choice, since the run is red for the refusal and the guard's "pick
+    /// another target" would point the wrong way. The call does not print the
+    /// text; `run` does, once, at its end.
     ///
     /// A seam for testing the runner: the trials run in this process with no
     /// supervisor, so an exit from a step ends the caller, and neither the run
@@ -3723,9 +3760,10 @@ impl Features {
         args: &Arguments,
         watch: &Watch,
     ) -> (RunReport, Option<Arc<ManifestRecorder>>) {
-        let dir = self.dir.display().to_string();
-        let owed = self.manifest.as_deref().map(place_path);
-        let (planned, recorder) = self.build(watch, Some(args));
+        let this = self.off_the_drives();
+        let dir = this.dir.display().to_string();
+        let owed = this.manifest.as_deref().map(place_path);
+        let (planned, recorder) = this.build(watch, Some(args));
         let will_run = |t: &Trial| !args.list && !args.is_filtered_out(t) && !args.is_ignored(t);
         if let Some(copy) = watch.copy {
             // A full run: every scenario whose row comes from its execution is
@@ -3951,12 +3989,14 @@ impl Selection {
     }
 }
 
-/// What `Features::run_with` concluded: libtest-mimic's counts, plus the
-/// filter guard's verdict.
+/// What `Features::run_with` concluded: libtest-mimic's counts, why the run
+/// must fail although no trial said so, and what fails nothing.
 pub struct RunReport {
     pub conclusion: Conclusion,
-    /// Set in two cases where the run must fail although no trial said why (a
-    /// refusal of unit A raised and caught inside a step is not one of them):
+    /// Set in two cases where the run must fail although no trial said why. A
+    /// refusal that a step raised and caught (a pattern refused by a
+    /// `StepRegistry` of the step's own) is not one of them: nothing in the
+    /// report tells of it, and only `run` ends red for it.
     ///
     /// 1. A refusal of a feature file or of a folder (a character a reader
     ///    cannot see, a file that is not UTF-8, names that collide, a need
@@ -3965,8 +4005,9 @@ pub struct RunReport {
     ///    nearly a need tag) is on
     ///    the process-wide record and its failing check trial did not run in
     ///    this call (a selection left it out: a name filter, `--skip`,
-    ///    `--exact`, `--ignored`, `--list`). The text is the refusal's, with
-    ///    the runner's prefix, one line per refusal in file order. Set also
+    ///    `--exact`, `--ignored`, `--list`; or `--bench`, which runs none).
+    ///    The text is the refusal's, with the runner's prefix, one line per
+    ///    refusal: the folder's first, then the files' in their order. Set also
     ///    when another trial failed. If the filter guard's verdict applies
     ///    too, this is the one shown.
     /// 2. Otherwise, a selection (a name filter, a `--skip`, or both) under
@@ -4233,8 +4274,8 @@ mod second_filter_unit {
 
 #[cfg(test)]
 mod name_check_unit {
-    use super::{name_collision, place_path, readable_features};
-    use std::path::{Path, PathBuf};
+    use super::{name_collision, off_the_drive, place_path, readable_features};
+    use std::path::{Component, Path, PathBuf, Prefix};
 
     #[test]
     fn a_place_path_is_the_same_whatever_way_the_folder_was_given() {
@@ -4249,6 +4290,45 @@ mod name_check_unit {
             .unwrap()
             .join("features/counter.feature");
         assert_eq!(place_path(&abs), "features/counter.feature");
+    }
+
+    /// Only Windows has paths relative to a drive, so only there can this test
+    /// show that one is made absolute (CI runs it), and only in a build folder
+    /// that begins with a drive's letter. On every system it shows that no
+    /// other path changes.
+    #[test]
+    fn a_path_relative_to_a_drive_is_made_absolute_and_no_other_path_changes() {
+        for given in [
+            "features",
+            "./features",
+            "../features/.",
+            "/features",
+            r"\features",
+            r"C:\features",
+            r"C:\features\..\other",
+            r"\\server\share\features",
+            r"\\?\C:\features",
+            "",
+        ] {
+            let resolved = off_the_drive(PathBuf::from(given));
+            assert_eq!(resolved.as_os_str(), given);
+        }
+        let cwd = std::env::current_dir().unwrap();
+        match cwd.components().next() {
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => {
+                let mut given = p.as_os_str().to_os_string();
+                given.push("features");
+                assert_eq!(off_the_drive(given.into()), cwd.join("features"));
+            }
+            // A network share, or the verbatim form (`\\?\C:\...`): no path is
+            // relative to it.
+            Some(Component::Prefix(_)) => {}
+            // A name with a colon is an ordinary one here.
+            _ => {
+                let resolved = off_the_drive(PathBuf::from("C:features"));
+                assert_eq!(resolved.as_os_str(), "C:features");
+            }
+        }
     }
 
     /// A path given through a link to the working folder, or to a folder above

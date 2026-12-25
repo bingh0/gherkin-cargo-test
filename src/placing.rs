@@ -194,7 +194,7 @@ fn remove_leftover(path: &Path) -> std::io::Result<()> {
 /// `fs::remove_file`, which lets others rename the file in between, a live
 /// run could move this very file into the manifest's place just before it is
 /// removed, and the manifest would be gone. So the file is opened for nobody
-/// else and goes when it is closed. NOT RUN where this was built.
+/// else and goes when it is closed. Run in CI only.
 #[cfg(windows)]
 fn remove_leftover(path: &Path) -> std::io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -310,6 +310,8 @@ fn write_whole(target: &Path, text: &str, transient: &Path) -> Result<(), Fault>
         .open(transient)
         .map_err(io_fault("write", transient))?;
     if let Err(e) = file.write_all(text.as_bytes()) {
+        // Closed first: Windows can keep the name of a file that is still open.
+        drop(file);
         let _ = fs::remove_file(transient);
         return Err(io_fault("write", transient)(e));
     }

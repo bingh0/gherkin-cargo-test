@@ -166,10 +166,11 @@ pub(crate) fn recorded() -> usize {
 }
 
 /// Stop with the first refusal recorded at or after `since`, if there is one.
-/// The stop is `resume_unwind`, which does not call the panic hook: the
-/// refusal was printed once, by the hook, when it was raised. The payload is
-/// the refusal's text, for a caller of a lower-level entry point that catches
-/// the stop.
+/// The stop is `resume_unwind`, which does not call the panic hook: a refusal
+/// that was raised was printed then, by the hook, and one put on record without
+/// a panic (`put_on_record`) is said by its check trial or at the end of `run`.
+/// The payload is the refusal's text, for a caller of a lower-level entry point
+/// that catches the stop.
 pub(crate) fn stop_if_recorded_since(since: usize) {
     let first = record().get(since).cloned();
     if let Some(text) = first {
@@ -269,9 +270,10 @@ pub(crate) fn print_unshown() {
 /// printed, once each text, in the order they were put on record (once each
 /// text is the builder's choice, for review); a raised refusal that the code
 /// caught is among them. A text that a check trial showed, one of an earlier
-/// `run_with` too, is left out. Where a trial of this run failed, its failure
-/// holds the text, and only the texts that no trial showed are printed
-/// (`print_unshown`).
+/// `run_with` too, is left out. Where a trial of this run failed, the run ends
+/// with a reason already, and only the texts that no trial showed are printed
+/// (`print_unshown`): a refusal that step code caught then stands only where
+/// the panic hook printed it.
 pub(crate) fn say_at_the_end(trial_failed: bool) {
     if trial_failed {
         return print_unshown();
