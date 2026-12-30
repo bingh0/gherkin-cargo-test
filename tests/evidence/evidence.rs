@@ -19,11 +19,14 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub const KEEP_VAR: &str = "GCT_TEST_KEEP";
 
@@ -310,6 +313,149 @@ impl Child {
         }
         out
     }
+
+    /// Wait for the end of a run whose standard output nobody reads until
+    /// then. Its standard error is read all along: a run that says more there
+    /// than a pipe holds would otherwise never end.
+    pub fn wait_then_read(self) -> io::Result<Output> {
+        self.wait_then_read_within(UNREAD_LIMIT)
+    }
+
+    /// The same under a limit of the caller's. Neither the child nor its
+    /// output is waited for without one: a process of the child's own can hold
+    /// both pipes after the child is gone, so a reader that is still blocked
+    /// is left behind and never joined. Past the limit this panics with what
+    /// had arrived on both streams.
+    pub fn wait_then_read_within(mut self, limit: Duration) -> io::Result<Output> {
+        // As `Child::wait` does.
+        drop(self.child.stdin.take());
+        let errors = Reading::of(self.child.stderr.take().expect("a piped standard error"));
+        let deadline = Instant::now() + limit;
+        let mut status = exit_until(&mut self.child, deadline)?;
+        let output = self.child.stdout.take().expect("a piped standard output");
+        let output = Reading::of(output);
+        // A child that ended near the limit still has its output to be read.
+        let read_by = deadline.max(Instant::now() + AFTER_KILL);
+        let whole = status.is_some() && Reading::all_end(&[&output, &errors], read_by);
+        if !whole {
+            // A child that has ended already cannot be killed: not a fault.
+            let _ = self.child.kill();
+            let by = Instant::now() + AFTER_KILL;
+            status = exit_until(&mut self.child, by)?;
+            Reading::all_end(&[&output, &errors], by);
+        }
+        let (stdout, stderr) = (output.arrived()?, errors.arrived()?);
+        ended(self.number, |run| {
+            run.status = status;
+            run.streams = Some((stdout.clone(), stderr.clone()));
+        });
+        match status {
+            Some(status) if whole => Ok(Output {
+                status,
+                stdout,
+                stderr,
+            }),
+            _ => panic!(
+                "the run did not end within {limit:?}: its process or a pipe of its output was \
+                 still open. The child: {}.\nstandard output:\n{}\nstandard error:\n{}",
+                status.map_or("killed, and it has not ended".to_string(), |s| s
+                    .to_string()),
+                without_fill(&stdout),
+                without_fill(&stderr)
+            ),
+        }
+    }
+}
+
+/// How long `wait_then_read` waits for a run and for its output.
+const UNREAD_LIMIT: Duration = Duration::from_secs(60);
+/// How long past the limit for what has arrived on both streams.
+const AFTER_KILL: Duration = Duration::from_secs(3);
+
+/// The child's exit status, or None where it has not ended by `deadline`.
+fn exit_until(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> io::Result<Option<ExitStatus>> {
+    loop {
+        let status = child.try_wait()?;
+        if status.is_some() || Instant::now() >= deadline {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A pipe being read to its end by a thread of its own; what has arrived can
+/// be taken while the thread is still reading.
+struct Reading {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    thread: JoinHandle<io::Result<()>>,
+}
+
+impl Reading {
+    fn of(mut pipe: impl Read + Send + 'static) -> Reading {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&bytes);
+        let thread = std::thread::spawn(move || {
+            let mut chunk = [0; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => into
+                        .lock()
+                        .expect("the bytes read")
+                        .extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        });
+        Reading { bytes, thread }
+    }
+
+    /// Whether every pipe was read to its end by `deadline`.
+    fn all_end(all: &[&Reading], deadline: Instant) -> bool {
+        loop {
+            if all.iter().all(|r| r.thread.is_finished()) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What has arrived. A thread that is still reading is left behind.
+    fn arrived(self) -> io::Result<Vec<u8>> {
+        if self.thread.is_finished() {
+            self.thread.join().expect("a reader of the output")?;
+        }
+        let mut bytes = self.bytes.lock().expect("the bytes read");
+        Ok(std::mem::take(&mut *bytes))
+    }
+}
+
+/// The text with each long run of `.`, the fill of a pipe, told by its length.
+fn without_fill(bytes: &[u8]) -> String {
+    const SHORTEST: usize = 40;
+    let text = String::from_utf8_lossy(bytes);
+    let mut short = String::new();
+    let mut rest: &str = &text;
+    while let Some(at) = rest.find('.') {
+        let (before, dots) = rest.split_at(at);
+        let n = dots.len() - dots.trim_start_matches('.').len();
+        short.push_str(before);
+        if n < SHORTEST {
+            short.push_str(&dots[..n]);
+        } else {
+            short.push_str(&format!("[{n} '.' of fill]"));
+        }
+        rest = &dots[n..];
+    }
+    short.push_str(rest);
+    short
 }
 
 impl Deref for Child {
@@ -323,6 +469,16 @@ impl DerefMut for Child {
     fn deref_mut(&mut self) -> &mut std::process::Child {
         &mut self.child
     }
+}
+
+/// The standard error on record for the thread's latest run: what a failure
+/// told now would be about.
+pub fn latest_errors() -> Option<String> {
+    with_cases(|cases| {
+        let (_, errors) = cases.last()?.runs.last()?.streams.as_ref()?;
+        Some(String::from_utf8_lossy(errors).into_owned())
+    })
+    .flatten()
 }
 
 // --- The telling ------------------------------------------------------------------

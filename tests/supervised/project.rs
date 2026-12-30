@@ -65,6 +65,18 @@ pub fn act(action: &str) {
             });
             assert!(!rest.ends_with(" fail"), "it fails");
         }
+        // The pipe of the standard output, which nobody reads yet, is filled,
+        // so that the harness is held where it prints next: at this
+        // scenario's own outcome, after the scenario has ended and before
+        // the next trial starts. A thread ends the process there.
+        "stall" => {
+            let code: i32 = rest.parse().expect("a code");
+            fill_the_standard_output();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                exit(code)
+            });
+        }
         // A thread that ends the process as soon as the pending file is there:
         // it races the copy's own exit.
         "beat" => {
@@ -118,6 +130,40 @@ pub fn act(action: &str) {
             assert!(caught.is_err());
         }
         _ => panic!("no action {action}"),
+    }
+}
+
+/// Fill the pipe of the standard output, whatever it holds on this system: a
+/// thread writes one byte at a time, and the pipe is full when a write has
+/// not come back for a while. That thread stays in its write for good.
+fn fill_the_standard_output() {
+    /// More than any pipe holds: somebody reads the output, and the stage
+    /// cannot be set.
+    const MOST: usize = 4 << 20;
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    std::thread::spawn(|| {
+        let mut out = std::io::stdout();
+        while WRITTEN.load(Ordering::Relaxed) < MOST {
+            out.write_all(b".")
+                .and_then(|()| out.flush())
+                .expect("fill the pipe");
+            WRITTEN.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let began = Instant::now();
+    let (mut seen, mut since) = (0, Instant::now());
+    loop {
+        std::thread::sleep(Duration::from_millis(10));
+        let written = WRITTEN.load(Ordering::Relaxed);
+        assert!(
+            written < MOST && began.elapsed() < Duration::from_secs(60),
+            "the standard output never filled: {written} bytes"
+        );
+        if written != seen {
+            (seen, since) = (written, Instant::now());
+        } else if written > 0 && since.elapsed() > Duration::from_millis(300) {
+            return;
+        }
     }
 }
 
@@ -207,6 +253,10 @@ pub fn child_mode() {
         features = features.feature("zz-late", |_: &mut StepRegistry<()>| {
             panic!("a definer's own")
         });
+    }
+    if mode.contains("quits") {
+        // In the copy only, while it builds its trials.
+        features = features.feature("zz-late", |_: &mut StepRegistry<()>| exit(0));
     }
     if mode.contains("manifest") {
         features = features.manifest(MANIFEST);
@@ -497,6 +547,20 @@ impl Project {
         Ran::of(self.command(mode, args).output().expect("start a run"))
     }
 
+    /// A run whose output nobody reads until the run has ended: the stage of
+    /// the action `stall`.
+    pub fn unread(&self, cmd: &mut Command) -> Ran {
+        let child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start a run");
+        let mut ran = Ran::of(child.wait_then_read().expect("read the run"));
+        // What filled the pipe.
+        ran.stdout = ran.stdout.trim_end_matches('.').to_string();
+        ran
+    }
+
     /// Every file under the project's folder, with its text.
     pub fn files(&self) -> Vec<(String, String)> {
         fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, String)>) {
@@ -584,17 +648,19 @@ impl Ran {
 
 /// A run whose copy fills the pipe of its standard output to `fill` bytes
 /// (Linux: a pipe holds 65536) and ends with 0 where the harness then blocks.
-pub fn blocked_at(p: &Project, mode: &str, args: &[&str], fill: usize) -> Ran {
-    let child = p
-        .command(mode, args)
-        .env("GCT_FILL", fill.to_string())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start a run");
-    std::thread::sleep(Duration::from_millis(1500));
-    let mut ran = Ran::of(child.wait_with_output().expect("wait for the run"));
+/// Nobody reads the pipe before the run has ended, so no load on the machine
+/// lets the harness go on.
+pub fn blocked_at(p: &Project, mut cmd: Command, fill: usize) -> Ran {
+    let mut ran = p.unread(cmd.env("GCT_FILL", fill.to_string()));
     ran.stdout = ran.stdout.trim_start_matches('.').to_string();
+    ran
+}
+
+/// The same with no room at all: the harness is held before its first line,
+/// so no trial has run and nothing is listed.
+pub fn blocked_at_once(p: &Project, cmd: Command) -> Ran {
+    let ran = blocked_at(p, cmd, 65536);
+    assert_eq!(ran.stdout, "", "not held before its first line");
     ran
 }
 
@@ -619,6 +685,17 @@ pub fn run_fresh(cmd: &mut Command) -> Ran {
 pub fn early(what: &str) -> String {
     format!("error[early-exit]: the process ended early, with code 0, {what}. The run is red. Remove the exit call, or let the step throw.")
 }
+
+/// The line of the two forms of `early-exit` about what had not run yet: it
+/// ends without the words about a step.
+pub fn early_unrun(what: &str) -> String {
+    format!("error[early-exit]: the process ended early, with code 0, {what}. The run is red. Remove the exit call.")
+}
+
+/// The two clauses of those forms, approved by the owner on 2026-12-25 with
+/// that ending.
+pub const BEFORE_EVERY_SCENARIO: &str = "before every scenario had run";
+pub const BEFORE_EVERY_CHECK: &str = "before every check of the runner had run";
 
 pub fn stopped(how: &str, with: &str) -> String {
     format!("error[copy-stopped]: the supervised copy {how} before it finished. The run is red{with}. A step may have ended the process, or something outside stopped it, such as a job's time limit: find which in the output above.")
@@ -727,4 +804,35 @@ pub fn until_the_exit_came_first(p: &Project, mode: &str, manifest: Option<&str>
         }
     }
     panic!("in ten tries the copy always finished before the exit");
+}
+
+/// Run until the exit of the action `stall` came where the stage wants it:
+/// after the scenario `title` of "The counter" had ended, with the harness
+/// held at that scenario's outcome, so that no later trial had started. Taken
+/// again: a try in which the pipe was not full yet when the scenario ended (a
+/// loaded machine can hold the thread that fills it), so that the harness went
+/// on; and a try in which the exit came before the scenario's end was
+/// reported (the thread's sleep is 200 ms, and a loaded machine can hold the
+/// scenario's thread for longer), which shows the case of "an exit with 0
+/// while scenarios run".
+pub fn until_the_exit_came_after(p: &Project, title: &str, cmd: impl Fn() -> Command) -> Ran {
+    // The line of a trial that has no outcome yet: `test <name> ... `, the
+    // name behind the column of the kinds and padded to the longest.
+    let name = format!("The counter :: {title}");
+    let open = |last: &str| {
+        let line = last.trim_end().strip_suffix(" ...")?;
+        Some(last.starts_with("test ") && line.trim_end().ends_with(&name))
+    };
+    for _ in 0..10 {
+        let ran = p.unread(&mut cmd());
+        // With more than one thread the harness prints a trial's line only
+        // with its outcome: held at the first one, it has printed none.
+        let none = !ran.stdout.lines().any(|line| line.starts_with("test "));
+        let held = none || ran.stdout.lines().last().and_then(open) == Some(true);
+        let during = ran.said().iter().any(|l| l.contains(" was running. "));
+        if held && !during {
+            return ran;
+        }
+    }
+    panic!("in ten tries the exit never came at the outcome of \"{title}\"");
 }

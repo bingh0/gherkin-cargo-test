@@ -9,9 +9,9 @@
 
 use std::fs;
 use std::io::Write;
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::{exit, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[path = "evidence/evidence.rs"]
 mod evidence;
@@ -110,11 +110,11 @@ fn an_exit_with_0_after_the_last_scenario() {
     until_the_exit_came_first(&p, "manifest", Some(OLDER)).is(101, &[&line]);
     assert_eq!(p.read(MANIFEST), OLDER);
 
-    // Every scenario passed and no manifest asked for: green, no line (D103),
-    // although the exit left out a check trial of the runner's own (map
-    // question 18, the narrowest reading).
+    // Every scenario passed and no manifest asked for, and the exit left out
+    // a check trial of the runner's own: red (the amendment of D103).
     let p = Project::new(&[("shown", "nothing"), ("saved", "later 0")]).with_a_long_last_check();
-    until_the_exit_came_first(&p, "plain", Some(OLDER)).is(0, &[]);
+    until_the_exit_came_first(&p, "plain", Some(OLDER))
+        .is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
     // The same with a manifest asked for: red, that line alone (D134).
     until_the_exit_came_first(&p, "manifest", Some(OLDER)).is(101, &[UNPLACED]);
     assert_eq!(p.read(MANIFEST), OLDER);
@@ -150,8 +150,195 @@ fn an_exit_with_0_between_scenarios() {
     p.write("features/ledger.feature", &ledger);
     // Come later, it shows the case of "an exit with 0 while scenarios run".
     until_the_exit_came_before(&p, "manifest", "The ledger :: parked")
-        .is(101, &[&stopped("ended with code 0", "")]);
+        .is(101, &[&early_unrun(BEFORE_EVERY_SCENARIO)]);
     assert_eq!(p.read(MANIFEST), OLDER);
+
+    // The same with no race for the moment: the harness is held at the
+    // outcome of the first scenario, and the second has not started.
+    let p = Project::new(&[("saved", "stall 0"), ("shown", "nothing")]);
+    for mode in ["plain", "manifest"] {
+        p.write(MANIFEST, OLDER);
+        let ran = until_the_exit_came_after(&p, "saved", || p.command(mode, &IN_ORDER));
+        ran.is(101, &[&early_unrun(BEFORE_EVERY_SCENARIO)]);
+        assert_eq!(p.read(MANIFEST), OLDER);
+    }
+    // A selection that leaves the second scenario out: every scenario that
+    // was to run has passed, and the run is green.
+    for args in [
+        &["saved"][..],
+        &["--skip", "shown"],
+        &["--exact", "The counter :: saved"],
+    ] {
+        let args: Vec<&str> = IN_ORDER.iter().chain(args).copied().collect();
+        until_the_exit_came_after(&p, "saved", || p.command("plain", &args)).is(0, &[]);
+    }
+    // With a refusal on record that a step caught, the run was red already:
+    // the line stays the one of a copy that was stopped.
+    let p = Project::new(&[
+        ("first", "refusal"),
+        ("saved", "stall 0"),
+        ("shown", "nothing"),
+    ]);
+    until_the_exit_came_after(&p, "saved", || p.command("plain", &IN_ORDER))
+        .is(101, &[&stopped("ended with code 0", "")]);
+}
+
+/// A definer ends the copy while it builds its trials: it has not said how
+/// many scenarios it is to run, so no clause of `early-exit` is known to be
+/// true (under `--list` none was to run), and the line is `copy-stopped`.
+fn an_exit_with_0_before_the_copy_knew_its_trials() {
+    let p = Project::new(&THREE);
+    p.write("features/zz-late.feature", &feature_text("Late", &THREE));
+    p.write(MANIFEST, OLDER);
+    for (mode, args) in [
+        ("quits", &[][..]),
+        ("quits manifest", &[]),
+        ("quits", &["The counter"]),
+        ("quits", &["--list"]),
+    ] {
+        let ran = p.run(mode, args);
+        ran.is(101, &[&stopped("ended with code 0", "")]);
+        assert_eq!(ran.stdout, "", "no trial ran");
+    }
+    assert_eq!(p.read(MANIFEST), OLDER);
+}
+
+/// The amendment of D103: a clean run is one in which every scenario passed
+/// and every check trial of the runner's own that the selection lets run has
+/// ended. An exit with 0 before that is red; one after it stays green (D103).
+fn an_exit_with_0_before_the_runners_checks_ran() {
+    // The stage: the harness is held at the outcome of the last scenario
+    // that runs, and the binding check of a second feature file, whose one
+    // scenario is parked, has not started.
+    let p = Project::new(&[("shown", "nothing"), ("saved", "stall 0")]);
+    p.write(
+        "features/ledger.feature",
+        "Feature: The ledger\n\n  @skip\n  Scenario: parked\n    Given it does \"nothing\"\n",
+    );
+    let check = early_unrun(BEFORE_EVERY_CHECK);
+    let scenario = early_unrun(BEFORE_EVERY_SCENARIO);
+    // The arguments, the exit code and the line.
+    let table: [(&[&str], i32, &[&str]); 7] = [
+        // A plain run: the check of the second file was due.
+        (&[], 101, &[&check]),
+        // A name filter, a skip pattern and an exact name that leave that
+        // check out: it was not due, and the run is green again.
+        (&["The counter"], 0, &[]),
+        (&["--skip", "ledger"], 0, &[]),
+        (&["--exact", "The counter :: saved"], 0, &[]),
+        // A filter that reaches the check and the scenario before it.
+        (&["e"], 101, &[&check]),
+        // The parked scenario runs too: a scenario had not run, and that is
+        // said first.
+        (&["--include-ignored"], 101, &[&scenario]),
+        // The check's own name skipped, the parked scenario still out.
+        (&["--skip", "step definitions"], 0, &[]),
+    ];
+    for (args, code, said) in table {
+        let args: Vec<&str> = IN_ORDER.iter().chain(args).copied().collect();
+        let ran = until_the_exit_came_after(&p, "saved", || p.command("plain", &args));
+        assert_eq!(
+            (ran.code, ran.said()),
+            (Some(code), said.to_vec()),
+            "{args:?}\nstdout:\n{}\nstderr:\n{}",
+            ran.stdout,
+            ran.stderr
+        );
+    }
+    // cargo-nextest's one process for the scenario: no check is due in it.
+    let nextest = || {
+        let mut cmd = p.command("plain", &["--exact", "The counter :: saved", "--nocapture"]);
+        cmd.env("NEXTEST", "1");
+        cmd
+    };
+    until_the_exit_came_after(&p, "saved", nextest).is(0, &[]);
+    // And its one process for a check: that check is due in it, and no
+    // scenario is. The harness is held before it runs a trial. Held there
+    // too, a run of benchmarks, which leaves every test out, and a list, which
+    // runs none: nothing was due, and the exit leaves the run green. (That the
+    // list is then cut short is a declared limit: README, "An early end".)
+    #[cfg(target_os = "linux")]
+    {
+        let name = "ledger :: step definitions are complete and unambiguous";
+        let mut nextest = p.command("plain", &["--exact", name, "--nocapture"]);
+        nextest.env("NEXTEST", "1");
+        blocked_at_once(&p, nextest).is(101, &[&check]);
+        for args in [&["--bench"], &["--list"]] {
+            let ran = blocked_at_once(&p, p.command("plain", args));
+            assert_eq!((ran.code, ran.said()), (Some(0), vec![]), "{args:?}");
+        }
+        // Where no scenario can run, a whole list places the manifest (a
+        // declared limit: README, "The manifest"): one cut short owes it.
+        let parked = Project::new(&[]);
+        parked.write(
+            "features/counter.feature",
+            &p.read("features/ledger.feature"),
+        );
+        blocked_at_once(&parked, parked.command("manifest", &["--list"])).is(101, &[UNPLACED]);
+    }
+    // `--ignored` runs the parked scenarios alone: the check that follows the
+    // one that stalls is not due, nor is the scenario of the second file.
+    let parked = Project::new(&[]);
+    parked.write(
+        "features/counter.feature",
+        "Feature: The counter\n\n  @skip\n  Scenario: saved\n    Given it does \"stall 0\"\n",
+    );
+    parked.write(
+        "features/ledger.feature",
+        &feature_text("The ledger", &[("kept", "nothing")]),
+    );
+    let args: Vec<&str> = IN_ORDER.iter().chain(&["--ignored"]).copied().collect();
+    until_the_exit_came_after(&parked, "saved", || parked.command("plain", &args)).is(0, &[]);
+    // A manifest asked for: that line alone, whatever check was due (D134).
+    p.write(MANIFEST, OLDER);
+    until_the_exit_came_after(&p, "saved", || p.command("manifest", &IN_ORDER))
+        .is(101, &[UNPLACED]);
+    // A selection that leaves out a scenario that can run owes no manifest
+    // (D134, its last clause): the exit is judged as if none was asked for.
+    // One that leaves out only the parked scenario and its check owes it.
+    for (skipped, code, said) in [
+        (&["--skip", "shown"][..], 101, check.as_str()),
+        (&["--skip", "shown", "--skip", "ledger"], 0, ""),
+        (&["--skip", "ledger"], 101, UNPLACED),
+    ] {
+        let args: Vec<&str> = IN_ORDER.iter().chain(skipped).copied().collect();
+        let ran = until_the_exit_came_after(&p, "saved", || p.command("manifest", &args));
+        assert_eq!(
+            (ran.code, ran.said().join("|")),
+            (Some(code), said.into()),
+            "{args:?}"
+        );
+    }
+    assert_eq!(p.read(MANIFEST), OLDER);
+    assert_eq!(p.left_in_tmp(), Vec::<String>::new());
+
+    // Every check that was due has ended, and then the exit: green, and no
+    // line (D103). The last trial of this folder is its last scenario.
+    let clean = Project::new(&[
+        ("one", "nothing"),
+        ("shown", "nothing"),
+        ("saved", "stall 0"),
+    ]);
+    let ran = until_the_exit_came_after(&clean, "saved", || clean.command("plain", &IN_ORDER));
+    ran.is(0, &[]);
+    assert!(!ran.stdout.contains("test result: "), "{}", ran.stdout);
+    // The same with a manifest asked for: red (D134).
+    until_the_exit_came_after(&clean, "saved", || clean.command("manifest", &IN_ORDER))
+        .is(101, &[UNPLACED]);
+
+    // A check that had failed and one that had not run: the first makes the
+    // run red already, and the line stays the one of a copy that was stopped.
+    let failed = Project::new(&[("shown", "nothing"), ("saved", "stall 0")]);
+    failed.write(
+        "features/Aa.feature",
+        "Feature: A\n  Scenario: broken\n    Given x\n    \"\"\"\n",
+    );
+    failed.write(
+        "features/ledger.feature",
+        &p.read("features/ledger.feature"),
+    );
+    until_the_exit_came_after(&failed, "saved", || failed.command("plain", &IN_ORDER))
+        .is(101, &[&stopped("ended with code 0", "")]);
 }
 
 /// The experiment behind working assumption 3: the copy has written its
@@ -577,41 +764,45 @@ fn a_failed_check_then_an_exit_with_0() {
             assert_eq!(p.read(MANIFEST), OLDER);
         }
     }
-    // A file that does not parse, whose check had not run yet: a run that
-    // asked for no manifest stays green (map question 18); one that did is
-    // red all the same, as it places none (D134).
+    // A file that does not parse, whose check had not run yet: the check was
+    // due, so the run is red (the amendment of D103); with a manifest asked
+    // for it is red under the name of the manifest alone (D134).
     let p = Project::new(&[("one", "later 0")]).with_a_long_last_check();
     p.write("features/zz.feature", broken);
     // Come later, that check has run and failed, as in the cases above.
     let zz = "zz :: parses";
-    until_the_exit_came_before(&p, "plain", zz).is(0, &[]);
+    until_the_exit_came_before(&p, "plain", zz).is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
     until_the_exit_came_before(&p, "manifest", zz).is(101, &[UNPLACED]);
     assert_eq!(p.read(MANIFEST), OLDER);
 }
 
 /// The check of a folder with no feature file is a check of the runner's own
-/// too: failed, or not yet run where a manifest was asked for, it is not
-/// followed by a green run (D17, D134). A `--list` run is no full run, so an
-/// early end of it says nothing about its manifest.
+/// too: failed, or not yet run, it is not followed by a green run (D17, D134,
+/// the amendment of D103). A `--list` run is no full run and runs no check, so
+/// an early end of it says nothing about its manifest or its checks.
 #[cfg(target_os = "linux")]
 fn a_folder_fault_then_an_exit_with_0() {
     // Room for the trial's own lines, not for the report of the failure.
     const AFTER_THE_CHECK: usize = 65536 - 90;
-    // No room at all: the harness blocks before it runs a trial.
-    const BEFORE_THE_CHECK: usize = 65536;
     let p = Project::new(&THREE);
     fs::remove_file(p.dir.join("features/counter.feature")).unwrap();
     for mode in ["plain", "manifest"] {
-        let ran = blocked_at(&p, mode, &[], AFTER_THE_CHECK);
+        let ran = blocked_at(&p, p.command(mode, &[]), AFTER_THE_CHECK);
         assert!(ran.stdout.contains("... FAILED"), "{}", ran.stdout);
         ran.is(101, &[&stopped("ended with code 0", "")]);
     }
-    let ran = blocked_at(&p, "manifest", &[], BEFORE_THE_CHECK);
-    assert!(!ran.stdout.contains("FAILED"), "{}", ran.stdout);
-    ran.is(101, &[UNPLACED]);
-    // No manifest asked for: an exit that leaves a check out (map question 18).
-    blocked_at(&p, "plain", &[], BEFORE_THE_CHECK).is(0, &[]);
-    blocked_at(&p, "manifest", &["--list"], BEFORE_THE_CHECK).is(0, &[]);
+    blocked_at_once(&p, p.command("manifest", &[])).is(101, &[UNPLACED]);
+    // No manifest asked for: the exit left out the one check that was due
+    // (the amendment of D103). Under `--list` none is due.
+    blocked_at_once(&p, p.command("plain", &[])).is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
+    blocked_at_once(&p, p.command("plain", &["--list"])).is(0, &[]);
+    blocked_at_once(&p, p.command("manifest", &["--list"])).is(0, &[]);
+    // A declared limit (README, "An early end"): benchmarks run no test, and
+    // the line names a manifest that the whole run would not have placed; with
+    // a selection, one that leaves nothing out too, the folder owes none.
+    blocked_at_once(&p, p.command("manifest", &["--bench"])).is(101, &[UNPLACED]);
+    blocked_at_once(&p, p.command("manifest", &["--skip", "nothing"]))
+        .is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
 
     // The same for a `--list` run with a file that does not parse.
     let p = Project::new(&[]);
@@ -620,7 +811,7 @@ fn a_folder_fault_then_an_exit_with_0() {
         "Feature: A\n  Scenario: broken\n    Given x\n    \"\"\"\n",
     );
     p.write(MANIFEST, OLDER);
-    blocked_at(&p, "manifest", &["--list"], BEFORE_THE_CHECK).is(0, &[]);
+    blocked_at_once(&p, p.command("manifest", &["--list"])).is(0, &[]);
     assert_eq!(p.read(MANIFEST), OLDER);
 }
 
@@ -1320,7 +1511,162 @@ fn one_process_for_each_trial() {
     one("The counter :: saved").is(101, &[&line]);
 }
 
+// --- The wait that has a limit -----------------------------------------------------
+
+/// A process of the three cases below, never a test target of a project:
+/// `stuck` does not end by itself; `stuck-held` also starts a process of its
+/// own, `holder`, which keeps both pipes open after `stuck-held` is killed;
+/// `left` starts the same holder, says its lines and ends by itself. Each gives
+/// up by itself in the end, so that nothing is left for good.
+// `stuck-held` and `left` end while their holder runs: they never wait for it.
+#[allow(clippy::zombie_processes)]
+fn stuck_mode() {
+    let mode = std::env::var(CHILD_VAR).unwrap_or_default();
+    // Longer than the helper's own limit: a helper without one does not return.
+    let most = Duration::from_secs(120);
+    let began = Instant::now();
+    match mode.as_str() {
+        "holder" => {
+            fs::write("holder-ready", "").expect("say ready");
+            while !std::path::Path::new("release").exists() && began.elapsed() < most {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fs::write("holder-gone", "").expect("say gone");
+        }
+        "stuck" | "stuck-held" | "left" => {
+            if mode != "stuck" {
+                std::process::Command::new(std::env::current_exe().expect("own path"))
+                    .env(CHILD_VAR, "holder")
+                    .spawn()
+                    .expect("start the holder");
+                wait_for(std::path::Path::new("holder-ready"));
+            }
+            println!("said on the standard output{}", ".".repeat(5000));
+            eprintln!("said on the standard error");
+            if mode == "left" {
+                fs::write("ready", "").expect("say ready");
+                exit(0)
+            }
+            let mut beats = 0u64;
+            while !std::path::Path::new("end-stuck").exists() && began.elapsed() < most {
+                beats += 1;
+                fs::write("beat", beats.to_string()).expect("beat");
+                if beats == 1 {
+                    fs::write("ready", "").expect("say ready");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        _ => return,
+    }
+    exit(0)
+}
+
+/// Ends a `stuck` process that the helper left running, also when the case
+/// fails on the way.
+struct EndStuck<'a>(&'a Project);
+
+impl Drop for EndStuck<'_> {
+    fn drop(&mut self) {
+        self.0.write("end-stuck", "");
+    }
+}
+
+/// Run `mode` under a short limit: the helper panics in time, names the limit
+/// and holds what had arrived, and keeps the evidence. With `ended`, the wait
+/// for the helper begins after the child has ended by itself. The message of
+/// the panic.
+fn gives_up(p: &Project, mode: &str, ended: bool) -> String {
+    let limit = Duration::from_secs(1);
+    let _end = EndStuck(p);
+    let mut cmd = p.command(mode, &[]);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start");
+    wait_for(&p.dir.join("ready"));
+    if ended {
+        // A few lines of output fit in a pipe: the child ends unread.
+        child.wait().expect("the child's end");
+    }
+    eprintln!("the panic that follows is the one this case asks for");
+    let began = Instant::now();
+    let waited = catch_unwind(AssertUnwindSafe(|| child.wait_then_read_within(limit)));
+    let took = began.elapsed();
+    let message = *waited
+        .expect_err("the helper returned as if the run had ended")
+        .downcast::<String>()
+        .expect("a message");
+    // The limit and the bounded read after it, with room for a loaded machine.
+    assert!(took >= limit && took < Duration::from_secs(25), "{took:?}");
+    for part in [
+        "the run did not end within 1s",
+        "said on the standard output",
+        "said on the standard error",
+        "[5000 '.' of fill]",
+    ] {
+        assert!(message.contains(part), "no {part:?} in: {message}");
+    }
+    assert!(
+        !message.contains(&".".repeat(100)),
+        "the fill is there whole"
+    );
+    let kept = evidence::latest_errors().expect("the run on record");
+    assert!(kept.contains("said on the standard error"), "{kept}");
+    message
+}
+
+/// The same for a child that does not end by itself: it is also left dead.
+fn gives_up_on(p: &Project, mode: &str) {
+    let _end = EndStuck(p);
+    gives_up(p, mode, false);
+    let last = p.read("beat");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(p.read("beat"), last, "the child still runs");
+}
+
+fn the_helper_gives_up_on_a_run_that_does_not_end() {
+    gives_up_on(&Project::new(&THREE), "stuck");
+}
+
+/// Run a case whose child starts a holder of its pipes, and end the holder.
+fn with_a_holder(case: fn(&Project)) {
+    let p = Project::new(&THREE);
+    let held = catch_unwind(AssertUnwindSafe(|| case(&p)));
+    // The holder is this case's to end, whatever the helper did.
+    let still_holds = !p.dir.join("holder-gone").exists();
+    p.write("release", "");
+    wait_for(&p.dir.join("holder-gone"));
+    if let Err(e) = held {
+        std::panic::resume_unwind(e);
+    }
+    assert!(
+        still_holds,
+        "nothing held the pipes: the case proved nothing"
+    );
+}
+
+fn the_helper_gives_up_on_a_pipe_that_another_process_holds() {
+    with_a_holder(|p| gives_up_on(p, "stuck-held"));
+}
+
+/// As where the supervising process died before its copy.
+fn the_helper_gives_up_on_a_pipe_held_after_the_child_has_ended() {
+    with_a_holder(|p| {
+        let message = gives_up(p, "left", true);
+        let status = if cfg!(windows) {
+            "exit code: 0"
+        } else {
+            "exit status: 0"
+        };
+        let part = format!("The child: {status}.");
+        assert!(message.contains(&part), "no {part:?} in: {message}");
+    });
+}
+
 fn main() {
+    stuck_mode();
     child_mode();
     evidence::on_panic();
     let only = std::env::args().skip(1).find(|a| !a.starts_with('-'));
@@ -1343,6 +1689,14 @@ fn main() {
         (
             "an exit with 0 between scenarios",
             an_exit_with_0_between_scenarios,
+        ),
+        (
+            "an exit with 0 before the copy knew its trials",
+            an_exit_with_0_before_the_copy_knew_its_trials,
+        ),
+        (
+            "an exit with 0 before the runner's checks ran",
+            an_exit_with_0_before_the_runners_checks_ran,
         ),
         (
             "an exit that beats the copy's own",
@@ -1414,6 +1768,18 @@ fn main() {
             a_move_is_refused_under_every_selection,
         ),
         ("one process for each trial", one_process_for_each_trial),
+        (
+            "the helper gives up on a run that does not end",
+            the_helper_gives_up_on_a_run_that_does_not_end,
+        ),
+        (
+            "the helper gives up on a pipe that another process holds",
+            the_helper_gives_up_on_a_pipe_that_another_process_holds,
+        ),
+        (
+            "the helper gives up on a pipe held after the child has ended",
+            the_helper_gives_up_on_a_pipe_held_after_the_child_has_ended,
+        ),
     ];
     // Signals and these links are Unix's; on Windows a stopped copy is for the
     // CI round.

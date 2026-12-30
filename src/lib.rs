@@ -2189,13 +2189,6 @@ enum Role {
 }
 
 impl Planned {
-    fn check(trial: Trial) -> Planned {
-        Planned {
-            trial,
-            role: Role::Check,
-        }
-    }
-
     fn unmet(&self) -> Option<&needs::Unmet> {
         match &self.role {
             Role::Unmet(unmet) => Some(unmet),
@@ -2220,22 +2213,47 @@ impl Watch {
         }
     }
 
-    /// A check trial of the runner's own: `body`, with its failure reported.
-    /// A refusal is on record instead and needs no such report.
+    /// A check trial of the runner's own: `body`, with its failure and its
+    /// end reported. Every check trial is made here and nowhere else: the
+    /// supervisor counts the ends against the checks that were due (the
+    /// amendment of D103; unit X).
     fn check(
         &self,
         name: impl Into<String>,
         body: impl FnOnce() -> Result<(), Failed> + Send + 'static,
     ) -> Planned {
         let copy = self.copy;
-        Planned::check(Trial::test(name, move || {
-            let outcome = body();
-            if let (Err(_), Some(copy)) = (&outcome, copy) {
+        let trial = Trial::test(name, move || {
+            let Some(copy) = copy else {
+                return body();
+            };
+            // A panic is the harness's to report, as it was; the check has
+            // failed and ended all the same.
+            let outcome = catch_unwind(AssertUnwindSafe(body));
+            if !matches!(outcome, Ok(Ok(()))) {
                 // The trial fails already: the copy ends red by itself.
                 let _ = copy.check_failed();
             }
-            outcome
-        }))
+            let reported = copy.check_ended();
+            match outcome {
+                Ok(result) => result.and(reported.map_err(Failed::from)),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        });
+        Planned {
+            trial,
+            role: Role::Check,
+        }
+    }
+
+    /// The failing check trial that carries a refusal already on record.
+    /// libtest prints the text as the trial fails: the end of the run need
+    /// not say it.
+    fn refused(&self, name: String, text: String) -> Planned {
+        self.check(name, move || {
+            refusal::mark_shown(&text);
+            Err(Failed::from(text))
+        })
     }
 
     /// A scenario's trial: `body`, with its start and its end reported.
@@ -2492,35 +2510,26 @@ fn name_collision(readable: &[(String, ParsedFeature)]) -> Option<names::Collisi
 fn refused_file_trial(
     base: &str,
     recorder: &Option<Arc<ManifestRecorder>>,
+    watch: &Watch,
     framed: String,
 ) -> Vec<Planned> {
     refusal::put_text_on_record(&framed);
     if let Some(r) = recorder {
         r.disable();
     }
-    vec![Planned::check(Trial::test(
-        format!("{base} :: parses"),
-        move || {
-            // libtest prints the text as the trial fails: the end of the run
-            // need not say it.
-            refusal::mark_shown(&framed);
-            Err(Failed::from(framed))
-        },
-    ))]
+    vec![watch.refused(format!("{base} :: parses"), framed)]
 }
 
 /// The one check trial of a folder that holds a fault: the refusal is put on
 /// record, and the trial carries its text.
 fn refused_folder_trial(
+    watch: &Watch,
     name: refusal::RefusalName,
     place: &refusal::Place,
     message: &str,
-) -> Trial {
+) -> Planned {
     let text = refusal::put_on_record(name, place, message);
-    Trial::test(format!("refused: {}", name.as_str()), move || {
-        refusal::mark_shown(&text);
-        Err(Failed::from(text))
-    })
+    watch.refused(format!("refused: {}", name.as_str()), text)
 }
 
 /// The text of `all-unmet` for a folder of which this host can run no
@@ -2573,11 +2582,11 @@ fn feature_trials<W: Default + 'static>(
         Ok(t) => t,
         Err(bad) => {
             let framed = characters::not_utf8_refusal(&bad, &shown);
-            return refused_file_trial(base, &recorder, framed);
+            return refused_file_trial(base, &recorder, &watch, framed);
         }
     };
     if let Some((_, framed)) = characters::invisible_refusal(text, &shown) {
-        return refused_file_trial(base, &recorder, framed);
+        return refused_file_trial(base, &recorder, &watch, framed);
     }
     let parsed = match parse_feature(text, &file) {
         Ok(p) => p,
@@ -2592,7 +2601,7 @@ fn feature_trials<W: Default + 'static>(
                 Some(rest) => format!("{shown}{rest}"),
                 None => message,
             };
-            return refused_file_trial(base, &recorder, framed);
+            return refused_file_trial(base, &recorder, &watch, framed);
         }
         Err(e) => {
             if let Some(r) = &recorder {
@@ -2610,7 +2619,7 @@ fn feature_trials<W: Default + 'static>(
             line: line as u32,
         };
         let framed = refusal::frame_text(fault.name, &place, &fault.message);
-        return refused_file_trial(base, &recorder, framed);
+        return refused_file_trial(base, &recorder, &watch, framed);
     }
     let reg = Arc::new(reg);
     let parsed = Arc::new(parsed);
@@ -3214,7 +3223,7 @@ impl Features {
         watch: &Watch,
         args: Option<&Arguments>,
     ) -> (Vec<Planned>, Option<Arc<ManifestRecorder>>) {
-        let only = |trial| (vec![Planned::check(trial)], None);
+        let only = |check: Planned| (vec![check], None);
         // A fault of the directory is a check of the runner's own: its
         // failure is reported as every other's is.
         let fault = |title: &str, msg: String| {
@@ -3285,7 +3294,7 @@ impl Features {
         // say how a folder's fault arrives): see the hand-over.
         let readable = readable_features(&files);
         if let Some(c) = name_collision(&readable) {
-            return only(refused_folder_trial(c.name, &c.place, &c.message));
+            return only(refused_folder_trial(watch, c.name, &c.place, &c.message));
         }
 
         // The run manifest requires one process to observe every scenario's
@@ -3334,6 +3343,7 @@ impl Features {
                 if let Ok(placing::Pending::Foreign) = placing::pending_state(&real) {
                     let place = refusal::Place::File(place_path(&placing::pending_path(&real)));
                     return only(refused_folder_trial(
+                        watch,
                         refusal::RefusalName::ForeignPendingFile,
                         &place,
                         supervise::FOREIGN_PENDING,
@@ -3360,7 +3370,7 @@ impl Features {
             &tags,
         ) {
             Ok(host) => host,
-            Err(f) => return only(refused_folder_trial(f.name, &f.place, &f.message)),
+            Err(f) => return only(refused_folder_trial(watch, f.name, &f.place, &f.message)),
         };
         // D77: a host said to have everything that lacks a need. A fault of a
         // tag or of a file that is put on record is said instead (D61, and
@@ -3374,25 +3384,21 @@ impl Features {
                         .iter()
                         .any(|p| is_refused_on_record(&cwd.join(p), &host))
                 {
-                    return only(refused_folder_trial(f.name, &f.place, &f.message));
+                    return only(refused_folder_trial(watch, f.name, &f.place, &f.message));
                 }
             }
         }
         // A tag that names a need nobody declared: red in every run (D139),
         // so on record; the scenarios without such a tag still run.
         if let Some(f) = host.undeclared(&tags) {
-            trials.push(Planned::check(refused_folder_trial(
-                f.name, &f.place, &f.message,
-            )));
+            trials.push(refused_folder_trial(watch, f.name, &f.place, &f.message));
         }
         // A declared need no tag names: judged in a full run only (D139), and
         // only when every file could be read, for the tag may be in the other.
         let full_run = args.is_none_or(|a| !a.list && !a.ignored && Selection::of(a).is_none());
         if full_run && readable.len() == files.len() {
             if let Some(f) = host.unused(&tags) {
-                trials.push(Planned::check(refused_folder_trial(
-                    f.name, &f.place, &f.message,
-                )));
+                trials.push(refused_folder_trial(watch, f.name, &f.place, &f.message));
             }
         }
         let bases: Vec<String> = files
@@ -3557,18 +3563,27 @@ impl Features {
     /// refused: take it from `env!("CARGO_MANIFEST_DIR")`. The first process
     /// then judges how the copy ended:
     ///
-    ///  - a copy that something ended with code 0 while a scenario was running,
-    ///    or after one failed, is red (`early-exit`);
-    ///  - one that ended with 0 between scenarios, before every scenario had
-    ///    run, is red (`copy-stopped`);
-    ///  - a copy that ended early with another code keeps that code, and one
-    ///    that a signal stopped is red (`copy-stopped`);
     ///  - a copy that cannot start is red and nothing runs
     ///    (`copy-start-failed`). Nothing turns the supervision off;
-    ///  - a run whose every scenario passed and that something then ended with
-    ///    0 stays green, unless a check of the runner's own had failed
-    ///    (`copy-stopped`) or `.manifest()` asked for a manifest and it is
-    ///    not placed (`unplaced-manifest`).
+    ///  - a copy that ended early with another code than 0 keeps that code, and
+    ///    one that a signal stopped is red (`copy-stopped`).
+    ///
+    /// Of a copy that something ended with code 0, the first that fits holds:
+    ///
+    ///  - while a scenario was running, or after one failed: red
+    ///    (`early-exit`);
+    ///  - in a run that was red already (a refusal is on record, a check of the
+    ///    runner's own had failed, or the copy was about to end with another
+    ///    code), or before it had counted its trials (`main`, a definer or the
+    ///    check of a need ended it): red (`copy-stopped`);
+    ///  - before every scenario that was to run had run: red (`early-exit`);
+    ///  - before a check trial of the runner's own that the selection lets run
+    ///    had ended: red (`early-exit`, or `unplaced-manifest` where the run
+    ///    owed a manifest: `.manifest()` asked for one, and the selection left
+    ///    out no scenario that can run);
+    ///  - when every such scenario had passed and every such check had ended:
+    ///    green, unless the run owed a manifest, which is then not placed
+    ///    (`unplaced-manifest`).
     ///
     /// The copy writes the manifest whole under a pending name beside its
     /// place, and the first process moves it in once the copy has ended as it
@@ -3777,19 +3792,23 @@ impl Features {
                 .iter()
                 .filter(|p| p.role != Role::Check && will_run(&p.trial))
                 .count();
-            if let Err(e) = copy.plan(to_run, owed.as_deref().filter(|_| full)) {
-                panic!("{e}");
-            }
+            // The runner's own check trials that this selection lets run,
+            // counted as the scenarios are: a run in which one of them has
+            // not ended is not over (the amendment of D103).
+            let checks = planned
+                .iter()
+                .filter(|p| p.role == Role::Check && will_run(&p.trial))
+                .count();
             // Every scenario runs and the writer is off (a file that does not
             // parse, say), or the directory itself is at fault and there is no
             // writer at all: an early end is still no green run (D134). A
             // `--list` run is no full run, so it has nothing to withhold.
             let no_writer = recorder.is_none() && !args.ignored && Selection::of(args).is_none();
             let withheld = !args.list && ((every_row && !full) || no_writer);
-            if let (true, Some(owed)) = (withheld, &owed) {
-                if let Err(e) = copy.withheld(owed) {
-                    panic!("{e}");
-                }
+            let asked = owed.as_deref();
+            let (owed, withheld) = (asked.filter(|_| full), asked.filter(|_| withheld));
+            if let Err(e) = copy.plan(to_run, checks, owed, withheld) {
+                panic!("{e}");
             }
         }
         let host = HostReport::of(args, &planned, &dir);

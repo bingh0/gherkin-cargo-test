@@ -7,6 +7,8 @@ fn report(lines: &str) -> Report {
 
 const EARLY: &str = "error[early-exit]: the process ended early, with code 0, ";
 const EARLY_END: &str = ". The run is red. Remove the exit call, or let the step throw.";
+/// How the two forms about what had not run yet end: no step is running there.
+const EARLY_END_UNRUN: &str = ". The run is red. Remove the exit call.";
 const STOPPED: &str = "error[copy-stopped]: the supervised copy ";
 const FIND: &str = " A step may have ended the process, or something outside stopped it, such as a job's time limit: find which in the output above.";
 const UNPLACED: &str = "error[unplaced-manifest]: the run ended before its manifest features/m.ndjson was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario.";
@@ -22,6 +24,10 @@ fn the_verdict_of_every_way_a_copy_can_end() {
     let written = "manifest 2 3\n/mrow\n";
     let code = Ended::Code;
     let stopped_0 = format!("{STOPPED}ended with code 0 before it finished. The run is red.{FIND}");
+    // Two checks were due and one has ended.
+    let checked = format!("{two}checks 2\ncheck-ended\n");
+    let before_scenarios = format!("{EARLY}before every scenario had run{EARLY_END_UNRUN}");
+    let before_checks = format!("{EARLY}before every check of the runner had run{EARLY_END_UNRUN}");
     let rows: Vec<(&str, String, Ended, i32, String, bool)> = vec![
         // The copy ended as it said it would (D17).
         ("finished green", format!("{two}finished 0\n"), code(0), 0, String::new(), false),
@@ -49,15 +55,60 @@ fn the_verdict_of_every_way_a_copy_can_end() {
             format!("{EARLY}after the scenario \"F :: a\" had failed{EARLY_END}"), false),
         ("the exit beat a red end", format!("{owing_failed}{written}finished 101\n"), code(0), 101,
             format!("{EARLY}after the scenario \"F :: a\" had failed{EARLY_END}"), false),
-        // Every scenario ended and passed (D103, D134).
+        // Every scenario ended and passed (D103, D134). A report without a
+        // `checks` line names no check that was due.
         ("clean, then code 0", two.into(), code(0), 0, String::new(), false),
         ("clean, then code 0, manifest owed", owing.clone(), code(0), 101, UNPLACED.into(), false),
         ("clean, then code 0, manifest pending", format!("{owing}{written}"), code(0), 101, UNPLACED.into(), false),
-        // Not settled by the contract: not over, nothing running, none failed.
-        ("some had not run", "plan 3\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, stopped_0.clone(), false),
-        ("some had not run, manifest owed", "plan 3 features/m.ndjson\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, stopped_0.clone(), false),
+        // The amendment of D103: every check that was due has ended too.
+        ("clean, every check due ended", format!("{checked}check-ended\n"), code(0), 0, String::new(), false),
+        ("clean, no check was due", format!("{two}checks 0\n"), code(0), 0, String::new(), false),
+        ("clean, a check due had not run", checked.clone(), code(0), 101, before_checks.clone(), false),
+        ("clean, no check due had run", format!("{two}checks 1\n"), code(0), 101, before_checks.clone(), false),
+        ("no scenario to run, a check due had not run", "plan 0\nchecks 1\n".into(), code(0), 101, before_checks.clone(), false),
+        ("no scenario to run, its one check ended", "plan 0\nchecks 1\ncheck-ended\n".into(), code(0), 0, String::new(), false),
+        ("nothing to run at all", "plan 0\nchecks 0\n".into(), code(0), 0, String::new(), false),
+        // D134 first: where a manifest was asked for, that line alone.
+        ("a check due had not run, manifest owed", checked.replace("plan 2", "plan 2 features/m.ndjson"), code(0), 101, UNPLACED.into(), false),
+        ("a check due had not run, manifest withheld", format!("{checked}withheld features/m.ndjson\n"), code(0), 101, UNPLACED.into(), false),
+        // The copy that ends as it said it would has run every check.
+        ("finished green, its checks ended", format!("{checked}check-ended\nfinished 0\n"), code(0), 0, String::new(), false),
+        // A DECLARED LIMIT (README, "An early end"), older than unit X: two
+        // runs at once in one process, and the one that ends first ends the
+        // other. Its word that it finished is taken although the plans were
+        // not carried out, a scenario of the other had failed, or the other
+        // owed a manifest. When these rows turn red the limit is closed: remove
+        // the sentence from the README.
+        ("finished green, another run in the process cut short",
+            "plan 3\nchecks 1\nplan 1\nchecks 1\ncheck-ended\nstart 1 F :: a\npassed 1\nfinished 0\n".into(),
+            code(0), 0, String::new(), false),
+        ("finished green, a scenario of another run had failed",
+            "plan 1\nplan 1\nstart 1 F :: a\nfailed 1\nstart 2 G :: b\npassed 2\nfinished 0\n".into(),
+            code(0), 0, String::new(), false),
+        ("finished green, another run owed a manifest",
+            "plan 1 features/m.ndjson\nplan 1\nstart 1 F :: a\npassed 1\nstart 2 G :: b\npassed 2\nfinished 0\n".into(),
+            code(0), 0, String::new(), false),
+        // Between two scenarios: nothing running, none failed, some not run.
+        ("some had not run", "plan 3\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, before_scenarios.clone(), false),
+        ("some had not run, manifest owed", "plan 3 features/m.ndjson\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, before_scenarios.clone(), false),
+        ("some had not run, manifest withheld", "plan 3\nwithheld features/m.ndjson\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, before_scenarios.clone(), false),
+        ("none had run", "plan 3\n".into(), code(0), 101, before_scenarios.clone(), false),
+        // What a scenario did is said before what was not run.
+        ("a scenario running, a check due had not run", "plan 1\nchecks 1\nstart 1 F :: a\n".into(), code(0), 101,
+            format!("{EARLY}while the scenario \"F :: a\" was running{EARLY_END}"), false),
+        ("a scenario had failed, a check due had not run", "plan 1\nchecks 1\nstart 1 F :: a\nfailed 1\n".into(), code(0), 101,
+            format!("{EARLY}after the scenario \"F :: a\" had failed{EARLY_END}"), false),
+        ("some had not run, nor a check", "plan 3\nchecks 2\ncheck-ended\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, before_scenarios, false),
+        // Not over, and the words of `early-exit` are not vouched for: the
+        // copy never said how many scenarios it was to run, or something
+        // else made the run red already.
         ("before the plan", String::new(), code(0), 101, stopped_0.clone(), false),
         ("a refusal on record", format!("{two}refused\n"), code(0), 101, stopped_0.clone(), false),
+        ("some had not run, a refusal on record", "plan 3\nstart 1 F :: a\npassed 1\nrefused\n".into(), code(0), 101, stopped_0.clone(), false),
+        ("some had not run, a failed check", "plan 3\nfailed-check\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, stopped_0.clone(), false),
+        ("some had not run, the exit beat a red end", "plan 3\nstart 1 F :: a\npassed 1\nfinished 101\n".into(), code(0), 101, stopped_0.clone(), false),
+        ("a check due had not run, a refusal on record", format!("{checked}refused\n"), code(0), 101, stopped_0.clone(), false),
+        ("a check due had not run, another had failed", format!("{checked}failed-check\n"), code(0), 101, stopped_0.clone(), false),
         ("the exit beat a red end with no failed scenario", format!("{two}finished 101\n"), code(0), 101, stopped_0, false),
         // Another code is kept (D18).
         ("code 3 in a scenario", "plan 1\nstart 1 F :: a\n".into(), code(3), 3,
@@ -101,6 +152,8 @@ fn the_runs_file_is_read_as_it_was_written() {
             failed_last: None,
             refused: false,
             failed_check: false,
+            checks: 0,
+            checks_ended: 0,
             written: None,
             finished: None,
         },
@@ -219,8 +272,118 @@ fn a_failed_check_and_a_withheld_manifest_are_judged() {
 /// call's panic): their plans add up.
 #[test]
 fn the_plans_of_two_calls_add_up() {
-    let read = report("plan 2\nplan 3\n");
+    let read =
+        report("plan 2\nchecks 4\ncheck-ended\nplan 3\nchecks 1\ncheck-ended\ncheck-ended\n");
     assert_eq!(read.to_run, Some(5));
+    assert_eq!((read.checks, read.checks_ended), (5, 3));
+}
+
+/// The two forms of `early-exit` about what had not run yet, whole: the text
+/// the owner approved and the sibling prints.
+#[test]
+fn the_two_lines_of_an_exit_before_all_had_run() {
+    assert_eq!(BEFORE_EVERY_SCENARIO, "before every scenario had run");
+    assert_eq!(
+        BEFORE_EVERY_CHECK,
+        "before every check of the runner had run"
+    );
+    let line = judge(
+        &report("plan 2\nstart 1 F :: a\npassed 1\n"),
+        Ended::Code(0),
+    )
+    .line;
+    assert_eq!(
+        line.as_deref(),
+        Some(
+            "error[early-exit]: the process ended early, with code 0, before every scenario had \
+             run. The run is red. Remove the exit call."
+        )
+    );
+    let line = judge(
+        &report("plan 1\nchecks 1\nstart 1 F :: a\npassed 1\n"),
+        Ended::Code(0),
+    )
+    .line;
+    assert_eq!(
+        line.as_deref(),
+        Some(
+            "error[early-exit]: the process ended early, with code 0, before every check of the \
+             runner had run. The run is red. Remove the exit call."
+        )
+    );
+}
+
+/// What a copy writes is what the supervisor reads: the plan with its checks
+/// in one report, and a line for each check that ends.
+#[test]
+fn the_copy_reports_the_checks_that_are_due_and_each_that_ends() {
+    let path = std::env::temp_dir().join(format!("gct-checks-{}", placing::new_run_id()));
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let copy = Copy {
+        file,
+        run_id: placing::new_run_id(),
+        folder: String::new(),
+        next: AtomicU64::new(1),
+    };
+    copy.plan(2, 3, Some("features/m.ndjson"), None).unwrap();
+    copy.check_ended().unwrap();
+    copy.check_failed().unwrap();
+    copy.check_ended().unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    let _ = fs::remove_file(&path);
+    assert_eq!(
+        written,
+        "plan 2 features/m.ndjson\nchecks 3\ncheck-ended\nfailed-check\ncheck-ended\n"
+    );
+    let read = read_report(written.as_bytes());
+    assert_eq!(
+        (
+            read.to_run,
+            read.owed.as_deref(),
+            read.checks,
+            read.checks_ended,
+            read.failed_check
+        ),
+        (Some(2), Some("features/m.ndjson"), 3, 2, true)
+    );
+}
+
+/// The plan, its checks and a withheld manifest are ONE write, so that no end
+/// of the process leaves a part unsaid: a report with no `checks` line names
+/// no check that was due, and one with no `withheld` line is judged as if no
+/// manifest was asked for. Either could be green. A socket of datagrams keeps
+/// each write apart, as a file does not.
+#[cfg(unix)]
+#[test]
+fn the_plan_and_its_checks_are_one_write() {
+    use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+    let (ours, reader) = UnixDatagram::pair().unwrap();
+    let copy = Copy {
+        file: File::from(OwnedFd::from(ours)),
+        run_id: placing::new_run_id(),
+        folder: String::new(),
+        next: AtomicU64::new(1),
+    };
+    let one_write = |owed, withheld| {
+        copy.plan(2, 3, owed, withheld).unwrap();
+        let mut first = [0; 200];
+        let size = reader.recv(&mut first).unwrap();
+        String::from_utf8_lossy(&first[..size]).into_owned()
+    };
+    let path = Some("features/m.ndjson");
+    assert_eq!(
+        one_write(path, None),
+        "plan 2 features/m.ndjson\nchecks 3\n"
+    );
+    assert_eq!(
+        one_write(None, path),
+        "plan 2\nchecks 3\nwithheld features/m.ndjson\n"
+    );
 }
 
 /// A report that cannot be written is an error, never passed over.
@@ -286,6 +449,82 @@ fn a_pending_file_left_behind_is_not_a_manifest_left_unplaced() {
          run is red. Remove that file, make sure this process can remove files in its folder, and \
          run again."
     );
+}
+
+/// A check trial of the runner's own reports its end however it ends, and
+/// its failure when it fails or panics: the supervisor counts the ends
+/// against the checks that were due. The trial that carries a refusal is one
+/// of them. What the harness prints of a failure stays the check's own text.
+#[test]
+fn a_check_trial_reports_its_end_and_its_failure() {
+    let dir = std::env::temp_dir().join(format!("gct-check-trial-{}", placing::new_run_id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("run");
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let copy: &'static Copy = Box::leak(Box::new(Copy {
+        file,
+        run_id: placing::new_run_id(),
+        folder: String::new(),
+        next: AtomicU64::new(1),
+    }));
+    let watch = crate::Watch::new(Some(copy));
+    let run = |trial: libtest_mimic::Trial| {
+        let before = fs::read_to_string(&path).unwrap().len();
+        // The harness's own lines go to a file, not into this test's output.
+        let mut args = libtest_mimic::Arguments::from_iter(["check", "--test-threads", "1"]);
+        args.logfile = Some(dir.join("log").display().to_string());
+        let conclusion = libtest_mimic::run(&args, vec![trial]);
+        let written = fs::read_to_string(&path).unwrap();
+        let printed = fs::read_to_string(dir.join("log")).unwrap();
+        let reported = (conclusion.num_failed, written[before..].to_string());
+        (reported, printed)
+    };
+    let (passed, _) = run(watch.check("passes", || Ok(())).trial);
+    let (failed, failure) = run(watch.check("fails", || Err("it fails".into())).trial);
+    let (panicked, panic) = run(watch
+        .check("panics", || panic!("a check's own panic"))
+        .trial);
+    let text = "a refusal of this test's own";
+    let (refused, refusal) = run(watch.refused("refused".into(), text.into()).trial);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(passed, (0, "check-ended\n".to_string()));
+    let red = (1, "failed-check\ncheck-ended\n".to_string());
+    assert_eq!(failed, red);
+    assert_eq!(panicked, red);
+    assert_eq!(refused, red);
+    assert!(failure.contains("it fails"), "{failure}");
+    assert!(panic.contains("a check's own panic"), "{panic}");
+    assert!(refusal.contains(text), "{refusal}");
+}
+
+/// A check that passed and whose end cannot be reported fails: the supervisor
+/// would count it as one that had not run.
+#[test]
+fn a_check_whose_end_cannot_be_reported_fails() {
+    let dir = std::env::temp_dir().join(format!("gct-check-unsaid-{}", placing::new_run_id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("run");
+    fs::write(&path, "").unwrap();
+    let copy: &'static Copy = Box::leak(Box::new(Copy {
+        file: File::open(&path).unwrap(),
+        run_id: placing::new_run_id(),
+        folder: String::new(),
+        next: AtomicU64::new(1),
+    }));
+    let planned = crate::Watch::new(Some(copy)).check("passes", || Ok(()));
+    let mut args = libtest_mimic::Arguments::from_iter(["check", "--test-threads", "1"]);
+    let log = dir.join("log");
+    args.logfile = Some(log.display().to_string());
+    let conclusion = libtest_mimic::run(&args, vec![planned.trial]);
+    let said = fs::read_to_string(&log).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!((conclusion.num_passed, conclusion.num_failed), (0, 1));
+    assert!(said.contains("cannot report to its supervisor"), "{said}");
 }
 
 /// The first line is for this process only when it names it and holds the

@@ -94,9 +94,10 @@ What turns red, and the fix:
 - **A tag line with a word that looks like a need tag and is not one**
   (`@need:sandbox`, `@needs`, or `needs:sandbox` with no `@`):
   `near-miss-need-tag`. Fix: write `@needs:` and the name, or rename the tag.
-- **A step that ends the process with code 0** (`std::process::exit(0)`)
-  while a scenario is running, or after a scenario failed: `early-exit`, exit
-  status 101. In 0.12.0 such a run was green. Fix: remove the exit call, or
+- **Code that ends the process with code 0** (`std::process::exit(0)`)
+  while a scenario is running, after a scenario failed, before every scenario
+  has run, or before every check of the runner's own has run: `early-exit`,
+  exit status 101. In 0.12.0 such a run was green. Fix: remove the exit call, or
   let the step panic.
 - **Something that ends the test process early in another way** (another exit
   code, a signal, an abort): one `copy-stopped` line is added to the output.
@@ -189,7 +190,7 @@ fills in. The message says what to do, in its last sentences.
 | `near-miss-need-tag` | `<the tag <tag> / the word <word> on this tag line>` looks like a need tag and is not one. Write a need tag as @needs: and the need's name, in lowercase letters, digits and hyphens, beginning with a letter, such as @needs:sandbox; put each tag after its own @. |
 | `host-lacks-need` | this host is declared to have every need, and the check of the need "`<name>`" answered no. Give the host what it lacks, or stop declaring that it has every need. |
 | `all-unmet` | no scenario ran in "`<dir>`"`< under the name filter "<filter>">`: `<count>` scenario(s) need what this host lacks (`<needs>`)`< and the rest are skipped>`. A run in which nothing ran is never green. Run it on a host that has `<needs>`, or choose other scenarios. |
-| `early-exit` | the process ended early, with code 0, `<while the scenario "<test name>" was running / while these scenarios were running: "<test name>"; "<test name>" / after the scenario "<test name>" had failed>`. The run is red. Remove the exit call, or let the step throw. |
+| `early-exit` | the process ended early, with code 0, `<while the scenario "<test name>" was running / while these scenarios were running: "<test name>"; "<test name>" / after the scenario "<test name>" had failed / before every scenario had run / before every check of the runner had run>`. The run is red. `<Remove the exit call, or let the step throw. (the first three forms) / Remove the exit call. (the two forms that begin "before every")>` |
 | `copy-stopped` | the supervised copy `<was stopped by signal <number> / ended with code <code>>` before it finished. The run is red`< with code <code>>`. A step may have ended the process, or something outside stopped it, such as a job's time limit: find which in the output above. |
 | `copy-start-failed` | the supervised copy of `<test binary>` could not start: `<why>`. No scenario ran; the runner never runs without supervision. Fix the cause named and run again. |
 | `unplaced-manifest` | the run ended before its manifest `<path>` was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario. |
@@ -263,12 +264,12 @@ The README table
 [Deviations from gherkin-node-test](../README.md#deviations-from-gherkin-node-test)
 lists each difference from the JavaScript runner. Among the rows that 0.13.0
 adds: the run is supervised by a second process; at an early exit every
-scenario that was running is named; an exit with code 0 between two scenarios
-is red here and green in the JavaScript runner on Node; the check of a need is a function that returns
-`bool`, so an answer other than yes or no does not compile; a refusal that a
-step raised from a registry of its own, and caught, withholds the manifest,
-which the JavaScript runner places on Node, Deno and vitest without the
-reporter; `--list` of a target with a refusal
+scenario that was running is named; an exit with code 0 before every scenario
+or every check of the runner's own had run is red under a name filter too; the
+check of a need is a function that returns `bool`, so an answer other than yes
+or no does not compile; a refusal that a step raised from a registry of its
+own, and caught, withholds the manifest, which the JavaScript runner places on
+Node, Deno and vitest without the reporter; `--list` of a target with a refusal
 other than `all-unmet` ends with exit status 101.
 [What the JavaScript runner has alone](../README.md#what-the-javascript-runner-has-alone)
 says, for each refusal of the JavaScript runner that this runner does not
@@ -306,11 +307,21 @@ names that are printed.
 - `GCT_SUPERVISED_RUN`: the name of the variable that tells a copy it is
   supervised. Chosen in the build.
 - `copy-stopped`: the signal is printed as its number. An exit with code 0
-  between two scenarios, with none running and none failed, is printed as
-  `copy-stopped` with "ended with code 0"; the list names
-  `early-exit` for an exit with 0 and has no words for this case. A check of
-  the runner's own that failed, followed by an exit with 0, is printed the
-  same way.
+  while no scenario is running and none has failed, in a run that was red
+  already (a named refusal on record, a check of the runner's own that failed,
+  or a copy that was about to end with another code), is printed as
+  `copy-stopped` with "ended with code 0". So is an exit with code 0 before the
+  copy knew which scenarios it was to run.
+- `early-exit`, two forms that the list does not have, both approved by the
+  owner on 2026-12-25. Their lines end "The run is red. Remove the exit call.":
+  no step is running, so nothing is said of one. "before every scenario had
+  run": an exit with code 0 between two scenarios or before the first, with none
+  running and none failed. The list gives this case the name and no words.
+  "before every check of the runner had run": an exit with code 0 when every
+  scenario that was to run had passed, before a check of the runner's own that
+  the run was to run had ended. Where the run owed a manifest (one was asked
+  for, and the selection left out no scenario that can run), that second case is
+  printed as `unplaced-manifest` alone.
 - `copy-start-failed`: every reason after "could not start: " that is not a
   system error was worded in the build: the temporary folder inside the
   project, too many runs waiting, more than 8 runs nested, and `run()` reached

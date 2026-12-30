@@ -49,16 +49,19 @@
 //! a second variable: a variable would change the names the copy is known by,
 //! and every process a step starts would inherit it.
 //!
-//! The lines after the first, each written with a single call:
+//! The lines after the first, each written with a single call, the first three
+//! with one call for all:
 //!
 //! ```text
 //! plan <scenarios to run>[ <the path, as shown, of the manifest it owes>]
+//! checks <check trials of the runner's own to run>
+//! withheld <the path, as shown, of a manifest asked for and withheld>
 //! start <number> <Feature> :: <title>
 //! passed <number>
 //! failed <number>
 //! failed-check
+//! check-ended
 //! refused
-//! withheld <the path, as shown, of a manifest asked for and withheld>
 //! manifest <length of the path> <length of the text>
 //! <the real path><the manifest's text>
 //! finished <exit code>
@@ -285,23 +288,37 @@ impl Copy {
         })
     }
 
-    /// Before the first scenario: how many this run is to run, and the
-    /// manifest it owes when every one has ended.
-    pub(crate) fn plan(&self, to_run: usize, owed: Option<&str>) -> Result<(), String> {
+    /// Before the first trial: how many scenarios this run is to run, the
+    /// manifest it owes when every one has ended, and how many check trials
+    /// of the runner's own it is to run. `withheld` is a manifest the run
+    /// asked for, over every scenario, that something else withholds: a run
+    /// that ends early still may not be green (D134). All in one report, so
+    /// that no end of the process leaves a part of it unsaid. The count of
+    /// checks has a line of its own because a path may hold spaces.
+    pub(crate) fn plan(
+        &self,
+        to_run: usize,
+        checks: usize,
+        owed: Option<&str>,
+        withheld: Option<&str>,
+    ) -> Result<(), String> {
         let owed = owed.map_or_else(String::new, |path| format!(" {}", one_line(path)));
-        self.tell(format!("plan {to_run}{owed}\n").as_bytes())
-    }
-
-    /// A manifest the run asked for, over every scenario, that something
-    /// else withholds: a run that ends early still may not be green (D134).
-    pub(crate) fn withheld(&self, path: &str) -> Result<(), String> {
-        self.tell(format!("withheld {}\n", one_line(path)).as_bytes())
+        let withheld =
+            withheld.map_or_else(String::new, |path| format!("withheld {}\n", one_line(path)));
+        self.tell(format!("plan {to_run}{owed}\nchecks {checks}\n{withheld}").as_bytes())
     }
 
     /// A check of the runner's own failed: the run is not green, however it
     /// comes to its end (D17).
     pub(crate) fn check_failed(&self) -> Result<(), String> {
         self.tell(b"failed-check\n")
+    }
+
+    /// A check of the runner's own has ended, however it ended: a run in
+    /// which one that was due has not ended is not over (the amendment of
+    /// D103).
+    pub(crate) fn check_ended(&self) -> Result<(), String> {
+        self.tell(b"check-ended\n")
     }
 
     /// A scenario starts; its number names it at its end.
@@ -472,6 +489,11 @@ struct Report {
     failed_last: Option<String>,
     refused: bool,
     failed_check: bool,
+    /// How many check trials of the runner's own the run was to run, and how
+    /// many of them have ended. A report that does not say (one written
+    /// before the plan) names none.
+    checks: usize,
+    checks_ended: usize,
     written: Option<Written>,
     finished: Option<i32>,
 }
@@ -515,6 +537,9 @@ fn read_report(bytes: &[u8]) -> Report {
                     }
                 }
             }
+            // As the plans of two calls add up, so do their checks.
+            "checks" => report.checks += tail.parse().unwrap_or(0),
+            "check-ended" => report.checks_ended += 1,
             "refused" => report.refused = true,
             "failed-check" => report.failed_check = true,
             "withheld" => report.withheld = Some(tail.to_string()),
@@ -591,13 +616,27 @@ fn red(name: RefusalName, message: String) -> Verdict {
     }
 }
 
-fn early_exit(what: String) -> Verdict {
+/// The clause of `early-exit` for an exit with code 0 between two scenarios:
+/// none running, none failed, some not yet run. The owner approved it on
+/// 2026-12-25 with the short ending (the words of row 17 had no form for it);
+/// the same text in both runners: change it here and nowhere else.
+const BEFORE_EVERY_SCENARIO: &str = "before every scenario had run";
+
+/// The clause of `early-exit` for an exit with code 0 after every scenario
+/// passed and before a check trial of the runner's own that was due had
+/// ended. Approved as the one above.
+const BEFORE_EVERY_CHECK: &str = "before every check of the runner had run";
+
+/// How a line of `early-exit` ends. Each form names its ending where it is
+/// raised, in `judge`: with a step to speak of, or without one.
+const REMOVE_OR_THROW: &str = "Remove the exit call, or let the step throw.";
+const REMOVE: &str = "Remove the exit call.";
+
+fn early_exit(what: String, ending: &str) -> Verdict {
     // The sibling's words for one scenario, byte for byte.
     red(
         RefusalName::EarlyExit,
-        format!(
-            "the process ended early, with code 0, {what}. The run is red. Remove the exit call, or let the step throw."
-        ),
+        format!("the process ended early, with code 0, {what}. The run is red. {ending}"),
     )
 }
 
@@ -664,40 +703,62 @@ fn judge(report: &Report, ended: Ended) -> Verdict {
     // From here the copy ended with 0 and never said it would.
     match running.as_slice() {
         [] => {}
-        [one] => return early_exit(format!("while the scenario \"{one}\" was running")),
+        [one] => {
+            let what = format!("while the scenario \"{one}\" was running");
+            return early_exit(what, REMOVE_OR_THROW);
+        }
         // The plural form is this runner's own; its separators are not fixed
         // (map question 15): quoted and joined as the sibling's
         // `pending-timer` line does, in the order they started.
         several => {
             let names: Vec<String> = several.iter().map(|n| format!("\"{n}\"")).collect();
-            return early_exit(format!(
-                "while these scenarios were running: {}",
-                names.join("; ")
-            ));
+            let what = format!("while these scenarios were running: {}", names.join("; "));
+            return early_exit(what, REMOVE_OR_THROW);
         }
     }
     // Map question 16, the narrowest reading: the one that failed last.
     if let Some(failed) = &report.failed_last {
-        return early_exit(format!("after the scenario \"{failed}\" had failed"));
+        let what = format!("after the scenario \"{failed}\" had failed");
+        return early_exit(what, REMOVE_OR_THROW);
     }
-    // NOT SETTLED BY THE CONTRACT, for the owner (hand-over of unit EF): no
-    // scenario was running and none had failed, but the run was not over: some
-    // scenarios had not run, or a refusal was on record, or a check trial had
-    // failed, or the copy was about to end red when something else ended it. Such a
-    // run is not green (D20: a half-finished run reported as a success is what
-    // it forbids). Row 24 of part A2 gives this end the NAME `early-exit`;
-    // the approved words of `early-exit` have no form for it, so the line is
-    // `copy-stopped`, whose every word is true here. For the owner.
-    if !every_scenario_ended || report.refused || report.failed_check || report.finished.is_some() {
+    // No scenario was running and none had failed, and the run was not over.
+    // Something else had made it red already (a refusal on record, a check
+    // trial that failed, a copy that was about to end with another code): the
+    // line is `copy-stopped`, whose every word is true there (D20: a
+    // half-finished run reported as a success is what it forbids).
+    if report.refused || report.failed_check || report.finished.is_some() {
         return stopped("ended with code 0", "");
     }
-    // Every scenario ended and passed (D103): green and no line, unless a
-    // manifest was asked for and is not placed (D134; map question 19: that
-    // line alone). An exit that leaves out the runner's own check trials
-    // stays green too: map question 18, the narrowest reading, not a ruling.
+    if !every_scenario_ended {
+        return match report.to_run {
+            // Between two scenarios: some had not run. Row 24 of part A2
+            // gives this end the name `early-exit`; the clause and its ending
+            // were approved by the owner on 2026-12-25 (unit X).
+            Some(_) => early_exit(BEFORE_EVERY_SCENARIO.to_string(), REMOVE),
+            // DECIDED BY THE BUILDER OF UNIT X, for review: a copy that ended
+            // before it wrote its plan (`main`, a definer or the check of a
+            // need ended it). Whether any scenario was to run is not known (a
+            // `--list` run has none), so no clause of `early-exit` can be
+            // vouched for and the line stays `copy-stopped`.
+            None => stopped("ended with code 0", ""),
+        };
+    }
+    // Every scenario ended and passed (D103). Where a manifest was asked for
+    // and is not placed, the run is red with that line alone (D134; map
+    // question 19), whatever check was still due.
     if report.owed.is_some() || report.withheld.is_some() {
         return unplaced(report);
     }
+    // The amendment of D103 (the owner, 2026-12-24, on a condition; unit X):
+    // a clean run is one in which every scenario passed AND every check
+    // trial that the selection lets run has ended. A check that had not run
+    // can be the one that would have failed, so an exit that leaves it out
+    // is no green run. The owner approved the clause and its short ending on
+    // 2026-12-25.
+    if report.checks_ended < report.checks {
+        return early_exit(BEFORE_EVERY_CHECK.to_string(), REMOVE);
+    }
+    // Green, and no line about the exit.
     Verdict {
         code: 0,
         line: None,

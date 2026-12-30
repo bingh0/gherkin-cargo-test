@@ -26,6 +26,10 @@ enum How {
     /// The exit comes from a thread while the last check trial runs: tried
     /// until it came before the copy's own end.
     AfterTheLast,
+    /// The exit comes from a thread while the harness is held at the outcome
+    /// of the last scenario, which is the last trial: every scenario has
+    /// passed and every check of the runner's own has ended.
+    AfterEveryTrial,
     /// The copy is held in a scenario and stopped from outside.
     Held,
     CannotStart,
@@ -87,6 +91,10 @@ impl W {
             How::AfterTheLast => {
                 let older = self.earlier.clone();
                 until_the_exit_came_first(self.project(), self.mode(), older.as_deref())
+            }
+            How::AfterEveryTrial => {
+                let p = self.project();
+                until_the_exit_came_after(p, SAVED, || p.command(self.mode(), &IN_ORDER))
             }
             How::Held => {
                 let (child, _) = self.held.take().expect("a held run");
@@ -297,16 +305,22 @@ pub fn early_steps(reg: &mut StepRegistry<W>) {
     reg.define_exact(
         "after the last scenario has passed, something ends the process with the success code 0",
         |ctx, _, _| {
+            // After the amendment of D103 (unit X) a check of the runner's
+            // own that has not ended is no part of a clean run, so the exit
+            // comes after the last trial of all: the last scenario.
             ctx.world
-                .suite(&[("one", "nothing"), (SHOWN, "nothing"), (SAVED, "later 0")]);
-            ctx.world.project().add_a_long_last_check();
-            ctx.world.how = How::AfterTheLast;
+                .suite(&[("one", "nothing"), (SHOWN, "nothing"), (SAVED, "stall 0")]);
+            ctx.world.how = How::AfterEveryTrial;
         },
     );
     reg.define_exact(
         "the reader of the verdict sees no line about the exit",
         |ctx, _, _| {
             assert_eq!(ctx.world.ran().said(), Vec::<&str>::new());
+            // The exit was not the copy's own: the harness never came to the
+            // end of its output.
+            let stdout = &ctx.world.ran().stdout;
+            assert!(!stdout.contains("test result: "), "{stdout}");
         },
     );
     reg.define_exact(
