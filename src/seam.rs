@@ -1,19 +1,19 @@
 //! The two functions that run scenarios with nothing supervising, for this
 //! crate's own proofs. They are in the build only with the feature of
-//! Cargo.toml that names them (a DRAFT name for the owner), hidden from the
-//! docs, and each call says what it is. Ruled by the owner on 2026-12-29: a
-//! project that uses them does so on purpose.
+//! Cargo.toml that names them, hidden from the docs, and each call says what it
+//! is. Ruled by the owner on 2026-12-29: a project that uses them does so on
+//! purpose.
 
 use libtest_mimic::{Arguments, Trial};
 
 use crate::report::RunReport;
 use crate::{refusal, Features, Watch};
 
-/// The text of the panic at a manifest request. A DRAFT for the owner. It has
-/// no name in brackets: no user is meant to read it.
+/// The text of the panic at a manifest request. It has no name in brackets: no
+/// user is meant to read it.
 const ONLY_RUN_PLACES: &str = "only run() places a manifest";
 
-/// The line of each call. A DRAFT for the owner. It is written to the standard
+/// The line of each call. It is written to the standard
 /// error itself, which the harness of a `#[test]` does not capture; a line
 /// that cannot be written is dropped.
 fn say_unsupervised(function: &str) {

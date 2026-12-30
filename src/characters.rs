@@ -360,9 +360,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<&str, BadUtf8> {
     }
 }
 
-/// The sentence of the `not-utf8` refusal. PROPOSED NAME, NOT YET APPROVED BY
-/// THE OWNER (map question 7): built under the name the JavaScript runner
-/// builds, with its words.
+/// The sentence of the `not-utf8` refusal: the name and the words of the
+/// JavaScript runner.
 pub(crate) fn not_utf8_message(bad: &BadUtf8) -> String {
     format!(
         "the file holds a sequence of bytes that is not valid UTF-8, beginning with the byte \

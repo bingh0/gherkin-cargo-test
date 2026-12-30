@@ -126,7 +126,7 @@ fn an_exit_with_0_after_the_last_scenario() {
     );
 
     // Every scenario passed and no manifest asked for, and the exit left out
-    // a check trial of the runner's own: red (the amendment of D103).
+    // a check trial of the runner's own: red (D176).
     let p = Project::new(&[("shown", "nothing"), ("saved", "later 0")]).with_a_long_last_check();
     // Come after the long check, the exit is green (D103): such a try, in
     // which the next trial had started, shows that case and is taken again.
@@ -227,7 +227,7 @@ fn an_exit_with_0_before_the_copy_knew_its_trials() {
     assert_eq!(p.read(MANIFEST), OLDER);
 }
 
-/// The amendment of D103: a clean run is one in which every scenario passed
+/// D176: a clean run is one in which every scenario passed
 /// and every check trial of the runner's own that the selection lets run has
 /// ended. An exit with 0 before that is red; one after it stays green (D103).
 fn an_exit_with_0_before_the_runners_checks_ran() {
@@ -811,8 +811,8 @@ fn a_failed_check_then_an_exit_with_0() {
 }
 
 /// A folder with no feature file is on record: its check failed, not yet run or
-/// left out, an exit with 0 is never followed by a green run (D17, D134, the
-/// amendment of D103). The line names the check where it has failed, and is
+/// left out, an exit with 0 is never followed by a green run (D17, D134,
+/// D176). The line names the check where it has failed, and is
 /// that of a run that was red already where it has not.
 #[cfg(target_os = "linux")]
 fn a_folder_fault_then_an_exit_with_0() {
@@ -1342,26 +1342,38 @@ fn a_report_lost_while_the_copy_is_ending_leaves_the_run_red() {
     }
 }
 
-/// README, "Known limits": the line of a `@todo` scenario is printed inside
-/// its trial, so a standard error that cannot be written fails the scenario.
-/// This case passes while the limit exists.
+/// The line of a `@todo` scenario that fails as declared is printed inside its
+/// trial and written as every other line of the runner is: a standard error
+/// that cannot be written loses it, and the scenario counts as it did. The
+/// code a run ends with does not depend on whether the line can be written.
 #[cfg(target_os = "linux")]
-fn a_todo_line_that_cannot_be_written_fails_its_scenario() {
+fn a_todo_line_that_cannot_be_written_changes_nothing() {
     let p = Project::new(&[("one", "nothing")]);
     p.write(
         "features/owed.feature",
         "Feature: Owed\n\n  @todo\n  Scenario: owed\n    Given it does \"fail\"\n",
     );
-    p.run("plain", &[]).is(0, &[]);
-    let mut cmd = p.command("plain", &[]);
+    let written = p.run("manifest", &[]);
+    written.is(0, &[]);
+    let line = "@todo \"Owed :: owed\" fails as declared — gating nothing until it passes: ";
+    let failure = "step `Given it does \"fail\"` (feature line 5) failed: it fails";
+    let lines: Vec<&str> = written
+        .stderr
+        .split_inclusive('\n')
+        .filter(|l| l.contains("fails as declared"))
+        .collect();
+    assert_eq!(lines, [format!("{line}{failure}\n")], "{}", written.stderr);
+    let manifest = p.read(MANIFEST);
+    assert!(
+        manifest.contains(r#""title":"owed","status":"todo""#),
+        "{manifest}"
+    );
+    p.write(MANIFEST, OLDER);
+    let mut cmd = p.command("manifest", &[]);
     cmd.stderr(full_device());
     let ran = Ran::of(cmd.output().expect("start a run"));
-    assert_eq!(ran.code, Some(101), "{}", ran.stdout);
-    assert!(
-        ran.stdout.contains("failed printing to stderr"),
-        "{}",
-        ran.stdout
-    );
+    assert_eq!(ran.code, Some(0), "{}", ran.stdout);
+    assert_eq!(p.read(MANIFEST), manifest);
 }
 
 /// The copy cannot write the manifest whole (the same limit on a file's size):
@@ -2765,6 +2777,16 @@ fn an_exit_with_0_in_a_run_with_nothing_to_run_is_red() {
                 ran.stderr
             );
         }
+        // The check of the runner's own ran and passed, and no scenario was
+        // to run: the exit after it, before the runner said so, is red.
+        let ran = blocked_at(&p, p.command(mode, &["step definitions"]), 65536 - 100);
+        let check = "counter :: step definitions are complete and unambiguous";
+        assert!(
+            ran.stdout.contains(check) && ran.stdout.contains("... ok"),
+            "{mode}: {}",
+            ran.stdout
+        );
+        ran.is(101, &[&ended]);
         // Where a check of the runner's own was due, that is said (unit X).
         let ran = blocked_at_once(&p, p.command(mode, &["definitions"]));
         ran.is(101, &[&early_short(BEFORE_EVERY_CHECK)]);
@@ -3785,8 +3807,8 @@ fn main() {
             a_report_lost_while_the_copy_is_ending_leaves_the_run_red,
         ),
         (
-            "a todo line that cannot be written fails its scenario",
-            a_todo_line_that_cannot_be_written_fails_its_scenario,
+            "a todo line that cannot be written changes nothing",
+            a_todo_line_that_cannot_be_written_changes_nothing,
         ),
         (
             "a manifest that cannot be written whole",

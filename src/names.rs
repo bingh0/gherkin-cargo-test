@@ -11,8 +11,7 @@
 //! Only SCENARIOS count for `duplicate-test-name` (D145 says "two scenarios").
 //! The runner's own check trials (`<file stem> :: parses` and the like) share
 //! the namespace of scenario names and are not compared: see
-//! `tests/features-0.13.rs`, which shows what a scenario named like one does,
-//! and the hand-over's questions for the owner.
+//! `tests/features-0.13.rs`, which shows what a scenario named like one does.
 //!
 //! The words are the JavaScript runner's, byte for byte, including its
 //! addition to the approved template of A2 row 34 (the other scenario's title).
@@ -163,8 +162,7 @@ fn duplicate_feature_name_message(name: &str, other: &str) -> String {
 }
 
 /// gnt's BUILT text for `duplicate-test-name`: A2 row 34 plus the other
-/// scenario's title (decided by gnt's unit 6; copied here, and listed as a
-/// question for the owner in the hand-over).
+/// scenario's title (decided by gnt's unit 6; copied here).
 fn duplicate_test_name_message(
     title: &str,
     test_name: &str,

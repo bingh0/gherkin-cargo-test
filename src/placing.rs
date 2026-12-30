@@ -1,4 +1,4 @@
-//! Placing a run manifest (D21, D62, D132): the pending file, its first line
+//! Placing a run manifest (D21, D62, D172): the pending file, its first line
 //! (part A5 of the names proposal), and the move into the real place.
 //!
 //! The sequence is the JavaScript runner's, split between two processes as it
@@ -83,9 +83,9 @@ const LEFTOVER_AGE: Duration = Duration::from_secs(60);
 
 /// Whether a file is old enough to be cleared. The age is the distance between
 /// its modified time and now, either way (as `supervise::waiting` measures
-/// freshness): a file dated far ahead of the clock does not stay young for
-/// good. With no modified time from the system the file is cleared, as in the
-/// candidate: decided by the task of the re-spin.
+/// freshness): a file dated far ahead of this machine's clock (D188) does not
+/// stay young for good. With no modified time from the system the file is
+/// cleared, as in the candidate: decided by the task of the re-spin.
 fn old_enough(meta: &fs::Metadata) -> bool {
     meta.modified().map_or(true, |at| {
         at.elapsed().unwrap_or_else(|ahead| ahead.duration()) > LEFTOVER_AGE
@@ -208,11 +208,11 @@ fn remove_leftover(path: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
-/// Clear the transient files an earlier run of this manifest left (D132): a
-/// name that is the pending file's name, a dot and a run id, holding a regular
-/// file that is old (`old_enough`) and whose bytes are empty or begin as the
-/// runner's transient files begin (the sibling's rule: name and first bytes
-/// together, so that a file cut short while it was written is still
+/// Clear the transient files an earlier run of this manifest left (D172, which
+/// amends D132): a name that is the pending file's name, a dot and a run id,
+/// holding a regular file that is old (`old_enough`) and whose bytes are empty
+/// or begin as the runner's transient files begin (the sibling's rule: name and
+/// first bytes together, so that a file cut short while it was written is still
 /// recognised). Every other file, the
 /// pending file included, is left as it is. So is a leftover that is in use
 /// (`in_use`): it is a live run's, or another run is clearing it at this
@@ -261,7 +261,8 @@ fn clear_leftovers(real: &Path) -> Result<(), Fault> {
 
 /// Whether an answer of the file system says that another process has the file
 /// in use, or is removing or replacing it at this instant. Only Windows gives
-/// such an answer: elsewhere an "access denied" is a true fault (D171).
+/// such an answer: elsewhere an "access denied" is a true fault (D173,
+/// which amends D171).
 fn in_use(e: &std::io::Error) -> bool {
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
     const IN_USE: [i32; 3] = [5, 32, 33];
@@ -272,7 +273,8 @@ fn in_use(e: &std::io::Error) -> bool {
     cfg!(windows) && e.raw_os_error().is_some_and(|c| IN_USE.contains(&c))
 }
 
-/// How long a call that finds its file in use is tried again (D171).
+/// How long a call that finds its file in use is tried again (D173, which
+/// amends D171).
 const IN_USE_BOUND: Duration = Duration::from_secs(2);
 
 /// One call on a file that another run of the same manifest may have in use:
@@ -297,7 +299,7 @@ fn when_free<T>(mut call: impl FnMut() -> std::io::Result<T>) -> std::io::Result
 }
 
 /// The one rename of a whole file onto its final name. Windows refuses it
-/// while another process has either file in use (D171).
+/// while another process has either file in use (D173, which amends D171).
 fn rename_whole(from: &Path, to: &Path) -> std::io::Result<()> {
     when_free(|| fs::rename(from, to))
 }

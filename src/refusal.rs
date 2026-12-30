@@ -50,22 +50,19 @@ pub(crate) enum RefusalName {
     ForeignPendingFile,
     CopyStartFailed,
     CopyStopped,
-    // The two lines of the supervisor that had no name (the owner's accepted
-    // drafts of 2026-12-29).
+    // The two lines of the supervisor that had no name.
     CopyEndUnknown,
     CopyReportFailed,
-    // The failing test of a scenario this host cannot run that a flag started
-    // (the same ruling); this runner's own.
+    // The failing test of a scenario this host cannot run that a flag started;
+    // this runner's own.
     UnmetScenario,
     // Faults the docket implies (A2 rows 32, 34).
     InvalidNeedName,
     DuplicateTestName,
-    // PROPOSED NAME, NOT YET APPROVED BY THE OWNER (map question 7): gnt's
-    // build added it and marks it so; it is not a row of part A2.
+    // Added by gnt's build; it is not a row of part A2.
     NotUtf8,
-    // PROPOSED FOR THIS RUNNER, NOT YET APPROVED BY THE OWNER (map question
-    // 11): the sibling's name and words (its D166), which the proposal gives
-    // to the sibling only. A placing that fails has no trial left to fail in.
+    // The sibling's name and words (its D166). A placing that fails has no
+    // trial left to fail in.
     ManifestPlacingFailed,
     // Admitted by the owner on 2026-12-29 (unit O): a second call of `run()`
     // in one process. No row of part A2; this runner's own.
@@ -290,11 +287,12 @@ pub(crate) fn print_unshown() {
 
 /// THE write of a line of the runner to the standard error, whole, as given.
 /// Every line said on a road of `run()` comes through here, in the first
-/// process, in the supervising part and in the copy outside the trials. It
-/// never unwinds: a line that cannot be written is lost, and the run ends with
-/// the code it had. `eprintln!` would panic out of `run()`, and a `main` that
-/// catches that could end green. `no_line_of_the_runner_unwinds` holds the few
-/// places that may use the macro.
+/// process, in the supervising part and in the copy outside the trials, and
+/// the line of a `@todo` scenario from inside its trial. It never unwinds: a
+/// line that cannot be written is lost, and the run ends with the code it had.
+/// `eprintln!` would panic out of `run()`, and a `main` that catches that
+/// could end green. `no_line_of_the_runner_unwinds` holds the few places that
+/// may use the macro.
 pub(crate) fn say_line(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }

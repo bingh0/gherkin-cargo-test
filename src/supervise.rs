@@ -85,8 +85,7 @@ use crate::placing::{self, Fault};
 use crate::refusal::{self, Place, RefusalName};
 
 /// The variable that names the run's file to the copy: `<depth>:<path>`. Every
-/// process a step starts inherits it, so a user can meet it. NOT YET APPROVED
-/// BY THE OWNER (D116): listed in the hand-over of unit EF.
+/// process a step starts inherits it, so a user can meet it.
 pub(crate) const RUN_VAR: &str = "GCT_SUPERVISED_RUN";
 
 /// How many supervised runs may be nested, each started by the one before. A
@@ -145,8 +144,7 @@ pub(crate) struct FirstRun(());
 /// here, red: none of the user's code runs in that `run()`, and a `main` that
 /// caught the panic would end green with no scenario run. In the copy the
 /// unwinding goes on, and the first process judges how the copy ends. The panic
-/// itself was printed by the hook. Decided at the gate on 2026-12-30, under the
-/// rule of the release candidate; not the owner's words.
+/// itself was printed by the hook.
 impl Drop for FirstRun {
     fn drop(&mut self) {
         // Not yet asked whether this is the copy: the only step before that
@@ -370,7 +368,6 @@ impl Copy {
         if differ.is_empty() {
             return true;
         }
-        // The words of this cause are a DRAFT for the owner.
         say_start_failed(&format!(
             "it was about to run something else than the first process. Not the same: {}. The code before run() runs in both processes. Let main take every path it uses from env!(\"CARGO_MANIFEST_DIR\") or from another fixed path, and none from the working folder, and write no feature file whose text changes from one start to the next. If a feature file was saved while the run started, run again",
             differ.join("; ")
@@ -437,13 +434,13 @@ impl Copy {
         // What the file holds is no account of the run now: emptied, it is
         // judged as a copy that reported nothing, which is red and places no
         // manifest, however this process comes to end. Another thread may be
-        // ending it with 0 already, so this comes first. Builder's choice, for
-        // review. A file that cannot be emptied stays as it was cut.
+        // ending it with 0 already, so this comes first. A
+        // file that cannot be emptied stays as it was cut.
         let _ = self.file.set_len(0);
         // A thread that is held for good may hold the lock of standard error,
         // which the line below waits for, or be waited for by a destructor
         // that the exit runs: neither would end. Only an abort ends the
-        // process then. Builder's choice, for review.
+        // process then.
         let _ = std::thread::Builder::new().spawn(|| {
             std::thread::sleep(LAST_BOUND);
             std::process::abort();
@@ -484,8 +481,7 @@ impl Copy {
     }
 
     /// A check of the runner's own has ended, however it ended: a run in
-    /// which one that was due has not ended is not over (the amendment of
-    /// D103).
+    /// which one that was due has not ended is not over (D176).
     pub(crate) fn check_ended(&self) {
         self.tell(b"check-ended\n");
     }
@@ -527,8 +523,7 @@ const LAST_BOUND: Duration = Duration::from_secs(5);
 /// The thread of the copy that found that the run's file cannot be written.
 static LOST: Mutex<Option<ThreadId>> = Mutex::new(None);
 
-/// The words of `copy-report-failed` (the owner's accepted draft of
-/// 2026-12-29, open until the final): here and nowhere else.
+/// The words of `copy-report-failed`: here and nowhere else.
 fn report_failed(reason: &str) -> String {
     format!(
         "the supervised copy cannot write its report to the run's file in the system's temporary folder: {}. The run is red: what is not reported cannot be judged. Make sure that this process can write there (a full disk or a limit on file size prevents it), and run again.",
@@ -536,7 +531,7 @@ fn report_failed(reason: &str) -> String {
     )
 }
 
-/// The words of `copy-end-unknown`, from the same ruling.
+/// The words of `copy-end-unknown`: here and nowhere else.
 fn end_unknown(reason: &str) -> String {
     format!(
         "the supervised copy ran, but the system does not say how it ended: {}. The run is red and places no manifest. On Unix, do not start the test binary with the signal SIGCHLD ignored, and let no code in main wait for a process it did not start.",
@@ -623,9 +618,8 @@ fn withheld_line(manifest: &str) -> String {
 }
 
 /// The line for a manifest that was not written or placed (D166): the
-/// sibling's name and words. Working choice, not a ruling (map question 11):
-/// part A2 gives the name to the sibling only. `manifest` is the manifest's
-/// place, and `cwd` the folder places are seen from: the one the run built its
+/// sibling's name and words. `manifest` is the manifest's place, and `cwd` the
+/// folder places are seen from: the one the run built its
 /// trials in.
 pub(crate) fn say_fault(cwd: &Path, manifest: &str, fault: &Fault) {
     let (name, place, message) = fault_line(cwd, manifest, fault);
@@ -650,10 +644,8 @@ fn fault_line(cwd: &Path, manifest: &str, fault: &Fault) -> (RefusalName, Place,
                 first(reason)
             ),
         ),
-        // The sibling has no words of its own for this case (its removal fails
-        // as its placing does). DECIDED BY THE BUILDER OF THE RE-SPIN, for
-        // review: these words, under the name the case had; the run stays red,
-        // decided by its task and a question for the owner.
+        // The sibling's words too. D173 rules the run red, while the manifest
+        // stays in its place.
         Fault::PendingLeft(reason) => (
             RefusalName::ManifestPlacingFailed,
             format!(
@@ -979,7 +971,7 @@ fn judge(report: &Report, ended: Ended) -> Verdict {
     if report.owed.is_some() || report.withheld.is_some() {
         return unplaced(report);
     }
-    // The amendment of D103 (the owner, 2026-12-24, on a condition; unit X):
+    // D176 (the owner, 2026-12-24, on a condition; unit X):
     // a clean run is one in which every scenario passed AND every check
     // trial that the selection lets run has ended. A check that had not run
     // can be the one that would have failed, so an exit that leaves it out

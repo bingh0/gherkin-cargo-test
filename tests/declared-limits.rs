@@ -233,8 +233,31 @@ fn mending(tag: &'static str) -> Features {
         .need("net", "These scenarios need a network.", || false)
 }
 
+/// A definer whose thread holds the standard output from before the run has
+/// counted its tests, so that the harness waits at its first line and no trial
+/// starts, and ends the process with 0 after `wait`.
+fn exits_before_the_first_trial(wait: Duration) -> impl Fn(&mut StepRegistry<World>) {
+    move |reg| {
+        steps(reg);
+        let (held, holds) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _output = std::io::stdout().lock();
+            held.send(()).expect("the definer waits");
+            std::thread::sleep(wait);
+            exit(0)
+        });
+        holds.recv().expect("the output is held");
+    }
+}
+
 fn child(case: &str) -> ! {
     let features = || Features::new("features").feature("limits", steps);
+    if let Some(ms) = case.strip_prefix("exits-before-the-first-trial-") {
+        let wait = Duration::from_millis(ms.parse().expect("milliseconds"));
+        Features::new("features")
+            .feature("limits", exits_before_the_first_trial(wait))
+            .run()
+    }
     match case {
         "run" => features().run(),
         // A hook of the project's own that only prints a mark.
@@ -271,6 +294,18 @@ fn child(case: &str) -> ! {
             })
             .manifest(MANIFEST)
             .run(),
+        "manifest-unmet" => features()
+            .need("box", "These scenarios need a box.", || false)
+            .manifest(MANIFEST)
+            .run(),
+        // `main` catches what leaves `run()` and goes on.
+        "main-goes-on" => {
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                features().run();
+            }));
+            eprintln!("main went on: caught={}", caught.is_err());
+            exit(0)
+        }
         "held" => features().wip_scenarios("limits", ["held one"]).run(),
         "run-with" => {
             let report = features().__unsupervised_run_with(&Arguments::from_args());
@@ -482,6 +517,11 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
             cmd.env_remove(k.as_ref());
         }
     }
+    // A standard output that takes nothing: the harness panics at its first line.
+    #[cfg(target_os = "linux")]
+    if mode == "main-goes-on" {
+        cmd.stdout(fs::File::create("/dev/full").expect("open the full device"));
+    }
     let out = cmd
         .args(["--test-threads", "1"])
         .args(args)
@@ -501,6 +541,15 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
 
 fn scenario(title: &str, step: &str) -> String {
     format!("  Scenario: {title}\n    Then {step}\n")
+}
+
+/// The README holds these words, however its lines are broken.
+#[track_caller]
+fn the_readme_says(words: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
+    let text = fs::read_to_string(path).expect("the README");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains(words), "the README does not say: {words}");
 }
 
 // --- The cases -----------------------------------------------------------------
@@ -1015,6 +1064,75 @@ fn one_message_for_every_filter_that_reached_only_parked_scenarios() {
     );
 }
 
+/// README, "What the JavaScript runner has alone": an exit with 0 before the
+/// first scenario of a selection is `early-exit` where a scenario was to run,
+/// though the selection left every check out, and `copy-stopped` where neither
+/// a scenario nor a check was to run.
+fn an_exit_before_the_first_selected_scenario_is_an_early_exit() {
+    let one = scenario("one", NOTHING);
+    let cut = |filter: &str, words: &str| {
+        // An exit before the tests are counted is another end. On a loaded
+        // machine the count can come late: then the thread waits longer.
+        let mut seen = String::new();
+        for wait in [200, 2_000, 10_000] {
+            let mode = format!("exits-before-the-first-trial-{wait}");
+            let ran = run("cut", &mode, &one, &[filter]);
+            ran.ends(101);
+            assert!(!ran.all().contains("running 1 test"), "{}", ran.all());
+            seen = ran.all();
+            if seen.contains(words) {
+                return;
+            }
+        }
+        panic!("no run said {words}:\n{seen}");
+    };
+    cut("one", "before every scenario had run");
+    // Both ends have this one line, before the count and after it.
+    cut("no such scenario", "error[copy-stopped]");
+    the_readme_says(
+        "`copy-stopped` where no scenario was to run and no check of the runner's own was left to \
+         run (else `early-exit`)",
+    );
+}
+
+/// README, "A supervised run": any panic that leaves `run()` in the copy, not
+/// a definer's alone, lets `main` go on where `main` catches it. Here it is the
+/// harness's, which cannot write its first line.
+#[cfg(target_os = "linux")]
+fn main_goes_on_after_a_panic_of_the_harness_and_the_run_is_red() {
+    let ran = run("full", "main-goes-on", &scenario("one", NOTHING), &[]);
+    ran.ends(101);
+    assert!(
+        ran.stderr.contains("main went on: caught=true"),
+        "{}",
+        ran.stderr
+    );
+    the_readme_says(
+        "(a panic that leaves `run()` in the second process, such as a definer's own, and that \
+         `main` catches is the one exception, and the run is red)",
+    );
+}
+
+/// README, "Known limits", Refusals: a refusal withholds the manifest, but not
+/// `unmet-scenario` beside a `failed` row.
+fn an_unmet_scenario_made_to_run_does_not_withhold_the_manifest() {
+    let both = format!("  @needs:box\n{}", scenario("unmet", NOTHING)) + &scenario("fails", FAILS);
+    let ran = run("unmet-row", "manifest-unmet", &both, &["--include-ignored"]);
+    ran.ends(101);
+    assert!(ran.all().contains("error[unmet-scenario]"), "{}", ran.all());
+    let manifest = fs::read_to_string(ran.dir.join(MANIFEST)).expect("a manifest");
+    for status in ["unmet", "failed"] {
+        assert!(
+            manifest.contains(&format!(r#""status":"{status}""#)),
+            "{manifest}"
+        );
+    }
+    the_readme_says(
+        "any refusal of the process but the two named under [When the manifest is \
+         placed](#when-the-manifest-is-placed-and-when-it-is-withheld) withholds it",
+    );
+}
+
 fn main() {
     if let Ok(case) = std::env::var(CHILD_VAR) {
         child(&case);
@@ -1126,7 +1244,21 @@ fn main() {
             "one message for every filter that reached only parked scenarios",
             one_message_for_every_filter_that_reached_only_parked_scenarios,
         ),
+        (
+            "an exit before the first selected scenario is an early exit",
+            an_exit_before_the_first_selected_scenario_is_an_early_exit,
+        ),
+        (
+            "an unmet scenario made to run does not withhold the manifest",
+            an_unmet_scenario_made_to_run_does_not_withhold_the_manifest,
+        ),
     ];
+    // The device that is always full is Linux's.
+    #[cfg(target_os = "linux")]
+    cases.push((
+        "main goes on after a panic of the harness and the run is red",
+        main_goes_on_after_a_panic_of_the_harness_and_the_run_is_red,
+    ));
     // A link that leads nowhere is made here on Unix only.
     #[cfg(unix)]
     cases.push((

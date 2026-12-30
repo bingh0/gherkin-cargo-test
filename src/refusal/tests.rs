@@ -632,12 +632,7 @@ fn a_body_beginning_with_not_a_word_boundary_after_a_flag_group_says_so() {
 /// no part of a run.
 #[test]
 fn no_line_of_the_runner_unwinds() {
-    const LEFT: [(&str, &str); 3] = [
-        // Printed inside a trial: a panic there fails the trial, which is red.
-        (
-            "lib.rs",
-            r#"eprintln!("@todo \"{trial_title}\" fails as declared — gating nothing until it passes: {first}");"#,
-        ),
+    const LEFT: [(&str, &str); 2] = [
         // In a unit test of `lib.rs`.
         ("lib.rs", "std::io::stderr(),"),
         // `say_line`, which drops the error.

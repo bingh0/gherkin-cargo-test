@@ -66,7 +66,7 @@ fn the_verdict_of_every_way_a_copy_can_end() {
         ("clean, then code 0", two.into(), code(0), 0, String::new(), false),
         ("clean, then code 0, manifest owed", owing.clone(), code(0), 101, UNPLACED.into(), false),
         ("clean, then code 0, manifest pending", format!("{owing}{written}"), code(0), 101, UNPLACED.into(), false),
-        // The amendment of D103: every check that was due has ended too.
+        // D176: every check that was due has ended too.
         ("clean, every check due ended", format!("{checked}check-ended\n"), code(0), 0, String::new(), false),
         ("clean, no check was due", format!("{two}checks 0\n"), code(0), 0, String::new(), false),
         ("clean, a check due had not run", checked.clone(), code(0), 101, before_checks.clone(), false),

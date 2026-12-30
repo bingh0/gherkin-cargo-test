@@ -59,22 +59,22 @@
 //!   Comments (# ...) and the Feature narrative are ignored.
 //!
 //! DELIBERATELY NOT SUPPORTED. Structural misuse is REJECTED LOUDLY — each
-//! returns a GherkinSyntaxError with file:line, so a feature file can't pass
-//! *vacuously* by being silently mis-parsed:
+//! returns a GherkinSyntaxError with file:line:
 //!   - doc strings (""" or ```)            - the Rule: keyword (Gherkin 6)
 //!   - multiple Examples per Outline       - a step after its Examples table
 //!   - a Scenario/Outline with no steps    - a table row with no preceding step
 //!   - ragged table rows                   - a table row missing its closing |
 //!   - a Feature with no scenarios (a header + narrative registers nothing and
 //!     would read as a passing file)
-//!   - tags anywhere but immediately before Feature:/Scenario:/Scenario Outline:
+//!   - tags before a Background:, an Examples:, a step or a table row, or at the
+//!     end of the file
 //!
 //! Two non-features are NOT special-cased, by design (no dedicated error):
 //!   - Cucumber Expressions ({int}, …): step text is matched by regex via
 //!     StepRegistry — write a regex; there is no {int} expansion.
-//!   - i18n: English keywords only. A non-English keyword line is treated as
-//!     narrative and ignored; if that leaves a scenario empty the no-steps guard
-//!     fires, so it still can't pass vacuously.
+//!   - i18n: English keywords only. A line that begins with a non-English or
+//!     wrong-case keyword is treated as narrative and dropped with no error;
+//!     only a scenario left with no step is refused.
 //!
 //! If you need the real thing, reach for the `gherkin` crate or cucumber-rs.
 //! See README.md for the full grammar and rationale.
@@ -92,13 +92,14 @@
 //! the code before `run()` in `main` runs twice. A copy that something ends
 //! early is red (`early-exit`, `copy-stopped`). One process gives one verdict:
 //! a second call of `run()` is refused (`second-run`). A refusal that 0.13.0 adds
-//! prints `<place>: error[<name>]: <message>` and the name does not change: a
-//! pattern given to `define` that is not written in the whole-sentence form
-//! (`^...$`), a feature file that holds a character a reader cannot see or
-//! bytes that are not UTF-8, two feature files with one feature name, two
-//! scenarios with one test name, and the faults of a host need. Refusals
-//! older than 0.13.0 keep their words and have no name. So does one that
-//! 0.13.0 adds: a word on a tag line that is not a tag is a plain parse
+//! prints `error[<name>]: <message>`, after its place where it has one, and the
+//! name does not change: a pattern given to `define` that is not written in the
+//! whole-sentence form (`^...$`), a feature file that holds a character a
+//! reader cannot see or bytes that are not UTF-8, two feature files with one
+//! feature name, two scenarios with one test name, and the faults of a host
+//! need. Refusals older than 0.13.0 have no name and keep their words, but for
+//! the end of one filter line. One that 0.13.0 adds has no name either: a word
+//! on a tag line that is not a tag is a plain parse
 //! error. The README lists every name, and every known limit.
 //!
 //! Two boring dependencies — `regex` (step matching) and `libtest-mimic`
@@ -235,7 +236,7 @@ pub struct NarrativeLine {
 
 /// One tag as written in the source, with the line it stands on: a tag above
 /// `Feature:`, `Scenario:` or `Scenario Outline:`. A `Scenario`'s own `tags`
-/// carry no line, and the refusal of a need tag names the tag's (D119).
+/// carry no line, and the refusal of a need tag names the tag's.
 /// Mirrors the node sibling's `ParsedFeature.tagLines`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagLine {
@@ -567,10 +568,9 @@ fn split_row(
     Ok(cells)
 }
 
-/// The text of a feature file's bytes, or the refusal `not-utf8` (D149;
-/// PROPOSED NAME, NOT YET APPROVED BY THE OWNER): the error's text is
-/// `file:line: error[not-utf8]: ...`, the line that of the first bad byte
-/// (line feed bytes counted), its `rule` is "not-utf8" and `filename` is
+/// The text of a feature file's bytes, or the refusal `not-utf8`: the error's
+/// text is `file:line: error[not-utf8]: ...`, the line that of the first bad
+/// byte (line feed bytes counted), its `rule` is "not-utf8" and `filename` is
 /// printed as given. No bad byte is ever read as a replacement character.
 /// `parse_feature` and `lint_feature` take text and cannot meet such a file;
 /// this is how a caller that reads files gets the same refusal as the runner.
@@ -585,9 +585,8 @@ pub fn decode_feature<'a>(bytes: &'a [u8], filename: &str) -> Result<&'a str, Gh
 }
 
 /// The refusal of a word with no `@` on a tag line, after its place (A-22).
-/// One text with the JavaScript runner, the sibling's draft until its final
-/// (on 2026-12-30 the sibling's build did not have it yet). It has no name of
-/// its own: a plain parse error.
+/// One text with the JavaScript runner (on 2026-12-30 the sibling's build did
+/// not have it yet). It has no name of its own: a plain parse error.
 fn not_a_tag(word: &str) -> String {
     format!(
         "the word {word} on this tag line is not a tag — a line that begins with @ holds only tags, each with its own @; begin a line of prose with another word"
@@ -596,7 +595,7 @@ fn not_a_tag(word: &str) -> String {
 
 /// Parse raw .feature file contents. `filename` is used only to prefix errors.
 ///
-/// The text is scanned first (D16): the first character from the fixed list
+/// The text is scanned first: the first character from the fixed list
 /// of 236 refused numbers (invisible, direction-changing, look-alike spaces,
 /// terminal control codes, a carriage return not followed by a line feed, a
 /// byte-order mark after the first character) is an error with the rule
@@ -611,7 +610,7 @@ fn not_a_tag(word: &str) -> String {
 ///
 /// A word of a tag line that is nearly a need tag (`@need:x`, `@needs`,
 /// `@needs:Upper`, a word with no `@` beside a need tag) is an error with the
-/// rule `near-miss-need-tag`, framed the same way (D141, D144).
+/// rule `near-miss-need-tag`, framed the same way.
 pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, GherkinSyntaxError> {
     // D15, D16, D65, D150: before anything is read, so nothing from a file
     // that holds a refused character is ever used. After this scan the only
@@ -1672,10 +1671,10 @@ impl<W> StepRegistry<W> {
     /// `args` (as strings — parse them in the step). An invalid pattern is a
     /// configuration error and panics loudly.
     ///
-    /// The pattern must be written in the whole-sentence form (0.13.0, D4,
-    /// D5): it starts with `^`, ends with `$`, keeps every `|` inside a group,
-    /// and has no multi-line flag (`(?m)`, `(?m:...)`). A flag marker goes
-    /// after the `^`: `^(?i)the counter is (\d+)$` (D6). Any other pattern is
+    /// The pattern must be written in the whole-sentence form (0.13.0): it
+    /// starts with `^`, ends with `$`, keeps every `|` inside a group, and has
+    /// no multi-line flag (`(?m)`, `(?m:...)`). A flag marker goes after the
+    /// `^`: `^(?i)the counter is (\d+)$`. Any other pattern is
     /// refused here, binds nothing, and panics with
     /// `<file>:<line>: error[whole-sentence]: ...`, naming every fault and the
     /// pattern in the accepted form. The check reads how the pattern is
@@ -2325,8 +2324,8 @@ impl Watch {
 
     /// A check trial of the runner's own: `body`, with its failure and its
     /// end reported. Every check trial is made here and nowhere else: the
-    /// supervisor counts the ends against the checks that were due (the
-    /// amendment of D103; unit X).
+    /// supervisor counts the ends against the checks that were due
+    /// (D176; unit X).
     fn check(
         &self,
         name: impl Into<String>,
@@ -2977,7 +2976,7 @@ fn feature_trials<W: Default + 'static>(
                 }
                 Err(e) if todo => {
                     let first = e.lines().next().unwrap_or("");
-                    eprintln!("@todo \"{trial_title}\" fails as declared — gating nothing until it passes: {first}");
+                    refusal::say_line(&format!("@todo \"{trial_title}\" fails as declared — gating nothing until it passes: {first}"));
                     if let Some(r) = &trial_recorder {
                         r.finish_trial(&file, &scenario_name, "todo");
                     }
@@ -3086,7 +3085,9 @@ impl Features {
     /// beside its place (`<file name>.pending`) and moved in at the end of the
     /// run, so a reader finds the whole older file or the whole new one. A full
     /// run that asked for a manifest and that something ends before it is
-    /// placed is red.
+    /// placed is red. Only a full run places it: no name filter, no `--skip`,
+    /// `--ignored`, `--list` or `--bench`. A red run places it only if a row
+    /// reads `failed`.
     ///
     /// One manifest per runner — one per feature directory. The path's
     /// directory must exist (the writer never creates directories — a write
@@ -3220,9 +3221,9 @@ impl Features {
     /// ignored under the label `[unmet]`, its manifest status is `unmet`, and
     /// the end of the run names it with the needs this host lacks. Its
     /// sentences must have step code all the same, and that step code counts
-    /// as used. A run in which every scenario is one this host cannot run, or a
-    /// name filter or `--skip` reaches only such scenarios, is red
-    /// (`all-unmet`) and places no manifest.
+    /// as used. A run in which this host can run no scenario and lacks what at
+    /// least one needs, or a name filter or `--skip` reaches only such
+    /// scenarios, is red (`all-unmet`) and places no manifest.
     ///
     /// Red as well: a tag that names a need not declared here
     /// (`undeclared-need`, in every run); a need declared here that no
@@ -3240,9 +3241,7 @@ impl Features {
     /// (`invalid-need-name`), an explanation of fewer than two words
     /// (`unexplained-need`), and a need declared a second time
     /// (`duplicate-need`): in this directory, or anywhere else in the process
-    /// from another place or with another explanation. A check that answers
-    /// otherwise than it did before in this process is a `duplicate-need` too,
-    /// said by the folder's check trial.
+    /// from another place or with another explanation.
     #[track_caller]
     pub fn need(
         mut self,
@@ -3705,8 +3704,10 @@ impl Features {
     /// `ABDD_TIME_SCALE` value nor an `ABDD_MACHINE_ENV` is in the environment
     /// (an empty or blank value counts as unset).
     ///
-    /// Otherwise the exit status is libtest's: 101 when a trial failed, 0
-    /// when none did.
+    /// Otherwise the exit status is libtest's, 101 when a trial failed and 0
+    /// when none did, except that a refusal or a fault of a file or of the
+    /// folder on record, and a manifest that cannot be placed, end the run with
+    /// 101 also where no trial failed. How an early end is judged is below.
     ///
     /// THE RUN IS SUPERVISED (0.13.0). The process cargo started runs no
     /// scenario: it starts this same binary again, with the same arguments,
@@ -3733,7 +3734,8 @@ impl Features {
     ///    (`copy-end-unknown`), and so is one that cannot write its report
     ///    (`copy-report-failed`).
     ///
-    /// A second call of `run()` comes before all of this (see below).
+    /// A second call of `run()` comes before all of this (see below), but for a
+    /// copy that cannot start and one whose end the system does not tell.
     ///
     /// Of a copy that something ended with code 0, the first that fits holds:
     ///
@@ -3913,7 +3915,7 @@ impl Features {
                 .count();
             // The runner's own check trials that this selection lets run,
             // counted as the scenarios are: a run in which one of them has
-            // not ended is not over (the amendment of D103).
+            // not ended is not over (D176).
             let checks = planned
                 .iter()
                 .filter(|p| p.role == Role::Check && will_run(&p.trial))

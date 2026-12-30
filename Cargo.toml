@@ -1,6 +1,6 @@
 [package]
 name = "gherkin-cargo-test"
-version = "0.13.0"
+version = "0.13.0-rc.1"
 edition = "2021"
 rust-version = "1.85"
 readme = "README.md"
@@ -30,8 +30,8 @@ regex = "1"
 libtest-mimic = "0.8"
 
 # For this crate's own proofs, not for a project: the two functions that run
-# scenarios with nothing supervising are in the build only with it. The name is
-# a DRAFT for the owner; it cannot change once published.
+# scenarios with nothing supervising are in the build only with it. The name
+# cannot change once published.
 [features]
 unsupervised-test-seam = []
 

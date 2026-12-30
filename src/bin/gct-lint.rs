@@ -167,7 +167,7 @@ fn main() {
             }
         };
         // A file that is not UTF-8 is refused as the runner refuses it
-        // (D149, `not-utf8`, a proposed name): the line has the shape of a
+        // (D149, `not-utf8`): the line has the shape of a
         // finding, and counts as an error. No bad byte is read as a
         // replacement character.
         let text = match decode_feature(&bytes, &file.shown) {

@@ -426,8 +426,7 @@ impl Host {
             .iter()
             .filter_map(|t| need_of_tag(t))
             .find(|n| !self.declares(n))?;
-        // The words are the owner's accepted draft of 2026-12-29, open until
-        // the final: here and nowhere else.
+        // The words of the red: here and nowhere else.
         let message = format!(
             "this scenario was not run: its tag @needs:{name} names a need that the needs of \"{}\" do not declare. Declare it, or remove the tag.",
             self.dir
@@ -495,8 +494,7 @@ impl Unmet {
             })
             .collect();
         let (quoted, sentences) = (crate::json_string(test_name), sentences.join(" "));
-        // The words of the red are the owner's accepted draft of 2026-12-29,
-        // open until the final: here and nowhere else. With several needs they
+        // The words of the red: here and nowhere else. With several needs they
         // stand as in the line of a green run, and the last sentence says "it".
         let red = format!(
             "{quoted} was not run: it needs what this host lacks, and --ignored and --include-ignored do not change that. {sentences} Run it on a host that has it, or leave the flag out."
