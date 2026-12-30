@@ -108,9 +108,22 @@ fn an_exit_with_0_after_the_last_scenario() {
     // After a failure, nothing running: red, and it names the failed one.
     let p =
         Project::new(&[("shown", "nothing"), ("saved", "later 0 fail")]).with_a_long_last_check();
-    let line = early("after the scenario \"The counter :: saved\" had failed");
+    let line = early_short("after the scenario \"The counter :: saved\" had failed");
     until_the_exit_came_first(&p, "manifest", Some(OLDER)).is(101, &[&line]);
     assert_eq!(p.read(MANIFEST), OLDER);
+
+    // Two failed scenarios: the first is named.
+    let p = Project::new(&[("shown", "fail"), ("saved", "later 0 fail")]).with_a_long_last_check();
+    let line = early_short("after the scenario \"The counter :: shown\" had failed");
+    let ran = until_the_exit_came_first(&p, "plain", None);
+    ran.is(101, &[&line]);
+    // Both had failed before the exit, or the first named is the only one.
+    assert_eq!(
+        ran.stdout.matches("... FAILED").count(),
+        2,
+        "{}",
+        ran.stdout
+    );
 
     // Every scenario passed and no manifest asked for, and the exit left out
     // a check trial of the runner's own: red (the amendment of D103).
@@ -118,7 +131,7 @@ fn an_exit_with_0_after_the_last_scenario() {
     // Come after the long check, the exit is green (D103): such a try, in
     // which the next trial had started, shows that case and is taken again.
     until_the_exit_came_before(&p, "plain", "The ledger :: parked")
-        .is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
+        .is(101, &[&early_short(BEFORE_EVERY_CHECK)]);
     // The same with a manifest asked for: red, that line alone (D134).
     until_the_exit_came_first(&p, "manifest", Some(OLDER)).is(101, &[UNPLACED]);
     assert_eq!(p.read(MANIFEST), OLDER);
@@ -128,6 +141,13 @@ fn an_exit_with_0_after_the_last_scenario() {
     let p = Project::new(&[("shown", "refusal"), ("saved", "later 0")]).with_a_long_last_check();
     until_the_exit_came_first(&p, "plain", Some(OLDER))
         .is(101, &[&stopped("ended with code 0", "")]);
+}
+
+/// The line of `early-exit` after a check of the runner's own failed.
+fn after_check(name: &str) -> String {
+    early_short(&format!(
+        "after the runner's own check \"{name}\" had failed"
+    ))
 }
 
 /// Run until the exit of `later` came before the trial `next`, which follows
@@ -154,7 +174,7 @@ fn an_exit_with_0_between_scenarios() {
     p.write("features/ledger.feature", &ledger);
     // Come later, it shows the case of "an exit with 0 while scenarios run".
     until_the_exit_came_before(&p, "manifest", "The ledger :: parked")
-        .is(101, &[&early_unrun(BEFORE_EVERY_SCENARIO)]);
+        .is(101, &[&early_short(BEFORE_EVERY_SCENARIO)]);
     assert_eq!(p.read(MANIFEST), OLDER);
 
     // The same with no race for the moment: the harness is held at the
@@ -163,7 +183,7 @@ fn an_exit_with_0_between_scenarios() {
     for mode in ["plain", "manifest"] {
         p.write(MANIFEST, OLDER);
         let ran = until_the_exit_came_after(&p, "saved", || p.command(mode, &IN_ORDER));
-        ran.is(101, &[&early_unrun(BEFORE_EVERY_SCENARIO)]);
+        ran.is(101, &[&early_short(BEFORE_EVERY_SCENARIO)]);
         assert_eq!(p.read(MANIFEST), OLDER);
     }
     // A selection that leaves the second scenario out: every scenario that
@@ -219,8 +239,8 @@ fn an_exit_with_0_before_the_runners_checks_ran() {
         "features/ledger.feature",
         "Feature: The ledger\n\n  @skip\n  Scenario: parked\n    Given it does \"nothing\"\n",
     );
-    let check = early_unrun(BEFORE_EVERY_CHECK);
-    let scenario = early_unrun(BEFORE_EVERY_SCENARIO);
+    let check = early_short(BEFORE_EVERY_CHECK);
+    let scenario = early_short(BEFORE_EVERY_SCENARIO);
     // The arguments, the exit code and the line.
     let table: [(&[&str], i32, &[&str]); 7] = [
         // A plain run: the check of the second file was due.
@@ -334,8 +354,8 @@ fn an_exit_with_0_before_the_runners_checks_ran() {
     until_the_exit_came_after(&clean, "saved", || clean.command("manifest", &IN_ORDER))
         .is(101, &[UNPLACED]);
 
-    // A check that had failed and one that had not run: the first makes the
-    // run red already, and the line stays the one of a copy that was stopped.
+    // A check that had failed and one that had not run: the line names the
+    // one that failed.
     let failed = Project::new(&[("shown", "nothing"), ("saved", "stall 0")]);
     failed.write(
         "features/Aa.feature",
@@ -346,14 +366,14 @@ fn an_exit_with_0_before_the_runners_checks_ran() {
         &p.read("features/ledger.feature"),
     );
     until_the_exit_came_after(&failed, "saved", || failed.command("plain", &IN_ORDER))
-        .is(101, &[&stopped("ended with code 0", "")]);
+        .is(101, &[&after_check("Aa :: parses")]);
 }
 
 /// The experiment behind working assumption 3: the copy has written its
 /// pending file, and another thread's exit beats its own. Every try is judged,
 /// whichever exit won; the case fails if the thread never won.
 fn an_exit_that_beats_the_copys_own() {
-    let after = early("after the scenario \"The counter :: saved\" had failed");
+    let after = early_short("after the scenario \"The counter :: saved\" had failed");
     let three = stopped("ended with code 3", " with code 3");
     // The action, the code and the line when the thread wins, and the code
     // when it does not.
@@ -407,7 +427,7 @@ fn an_exit_that_beats_the_copys_own() {
 /// any number of processors, and must place nothing.
 #[cfg(target_os = "linux")]
 fn a_copy_that_ends_with_another_code_than_it_said() {
-    let after = early("after the scenario \"The counter :: saved\" had failed");
+    let after = early_short("after the scenario \"The counter :: saved\" had failed");
     let zero = stopped("ended with code 0", "");
     let three = stopped("ended with code 3", " with code 3");
     let table: [(&str, &str, i32, Option<&str>); 5] = [
@@ -754,6 +774,7 @@ fn a_waiting_run_keeps_its_file_fresh() {
 /// A check of the runner's own that failed is not a green run, whatever then
 /// ends the process with 0 (D17, D134).
 fn a_failed_check_then_an_exit_with_0() {
+    // For a file whose check had not run: a refusal on record is all that is known.
     let ended = stopped("ended with code 0", "");
     // A step that no definition binds: the binding guard fails, and the
     // scenario itself is ignored.
@@ -763,12 +784,17 @@ fn a_failed_check_then_an_exit_with_0() {
     );
     // A feature file that does not parse: none of its scenarios is counted.
     let broken = "Feature: A\n  Scenario: broken\n    Given x\n    \"\"\"\n";
-    for (name, text) in [("counter", unbound.as_str()), ("Aa", broken)] {
+    let binding = "counter :: step definitions are complete and unambiguous";
+    let failures = [
+        ("counter", unbound.as_str(), binding),
+        ("Aa", broken, "Aa :: parses"),
+    ];
+    for (name, text, check) in failures {
         for mode in ["plain", "manifest"] {
             let p = Project::new(&[("one", "later 0")]).with_a_long_last_check();
             p.write(&format!("features/{name}.feature"), text);
             let ran = until_the_exit_came_first(&p, mode, Some(OLDER));
-            ran.is(101, &[&ended]);
+            ran.is(101, &[&after_check(check)]);
             assert!(ran.stdout.contains("... FAILED"), "{}", ran.stdout);
             assert_eq!(p.read(MANIFEST), OLDER);
         }
@@ -786,7 +812,8 @@ fn a_failed_check_then_an_exit_with_0() {
 
 /// A folder with no feature file is on record: its check failed, not yet run or
 /// left out, an exit with 0 is never followed by a green run (D17, D134, the
-/// amendment of D103), and the line is that of a run that was red already.
+/// amendment of D103). The line names the check where it has failed, and is
+/// that of a run that was red already where it has not.
 #[cfg(target_os = "linux")]
 fn a_folder_fault_then_an_exit_with_0() {
     // Room for the trial's own lines, not for the report of the failure.
@@ -797,7 +824,8 @@ fn a_folder_fault_then_an_exit_with_0() {
     for mode in ["plain", "manifest"] {
         let ran = blocked_at(&p, p.command(mode, &[]), AFTER_THE_CHECK);
         assert!(ran.stdout.contains("... FAILED"), "{}", ran.stdout);
-        ran.is(101, &[&ended]);
+        // The check has run and failed: the line names it. Below, none has.
+        ran.is(101, &[&after_check("the feature directory is empty")]);
     }
     blocked_at_once(&p, p.command("manifest", &[])).is(101, &[&ended]);
     blocked_at_once(&p, p.command("plain", &[])).is(101, &[&ended]);
@@ -823,7 +851,7 @@ fn a_folder_fault_then_an_exit_with_0() {
 fn a_refused_file_then_an_exit_with_0() {
     let p = Project::new(&[("one", "later 0")]).with_a_long_last_check();
     p.write("features/Aa.feature", "Feature: A\u{200B}\n");
-    until_the_exit_came_first(&p, "plain", None).is(101, &[&stopped("ended with code 0", "")]);
+    until_the_exit_came_first(&p, "plain", None).is(101, &[&after_check("Aa :: parses")]);
 }
 
 /// A panic outside the steps, here a World's `default`, fails its scenario as
@@ -839,7 +867,7 @@ fn a_panic_outside_the_steps() {
         ran.stdout
     );
     let p = Project::new(&[("one", "nothing"), ("two", "later 0")]).with_a_long_last_check();
-    let line = early("after the scenario \"The counter :: one\" had failed");
+    let line = early_short("after the scenario \"The counter :: one\" had failed");
     until_the_exit_came_first(&p, "bad-world", None).is(101, &[&line]);
 }
 
@@ -2454,7 +2482,7 @@ fn an_exit_with_0_in_a_run_with_nothing_to_run_is_red() {
         }
         // Where a check of the runner's own was due, that is said (unit X).
         let ran = blocked_at_once(&p, p.command(mode, &["definitions"]));
-        ran.is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
+        ran.is(101, &[&early_short(BEFORE_EVERY_CHECK)]);
         assert_eq!(p.read(MANIFEST), OLDER);
     }
     // No scenario in the folder can run.

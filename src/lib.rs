@@ -2333,6 +2333,8 @@ impl Watch {
         body: impl FnOnce() -> Result<(), Failed> + Send + 'static,
     ) -> Planned {
         let copy = self.copy;
+        let name = name.into();
+        let reported_as = name.clone();
         let trial = Trial::test(name, move || {
             let Some(copy) = copy else {
                 return body();
@@ -2340,11 +2342,16 @@ impl Watch {
             // A panic is the harness's to report, as it was; the check has
             // failed and ended all the same.
             let outcome = catch_unwind(AssertUnwindSafe(body));
-            if !matches!(outcome, Ok(Ok(()))) {
-                // The trial fails already: the copy ends red by itself.
-                let _ = copy.check_failed();
-            }
-            let reported = copy.check_ended();
+            let failure_told = if matches!(outcome, Ok(Ok(()))) {
+                Ok(())
+            } else {
+                copy.check_failed(&reported_as)
+            };
+            // A check whose failure could not be told is not told to have
+            // ended: the supervisor then has a check that was due, and an exit
+            // with 0 after it is no green run. An error of a failed check's
+            // report is dropped: the trial fails already.
+            let reported = failure_told.and_then(|()| copy.check_ended());
             match outcome {
                 Ok(result) => result.and(reported.map_err(Failed::from)),
                 Err(panic) => std::panic::resume_unwind(panic),
@@ -3735,12 +3742,12 @@ impl Features {
     ///
     /// Of a copy that something ended with code 0, the first that fits holds:
     ///
-    ///  - while a scenario was running, or after one failed: red
-    ///    (`early-exit`);
+    ///  - while a scenario was running, after one failed, or after a check of
+    ///    the runner's own failed: red (`early-exit`);
     ///  - in a run that was red already (a refusal, or a fault of the folder or
-    ///    of a feature file, is on record, a check of the runner's own had
-    ///    failed, or the copy was about to end with another code), or before it
-    ///    had counted its trials (`main`, a definer or the check of a need ended
+    ///    of a feature file, is on record and no check has shown it failing, or
+    ///    the copy was about to end with another code), or before it had
+    ///    counted its trials (`main`, a definer or the check of a need ended
     ///    it): red (`copy-stopped`);
     ///  - before every scenario that was to run had run: red (`early-exit`);
     ///  - before a check trial of the runner's own that the selection lets run

@@ -49,10 +49,23 @@ thread_local! {
     static STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// A file that is to be unreadable from the next failed try on: what another
+// run does between two tries, staged there so that no timing is in it.
+#[cfg(unix)]
+thread_local! {
+    static UNREADABLE_NEXT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(unix)]
 pub(super) fn staged_in_use(e: &std::io::Error) -> bool {
     const EACCES: i32 = 13;
-    STAGED.get() && e.raw_os_error() == Some(EACCES)
+    let staged = STAGED.get() && e.raw_os_error() == Some(EACCES);
+    if let Some(path) = UNREADABLE_NEXT.take().filter(|_| staged) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    staged
 }
 
 /// Another process's hold on a file, until it is dropped.
@@ -224,6 +237,48 @@ fn a_pending_file_that_cannot_be_removed_is_a_fault_of_its_own() {
     };
     assert!(text.starts_with("cannot remove "), "{text}");
     assert!(text.contains("m.ndjson.pending: "), "{text}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The same fault where the pending file cannot even be looked at: the reason
+/// says so, and does not say that a removal was tried.
+#[test]
+fn a_pending_file_that_cannot_be_looked_at_is_named_as_that() {
+    let dir = folder("pending-unread");
+    let real = dir.join("m.ndjson");
+    write_pending(&real, MANIFEST, ID).unwrap();
+    let held = Held::from_reading(&pending_path(&real));
+    #[cfg(unix)]
+    STAGED.set(false);
+    let fault = remove_own_pending(&real, ID);
+    drop(held);
+    let Err(Fault::PendingLeft(text)) = fault else {
+        panic!("{fault:?}");
+    };
+    assert!(text.starts_with("cannot look at "), "{text}");
+    assert!(text.contains("m.ndjson.pending: "), "{text}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Each try says anew what it does: a file in use at the removal, and at every
+/// later try already at the look, is a file that could not be looked at.
+#[cfg(unix)]
+#[test]
+fn the_reason_is_that_of_the_last_try() {
+    let dir = folder("pending-last-try");
+    let real = dir.join("m.ndjson");
+    write_pending(&real, MANIFEST, ID).unwrap();
+    let pending = pending_path(&real);
+    let held = Held::from_removing(&pending);
+    UNREADABLE_NEXT.set(Some(pending.clone()));
+    let fault = remove_own_pending(&real, ID);
+    // Taken: a try failed, and the file was made unreadable after it.
+    assert_eq!(UNREADABLE_NEXT.take(), None);
+    drop(held);
+    let Err(Fault::PendingLeft(text)) = fault else {
+        panic!("{fault:?}");
+    };
+    assert!(text.starts_with("cannot look at "), "{text}");
     fs::remove_dir_all(&dir).unwrap();
 }
 

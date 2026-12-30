@@ -61,7 +61,7 @@
 //! start <number> <Feature> :: <title>
 //! passed <number>
 //! failed <number>
-//! failed-check
+//! failed-check <the check's name>
 //! check-ended
 //! refused
 //! second-run <the line>
@@ -419,9 +419,9 @@ impl Copy {
     }
 
     /// A check of the runner's own failed: the run is not green, however it
-    /// comes to its end (D17).
-    pub(crate) fn check_failed(&self) -> Result<(), String> {
-        self.tell(b"failed-check\n")
+    /// comes to its end (D17). Its name is for the line of an early end.
+    pub(crate) fn check_failed(&self, name: &str) -> Result<(), String> {
+        self.tell(format!("failed-check {}\n", one_line(name)).as_bytes())
     }
 
     /// A check of the runner's own has ended, however it ended: a run in
@@ -613,12 +613,14 @@ struct Report {
     withheld: Option<String>,
     /// Number, name and state, in the order they started.
     scenarios: Vec<(u64, String, State)>,
-    /// The scenario that failed last.
-    failed_last: Option<String>,
+    /// The scenario whose failure was reported first.
+    failed_first: Option<String>,
     refused: bool,
     /// The line of a second call of `run()`.
     second_run: Option<String>,
-    failed_check: bool,
+    /// The check of the runner's own whose failure was reported first; empty
+    /// for a line that names none.
+    failed_check: Option<String>,
     /// How many check trials of the runner's own the run was to run, and how
     /// many of them have ended. A report that does not say (one written
     /// before the plan) names none.
@@ -661,7 +663,7 @@ fn read_report(bytes: &[u8]) -> Report {
                     *state = State::Passed;
                     if word == "failed" {
                         *state = State::Failed;
-                        report.failed_last = Some(name.clone());
+                        report.failed_first.get_or_insert_with(|| name.clone());
                     }
                 }
             }
@@ -671,7 +673,9 @@ fn read_report(bytes: &[u8]) -> Report {
             "second-run" => {
                 report.second_run.get_or_insert_with(|| tail.to_string());
             }
-            "failed-check" => report.failed_check = true,
+            "failed-check" => {
+                report.failed_check.get_or_insert_with(|| tail.to_string());
+            }
             "withheld" => report.withheld = Some(tail.to_string()),
             "manifest" => {
                 let sizes = tail
@@ -758,8 +762,9 @@ const BEFORE_EVERY_SCENARIO: &str = "before every scenario had run";
 const BEFORE_EVERY_CHECK: &str = "before every check of the runner had run";
 
 /// How a line of `early-exit` ends. Each form names its ending where it is
-/// raised, in `judge`: with a step to speak of, or without one.
-const REMOVE_OR_THROW: &str = "Remove the exit call, or let the step throw.";
+/// raised, in `judge`: with a step to speak of (a scenario is running), or
+/// without one. The same words in both runners.
+const REMOVE_OR_FAIL: &str = "Remove the exit call, or let the step fail.";
 const REMOVE: &str = "Remove the exit call.";
 
 fn early_exit(what: String, ending: &str) -> Verdict {
@@ -774,7 +779,7 @@ fn stopped(how: &str, with_code: &str) -> Verdict {
     red(
         RefusalName::CopyStopped,
         format!(
-            "the supervised copy {how} before it finished. The run is red{with_code}. A step may have ended the process, or something outside stopped it, such as a job's time limit: find which in the output above."
+            "the supervised copy {how} before it finished. The run is red{with_code}. Code of the test program may have ended the process (main, a definer, the check of a need, or a step), or something outside stopped it, such as a job's time limit. Find which: the output above may show it."
         ),
     )
 }
@@ -839,12 +844,13 @@ fn judge(report: &Report, ended: Ended) -> Verdict {
         return Verdict { code, ..kept };
     }
 
-    // From here the copy ended with 0 and never said it would.
+    // From here the copy ended with 0 and never said it would. The first
+    // line that fits holds.
     match running.as_slice() {
         [] => {}
         [one] => {
             let what = format!("while the scenario \"{one}\" was running");
-            return early_exit(what, REMOVE_OR_THROW);
+            return early_exit(what, REMOVE_OR_FAIL);
         }
         // The plural form is this runner's own; its separators are not fixed
         // (map question 15): quoted and joined as the sibling's
@@ -852,35 +858,36 @@ fn judge(report: &Report, ended: Ended) -> Verdict {
         several => {
             let names: Vec<String> = several.iter().map(|n| format!("\"{n}\"")).collect();
             let what = format!("while these scenarios were running: {}", names.join("; "));
-            return early_exit(what, REMOVE_OR_THROW);
+            return early_exit(what, REMOVE_OR_FAIL);
         }
     }
-    // Map question 16, the narrowest reading: the one that failed last.
-    if let Some(failed) = &report.failed_last {
+    // The first that failed (the owner, 2026-12-29).
+    if let Some(failed) = &report.failed_first {
         let what = format!("after the scenario \"{failed}\" had failed");
-        return early_exit(what, REMOVE_OR_THROW);
+        return early_exit(what, REMOVE);
     }
-    // No scenario was running and none had failed, and the run was not over.
-    // Something else had made it red already (a refusal on record, a check
-    // trial that failed, a copy that was about to end with another code): the
-    // line is `copy-stopped`, whose every word is true there (D20: a
-    // half-finished run reported as a success is what it forbids).
-    if report.refused || report.failed_check || report.finished.is_some() {
+    // A check of the runner's own that failed, the first one (the owner,
+    // 2026-12-29), also where its trial carries a refusal.
+    if let Some(check) = report.failed_check.as_deref().filter(|c| !c.is_empty()) {
+        let what = format!("after the runner's own check \"{check}\" had failed");
+        return early_exit(what, REMOVE);
+    }
+    // No clause of `early-exit` is known to be true, or the cause of the red
+    // is not the exit alone (D20: a half-finished run reported as a success is
+    // what it forbids): a refusal is on record that no check has shown
+    // failing, the copy was about to end red, or it had not counted its
+    // tests (`main`, a definer or the check of a need ended it). A check line
+    // with no name, which no copy of this version writes, is here too.
+    if report.refused
+        || report.failed_check.is_some()
+        || report.finished.is_some()
+        || report.to_run.is_none()
+    {
         return stopped("ended with code 0", "");
     }
+    // Between two scenarios, or before the first: some had not run.
     if !every_scenario_ended {
-        return match report.to_run {
-            // Between two scenarios: some had not run. Row 24 of part A2
-            // gives this end the name `early-exit`; the clause and its ending
-            // were approved by the owner on 2026-12-25 (unit X).
-            Some(_) => early_exit(BEFORE_EVERY_SCENARIO.to_string(), REMOVE),
-            // DECIDED BY THE BUILDER OF UNIT X, for review: a copy that ended
-            // before it wrote its plan (`main`, a definer or the check of a
-            // need ended it). Whether any scenario was to run is not known (a
-            // `--list` run has none), so no clause of `early-exit` can be
-            // vouched for and the line stays `copy-stopped`.
-            None => stopped("ended with code 0", ""),
-        };
+        return early_exit(BEFORE_EVERY_SCENARIO.to_string(), REMOVE);
     }
     // Every scenario ended and passed (D103). Where a manifest was asked for
     // and is not placed, the run is red with that line alone (D134; map

@@ -58,7 +58,7 @@ does not cover work the step detached.
 - **A run with nothing to run, cut short, is red.** When no scenario was to run
   and something ends the copy with exit code 0 before it has finished, the run
   is red: `copy-stopped`, or `early-exit` where a check of the runner's own had
-  not run, or `unplaced-manifest` where the run owed a manifest.
+  failed or had not run, or `unplaced-manifest` where the run owed a manifest.
 - **Host needs.** A scenario that a host cannot run is tagged
   `@needs:<name>`; the project declares the need once with
   `.need(name, explanation, check)`. The scenario is not run there, keeps its
@@ -139,10 +139,10 @@ What turns red, and the fix:
   words from the `#` on are a comment. It can turn red. Fix: where the tag is
   still wanted, write it before the `#`.
 - **Code that ends the process with code 0** (`std::process::exit(0)`)
-  while a scenario is running, after a scenario failed, before every scenario
-  has run, or before every check of the runner's own has run: `early-exit`,
-  exit status 101. In 0.12.0 such a run was green. Fix: remove the exit call, or
-  let the step panic.
+  while a scenario is running, after a scenario failed, after a check of the
+  runner's own failed, before every scenario has run, or before every check of
+  the runner's own has run: `early-exit`, exit status 101. In 0.12.0 such a run
+  was green. Fix: remove the exit call, or let the step panic.
 - **Something that ends the test process early in another way** (another exit
   code, a signal, an abort): one `copy-stopped` line is added to the output.
   Such a run was red before too; an exit code other than 0 is kept.
@@ -247,8 +247,8 @@ fills in. The message says what to do, in its last sentences.
 | `near-miss-need-tag` | `<the tag <tag> / the word <word> on this tag line>` looks like a need tag and is not one. Write a need tag as @needs: and the need's name, in lowercase letters, digits and hyphens, beginning with a letter, such as @needs:sandbox; put each tag after its own @. |
 | `host-lacks-need` | this host is declared to have every need, and the check of the need "`<name>`" answered no. Give the host what it lacks, or stop declaring that it has every need. |
 | `all-unmet` | no scenario ran in "`<dir>`"`< under the name filter "<filter>">`: `<count>` scenario(s) need what this host lacks (`<needs>`)`< and the rest are skipped>`. A run in which nothing ran is never green. Run it on a host that has `<needs>`, or choose other scenarios. |
-| `early-exit` | the process ended early, with code 0, `<while the scenario "<test name>" was running / while these scenarios were running: "<test name>"; "<test name>" / after the scenario "<test name>" had failed / before every scenario had run / before every check of the runner had run>`. The run is red. `<Remove the exit call, or let the step throw. (the first three forms) / Remove the exit call. (the two forms that begin "before every")>` |
-| `copy-stopped` | the supervised copy `<was stopped by signal <number> / ended with code <code>>` before it finished. The run is red`< with code <code>>`. A step may have ended the process, or something outside stopped it, such as a job's time limit: find which in the output above. |
+| `early-exit` | the process ended early, with code 0, `<while the scenario "<test name>" was running / while these scenarios were running: "<test name>"; "<test name>" / after the scenario "<test name>" had failed / after the runner's own check "<check name>" had failed / before every scenario had run / before every check of the runner had run>`. The run is red. `<Remove the exit call, or let the step fail. (the two forms with a scenario running) / Remove the exit call. (every other form)>` |
+| `copy-stopped` | the supervised copy `<was stopped by signal <number> / ended with code <code>>` before it finished. The run is red`< with code <code>>`. Code of the test program may have ended the process (main, a definer, the check of a need, or a step), or something outside stopped it, such as a job's time limit. Find which: the output above may show it. |
 | `copy-start-failed` | the supervised copy of `<test binary>` could not start the run: `<why>`. This run ran no scenario; the runner never runs without supervision. Fix the cause named and run again. |
 | `unplaced-manifest` | the run ended before its manifest `<path>` was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario. |
 | `manifest-placing-failed` | the manifest could not be placed when the process ended: `<reason>`. The run is red. Make the manifest's path one this process can write, a file in a folder that exists, and run again. |
@@ -260,10 +260,6 @@ place while the run's own pending file could not be removed: "the manifest was
 placed, and its pending file could not be removed: `<reason>`. The run is red.
 Remove that file, make sure this process can remove files in its folder, and
 run again."
-
-A step in Rust fails with a panic. The words "let the step throw" in
-`early-exit` are the words both runners print; read them as "let the step
-panic".
 
 ### A wrapper skip becomes a declared host need
 
@@ -366,24 +362,23 @@ names that are printed.
 - `GCT_SUPERVISED_RUN`: the name of the variable that tells a copy it is
   supervised. Chosen in the build.
 - `second-run`: a name of this runner only, admitted on 2026-12-29.
-- `copy-stopped`: the signal is printed as its number. An exit with code 0
-  while no scenario is running and none has failed, in a run that was red
-  already (a named refusal, or a fault of a file or of the folder, on record,
-  a check of the runner's own that failed, or a copy that was about to end with
-  another code), is printed as
-  `copy-stopped` with "ended with code 0". So is an exit with code 0 before the
-  copy knew which scenarios it was to run, and one in a run that had no
-  scenario to run.
-- `early-exit`, two forms that the list does not have, both approved by the
-  owner on 2026-12-25. Their lines end "The run is red. Remove the exit call.":
-  no step is running, so nothing is said of one. "before every scenario had
-  run": an exit with code 0 between two scenarios or before the first, with none
-  running and none failed. The list gives this case the name and no words.
-  "before every check of the runner had run": an exit with code 0 when every
-  scenario that was to run had passed, before a check of the runner's own that
-  the run was to run had ended. Where the run owed a manifest (one was asked
-  for, and the run is a full run), that second case is
-  printed as `unplaced-manifest` alone.
+- `copy-stopped`: the signal is printed as its number. A copy ending with code
+  0 before it finished is `early-exit`, except where it had not yet counted its
+  tests, where no scenario was to run and no check of the runner's own was left
+  to run, and where a refusal on record or its own red end is the only cause
+  that is known: these are `copy-stopped`, with "ended with code 0".
+- `early-exit`, three forms that the list does not have, each approved by the
+  owner. Their lines end "The run is red. Remove the exit call.": no step is
+  running, so nothing is said of one. "before every scenario had run": an exit
+  with code 0 between two scenarios or before the first, with none running,
+  none failed and no check of the runner's own failed. "before every check of
+  the runner had run": an exit with code 0 when every scenario that was to run
+  had passed, before a check of the runner's own that the run was to run had
+  ended. Where the run owed a manifest (one was asked for, and the run is a
+  full run), that second case is printed as `unplaced-manifest` alone. "after
+  the runner's own check "`<check name>`" had failed": an exit with code 0 with
+  no scenario running or failed and a check of the runner's own failed; where
+  several failed, the first is named.
 - `copy-start-failed`: the frame, "could not start the run: `<why>`. This run
   ran no scenario; ...", and the reason for `run()` reached in another working
   folder than the first process's were approved by the owner on 2026-12-29.
@@ -391,8 +386,7 @@ names that are printed.
   about to run something else than the first process", the temporary folder
   inside the project, too many runs waiting, and more than 8 runs nested.
 - `early-exit`: the form for several scenarios running at once (each test name
-  in quotes, joined by "; "); after a failure, the scenario named is the one
-  that failed last.
+  in quotes, joined by "; ").
 - `duplicate-test-name`: the text adds the other scenario's title to the
   message in the list, as the JavaScript runner's built text does.
 - `whole-sentence`: every Rust spelling of the multi-line flag is "it has the

@@ -6,11 +6,12 @@ fn report(lines: &str) -> Report {
 }
 
 const EARLY: &str = "error[early-exit]: the process ended early, with code 0, ";
-const EARLY_END: &str = ". The run is red. Remove the exit call, or let the step throw.";
-/// How the two forms about what had not run yet end: no step is running there.
+/// How the forms with a scenario running end.
+const EARLY_END: &str = ". The run is red. Remove the exit call, or let the step fail.";
+/// How every other form ends: no step is running there.
 const EARLY_END_UNRUN: &str = ". The run is red. Remove the exit call.";
 const STOPPED: &str = "error[copy-stopped]: the supervised copy ";
-const FIND: &str = " A step may have ended the process, or something outside stopped it, such as a job's time limit: find which in the output above.";
+const FIND: &str = " Code of the test program may have ended the process (main, a definer, the check of a need, or a step), or something outside stopped it, such as a job's time limit. Find which: the output above may show it.";
 const UNPLACED: &str = "error[unplaced-manifest]: the run ended before its manifest features/m.ndjson was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario.";
 
 /// The judgement, row by row: what the copy reported, how it ended, and the
@@ -28,6 +29,11 @@ fn the_verdict_of_every_way_a_copy_can_end() {
     let checked = format!("{two}checks 2\ncheck-ended\n");
     let before_scenarios = format!("{EARLY}before every scenario had run{EARLY_END_UNRUN}");
     let before_checks = format!("{EARLY}before every check of the runner had run{EARLY_END_UNRUN}");
+    let after =
+        |name: &str| format!("{EARLY}after the scenario \"{name}\" had failed{EARLY_END_UNRUN}");
+    let after_check = |name: &str| {
+        format!("{EARLY}after the runner's own check \"{name}\" had failed{EARLY_END_UNRUN}")
+    };
     let rows: Vec<(&str, String, Ended, i32, String, bool)> = vec![
         // The copy ended as it said it would (D17).
         ("finished green", format!("{two}finished 0\n"), code(0), 0, String::new(), false),
@@ -48,13 +54,13 @@ fn the_verdict_of_every_way_a_copy_can_end() {
             format!("{EARLY}while these scenarios were running: \"F :: b\"; \"G :: c\"; \"G :: d\"{EARLY_END}"), false),
         ("running, and it said it was finished", "plan 1\nstart 1 F :: a\nfinished 0\n".into(), code(0), 101,
             format!("{EARLY}while the scenario \"F :: a\" was running{EARLY_END}"), false),
-        // Code 0 after a failure, none running: the one that failed last.
-        ("after a failure", "plan 3\nstart 1 F :: a\nstart 2 F :: b\nfailed 2\nfailed 1\n".into(), code(0), 101,
-            format!("{EARLY}after the scenario \"F :: a\" had failed{EARLY_END}"), false),
+        // Code 0 after a failure, none running: the one that failed first.
+        ("after two failures", "plan 3\nstart 1 F :: a\nstart 2 F :: b\nfailed 2\nfailed 1\n".into(), code(0), 101,
+            after("F :: b"), false),
         ("after a failure, all ended, manifest owed", owing_failed.clone(), code(0), 101,
-            format!("{EARLY}after the scenario \"F :: a\" had failed{EARLY_END}"), false),
+            after("F :: a"), false),
         ("the exit beat a red end", format!("{owing_failed}{written}finished 101\n"), code(0), 101,
-            format!("{EARLY}after the scenario \"F :: a\" had failed{EARLY_END}"), false),
+            after("F :: a"), false),
         // Every scenario ended and passed (D103, D134). A report without a
         // `checks` line names no check that was due.
         ("clean, then code 0", two.into(), code(0), 0, String::new(), false),
@@ -91,7 +97,7 @@ fn the_verdict_of_every_way_a_copy_can_end() {
         ("a scenario running, a check due had not run", "plan 1\nchecks 1\nstart 1 F :: a\n".into(), code(0), 101,
             format!("{EARLY}while the scenario \"F :: a\" was running{EARLY_END}"), false),
         ("a scenario had failed, a check due had not run", "plan 1\nchecks 1\nstart 1 F :: a\nfailed 1\n".into(), code(0), 101,
-            format!("{EARLY}after the scenario \"F :: a\" had failed{EARLY_END}"), false),
+            after("F :: a"), false),
         ("some had not run, nor a check", "plan 3\nchecks 2\ncheck-ended\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, before_scenarios, false),
         // Not over, and the words of `early-exit` are not vouched for: the
         // copy never said how many scenarios it was to run, or something
@@ -99,11 +105,24 @@ fn the_verdict_of_every_way_a_copy_can_end() {
         ("before the plan", String::new(), code(0), 101, stopped_0.clone(), false),
         ("a refusal on record", format!("{two}refused\n"), code(0), 101, stopped_0.clone(), false),
         ("some had not run, a refusal on record", "plan 3\nstart 1 F :: a\npassed 1\nrefused\n".into(), code(0), 101, stopped_0.clone(), false),
-        ("some had not run, a failed check", "plan 3\nfailed-check\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, stopped_0.clone(), false),
+        // A line with no name (no copy of this version writes one): no form of
+        // `early-exit` can be said of it.
+        ("a failed check with no name", "plan 3\nfailed-check\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, stopped_0.clone(), false),
         ("some had not run, the exit beat a red end", "plan 3\nstart 1 F :: a\npassed 1\nfinished 101\n".into(), code(0), 101, stopped_0.clone(), false),
         ("a check due had not run, a refusal on record", format!("{checked}refused\n"), code(0), 101, stopped_0.clone(), false),
-        ("a check due had not run, another had failed", format!("{checked}failed-check\n"), code(0), 101, stopped_0.clone(), false),
         ("the exit beat a red end with no failed scenario", format!("{two}finished 101\n"), code(0), 101, stopped_0, false),
+        // Code 0 after a check of the runner's own failed, none running, no
+        // scenario failed: the first check reported is named.
+        ("some had not run, a failed check", "plan 3\nfailed-check F :: parses\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, after_check("F :: parses"), false),
+        ("a check due had not run, another had failed", format!("{checked}failed-check F :: parses\n"), code(0), 101, after_check("F :: parses"), false),
+        ("two checks had failed", format!("{two}failed-check b  c\nfailed-check a\n"), code(0), 101, after_check("b  c"), false),
+        ("a failed check, all else ended", format!("{two}failed-check a\n"), code(0), 101, after_check("a"), false),
+        ("a failed check, a refusal on record", format!("{two}refused\nfailed-check refused: empty\n"), code(0), 101, after_check("refused: empty"), false),
+        ("a failed check, manifest owed", format!("{owing}failed-check a\n"), code(0), 101, after_check("a"), false),
+        ("a failed check, the exit beat the red end", format!("{two}failed-check a\nfinished 101\n"), code(0), 101, after_check("a"), false),
+        ("a failed check, a scenario running", "plan 1\nfailed-check a\nstart 1 F :: a\n".into(), code(0), 101,
+            format!("{EARLY}while the scenario \"F :: a\" was running{EARLY_END}"), false),
+        ("a failed check, a scenario failed", "plan 1\nfailed-check a\nstart 1 F :: a\nfailed 1\n".into(), code(0), 101, after("F :: a"), false),
         // Another code is kept (D18).
         ("code 3 in a scenario", "plan 1\nstart 1 F :: a\n".into(), code(3), 3,
             format!("{STOPPED}ended with code 3 before it finished. The run is red with code 3.{FIND}"), false),
@@ -143,9 +162,9 @@ fn the_runs_file_is_read_as_it_was_written() {
                 (1, "F :: a  b".into(), State::Passed),
                 (2, "F :: c".into(), State::Running),
             ],
-            failed_last: None,
+            failed_first: None,
             refused: false,
-            failed_check: false,
+            failed_check: None,
             second_run: None,
             checks: 0,
             checks_ended: 0,
@@ -237,13 +256,15 @@ fn the_temporary_folder_is_inside_a_project_only_when_a_project_holds_both() {
 fn a_failed_check_and_a_withheld_manifest_are_judged() {
     let code = Ended::Code;
     let two = "plan 1\nstart 1 F :: a\npassed 1\n";
-    let failed = format!("{two}failed-check\n");
+    let failed = format!("{two}failed-check F :: parses\n");
     let verdict = judge(&report(&failed), code(0));
     assert_eq!(
         (verdict.code, verdict.line.unwrap(), verdict.place),
         (
             101,
-            format!("{STOPPED}ended with code 0 before it finished. The run is red.{FIND}"),
+            format!(
+                "{EARLY}after the runner's own check \"F :: parses\" had failed{EARLY_END_UNRUN}"
+            ),
             false
         )
     );
@@ -337,13 +358,13 @@ fn the_copy_reports_the_checks_that_are_due_and_each_that_ends() {
     };
     copy.plan(2, 3, Some("features/m.ndjson"), None).unwrap();
     copy.check_ended().unwrap();
-    copy.check_failed().unwrap();
+    copy.check_failed("a\nb :: parses").unwrap();
     copy.check_ended().unwrap();
     let written = fs::read_to_string(&path).unwrap();
     let _ = fs::remove_file(&path);
     assert_eq!(
         written,
-        "plan 2 features/m.ndjson\nchecks 3\ncheck-ended\nfailed-check\ncheck-ended\n"
+        "plan 2 features/m.ndjson\nchecks 3\ncheck-ended\nfailed-check a\\nb :: parses\ncheck-ended\n"
     );
     let read = read_report(written.as_bytes());
     assert_eq!(
@@ -352,9 +373,15 @@ fn the_copy_reports_the_checks_that_are_due_and_each_that_ends() {
             read.owed.as_deref(),
             read.checks,
             read.checks_ended,
-            read.failed_check
+            read.failed_check.as_deref()
         ),
-        (Some(2), Some("features/m.ndjson"), 3, 2, true)
+        (
+            Some(2),
+            Some("features/m.ndjson"),
+            3,
+            2,
+            Some("a\\nb :: parses")
+        )
     );
 }
 
@@ -501,10 +528,10 @@ fn a_check_trial_reports_its_end_and_its_failure() {
     let (refused, refusal) = run(watch.refused("refused".into(), text.into()).trial);
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(passed, (0, "check-ended\n".to_string()));
-    let red = (1, "failed-check\ncheck-ended\n".to_string());
-    assert_eq!(failed, red);
-    assert_eq!(panicked, red);
-    assert_eq!(refused, red);
+    let red = |name: &str| (1, format!("failed-check {name}\ncheck-ended\n"));
+    assert_eq!(failed, red("fails"));
+    assert_eq!(panicked, red("panics"));
+    assert_eq!(refused, red("refused"));
     assert!(failure.contains("it fails"), "{failure}");
     assert!(panic.contains("a check's own panic"), "{panic}");
     assert!(refusal.contains(text), "{refusal}");
@@ -534,6 +561,42 @@ fn a_check_whose_end_cannot_be_reported_fails() {
     let _ = fs::remove_dir_all(&dir);
     assert_eq!((conclusion.num_passed, conclusion.num_failed), (0, 1));
     assert!(said.contains("cannot report to its supervisor"), "{said}");
+}
+
+/// A check whose failure cannot be told is not told to have ended either: the
+/// supervisor then counts a check that was due as not ended, and an exit with 0
+/// after it is no green run. A socket of datagrams refuses a report longer
+/// than it can send and takes the shorter one that follows, as no file does on
+/// demand.
+#[cfg(unix)]
+#[test]
+fn a_check_whose_failure_cannot_be_reported_has_not_ended() {
+    use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+    let (ours, reader) = UnixDatagram::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let copy: &'static Copy = Box::leak(Box::new(Copy {
+        file: File::from(OwnedFd::from(ours)),
+        run_id: placing::new_run_id(),
+        folder: String::new(),
+        what: Default::default(),
+        next: AtomicU64::new(1),
+    }));
+    // More than any datagram of this system holds by default.
+    let name = "n".repeat(4 << 20);
+    let planned = crate::Watch::new(Some(copy)).check(name, || Err("it fails".into()));
+    let log = std::env::temp_dir().join(format!("gct-check-untold-{}", placing::new_run_id()));
+    // Terse: the other format pads a name, and no padding goes past 65535.
+    let mut args = libtest_mimic::Arguments::from_iter(["check", "--test-threads", "1", "--quiet"]);
+    args.logfile = Some(log.display().to_string());
+    let conclusion = libtest_mimic::run(&args, vec![planned.trial]);
+    let _ = fs::remove_file(&log);
+    assert_eq!(conclusion.num_failed, 1);
+    let mut first = [0; 200];
+    let told = reader
+        .recv(&mut first)
+        .map(|size| String::from_utf8_lossy(&first[..size]).into_owned())
+        .map_err(|e| e.kind());
+    assert_eq!(told, Err(std::io::ErrorKind::WouldBlock));
 }
 
 /// The first line is for this process only when it names it and holds the
@@ -581,4 +644,54 @@ fn the_notice_of_a_withheld_manifest_is_one_line() {
         "gherkin-cargo-test: the manifest features/m\\nx.ndjson was withheld: the run is red and \
          no row of it reads failed. A manifest already in that place is not this run's."
     );
+}
+
+/// The README's example of an early end and the release notes' row of
+/// `early-exit` hold the words the judge prints. The row holds its forms and
+/// its endings inside `<...>`, which the notes' step of `features-0-13` reads
+/// as "anything".
+#[test]
+fn the_public_text_of_early_exit_holds_the_words_of_the_judge() {
+    // The message of the judgement, as its clause and its ending.
+    let parts = |lines: &str| {
+        let line = judge(&report(lines), Ended::Code(0)).line.expect("a line");
+        let message = line.strip_prefix(EARLY).expect("an early exit");
+        let (clause, ending) = message.split_once(". The run is red. ").expect("an ending");
+        (clause.to_string(), ending.to_string())
+    };
+    let read = |path: &str| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    };
+
+    let example = judge(
+        &report("plan 1\nstart 1 Counter :: increment once\n"),
+        Ended::Code(0),
+    );
+    let example = format!("gherkin-cargo-test: {}", example.line.expect("a line"));
+    assert!(read("README.md").contains(&example), "{example}");
+
+    // In the order of the row, under the names that stand for any.
+    let forms = [
+        "plan 1\nstart 1 <test name>\n",
+        "plan 2\nstart 1 <test name>\nstart 2 <test name>\n",
+        "plan 1\nstart 1 <test name>\nfailed 1\n",
+        "plan 0\nfailed-check <check name>\n",
+        "plan 1\n",
+        "plan 0\nchecks 1\n",
+    ]
+    .map(parts);
+    let clauses = forms
+        .each_ref()
+        .map(|(clause, _)| clause.as_str())
+        .join(" / ");
+    let (running, other) = (&forms[0].1, &forms[2].1);
+    for (at, (_, ending)) in forms.iter().enumerate() {
+        assert_eq!(ending, if at < 2 { running } else { other });
+    }
+    let row = format!(
+        "| `early-exit` | the process ended early, with code 0, `<{clauses}>`. The run is red. \
+         `<{running} (the two forms with a scenario running) / {other} (every other form)>` |"
+    );
+    assert!(read("docs/release-notes-0.13.0.md").contains(&row), "{row}");
 }

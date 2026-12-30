@@ -391,8 +391,12 @@ pub(crate) fn place(real: &Path, manifest: &str, run_id: &str) -> Result<(), Fau
 fn remove_own_pending(real: &Path, run_id: &str) -> Result<(), Fault> {
     let pending = pending_path(real);
     let own = Pending::Ours(run_id.to_string());
+    // What the last try was doing, for the reason of the fault.
+    let mut doing = "look at";
     let removed = when_free(|| {
+        doing = "look at";
         if pending_look(&pending)? == own {
+            doing = "remove";
             fs::remove_file(&pending)?;
         }
         Ok(())
@@ -401,7 +405,7 @@ fn remove_own_pending(real: &Path, run_id: &str) -> Result<(), Fault> {
         // Another run replaced and removed it in between.
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         other => other
-            .map_err(|e| Fault::PendingLeft(format!("cannot remove {}: {e}", pending.display()))),
+            .map_err(|e| Fault::PendingLeft(format!("cannot {doing} {}: {e}", pending.display()))),
     }
 }
 

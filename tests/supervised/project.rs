@@ -804,12 +804,12 @@ pub fn run_fresh(cmd: &mut Command) -> Ran {
 }
 
 pub fn early(what: &str) -> String {
-    format!("error[early-exit]: the process ended early, with code 0, {what}. The run is red. Remove the exit call, or let the step throw.")
+    format!("error[early-exit]: the process ended early, with code 0, {what}. The run is red. Remove the exit call, or let the step fail.")
 }
 
-/// The line of the two forms of `early-exit` about what had not run yet: it
-/// ends without the words about a step.
-pub fn early_unrun(what: &str) -> String {
+/// The line of the forms of `early-exit` with no scenario running: it ends
+/// without the words about a step.
+pub fn early_short(what: &str) -> String {
     format!("error[early-exit]: the process ended early, with code 0, {what}. The run is red. Remove the exit call.")
 }
 
@@ -819,7 +819,7 @@ pub const BEFORE_EVERY_SCENARIO: &str = "before every scenario had run";
 pub const BEFORE_EVERY_CHECK: &str = "before every check of the runner had run";
 
 pub fn stopped(how: &str, with: &str) -> String {
-    format!("error[copy-stopped]: the supervised copy {how} before it finished. The run is red{with}. A step may have ended the process, or something outside stopped it, such as a job's time limit: find which in the output above.")
+    format!("error[copy-stopped]: the supervised copy {how} before it finished. The run is red{with}. Code of the test program may have ended the process (main, a definer, the check of a need, or a step), or something outside stopped it, such as a job's time limit. Find which: the output above may show it.")
 }
 
 pub const UNPLACED: &str = "error[unplaced-manifest]: the run ended before its manifest features/run-manifest.ndjson was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario.";
