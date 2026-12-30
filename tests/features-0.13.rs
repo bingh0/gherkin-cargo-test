@@ -1293,6 +1293,30 @@ fn prove_d71_rows() {
     prove_the_other_messages();
 }
 
+/// The `@D175` outline's Rust row, run alone as this binary's own trial. The
+/// register holds the outline by its title, for the sibling's rows, so it
+/// would excuse this row too: a step of it that stopped matching would leave
+/// one more ignored placeholder and a green target. Skipped as
+/// `prove_d71_rows` is.
+fn prove_the_d175_rust_row() {
+    let args = libtest_mimic::Arguments::from_args();
+    if args.list || args.exact || args.filter.is_some() || !args.skip.is_empty() {
+        return;
+    }
+    let row = "Runs that end early :: A success exit after one scenario has passed and before the others have run is red: in the Rust runner [3]";
+    let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+    clean(&mut cmd);
+    let out = cmd.args(["--exact", row]).output().expect("run the row");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !stdout.contains("test result: ok. 1 passed;") {
+        eprintln!(
+            "features-0.13: the Rust row of the D175 outline did not run and pass:\n{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        exit(1)
+    }
+}
+
 /// The rows of the release notes' table whose names the `@D71` outline does
 /// not hold. Each of their messages is held against the line a run prints; at
 /// the end no row of the table is left that was not.
@@ -1420,6 +1444,7 @@ fn main() {
     suite::child_mode();
     evidence::on_panic();
     prove_d71_rows();
+    prove_the_d175_rust_row();
     prove_name_cases();
     Features::new("scope/0.13/features")
         .feature("whole-sentence-patterns", whole_sentence_steps)
@@ -1500,6 +1525,7 @@ fn main() {
             [
                 "In the JavaScript runner a success exit during a scenario is red and names that scenario",
                 "A clean run that the user's own end hook ends with success stays green",
+                "On Bun through the check a clean run that the user's own end hook ends with success is red, even where no manifest was asked for",
             ],
         )
         .wip_scenarios(
@@ -1535,6 +1561,13 @@ fn main() {
                 "An older manifest survives a run in which <what happens>",
                 "A full run that ends with no manifest of its own in place is red when the project asked for one: <runner>",
             ],
+        )
+        // The same for D175: the Rust runner's row is bound and run
+        // (`prove_the_d175_rust_row` sees that it does), the rows on Node and
+        // on Bun are the sibling's.
+        .wip_scenarios(
+            "runs-that-end-early",
+            ["A success exit after one scenario has passed and before the others have run is red: <where>"],
         )
         // Worded for Bun, whose temporary manifest waits for a check. Their
         // Rust form is of the design tier: src/placing/tests.rs and

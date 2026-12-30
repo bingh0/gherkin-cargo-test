@@ -1,6 +1,8 @@
 Feature: The manifest's integrity
-  A manifest in its real place is a correct and true account of the last
-  complete, verified run. No run ever deletes one. On Bun, where the runner
+  A manifest in its real place is a correct and true account of the full run
+  that placed it. A runner call whose own account is red when it comes to
+  place its manifest places it only if a row of it reads failed; if none
+  does, the earlier one stays. No run ever deletes one. On Bun, where the runner
   cannot see from inside a failure that did not come through a step, the
   manifest waits under a temporary name until a check that runs after the
   tests compares it with how Bun ended and with Bun's own report file. That
@@ -136,9 +138,9 @@ Feature: The manifest's integrity
     And a reader of the manifest finds the earlier manifest unchanged in the real place
 
     Examples:
-      | runner                |
-      | the JavaScript runner |
-      | the Rust runner       |
+      | runner                          |
+      | the JavaScript runner on vitest |
+      | the Rust runner                 |
 
   @D134
   Scenario: A run that is not a full run places no manifest and stays green
@@ -231,12 +233,19 @@ Feature: The manifest's integrity
     And the reader of the verdict finds no mention of "the counter is saved"
     And a reader of the project's folders finds nothing that the earlier run's supervisor wrote
 
-  @D132
+  @D132 @D172
   Scenario: A later run clears only temporary files of its own
     Given the project keeps a file of its own, "scratch.tmp", in its folder
-    And an earlier run was killed and left a temporary file of its own behind
+    And an earlier run was killed more than a minute ago and left a temporary file of its own behind
     When a later run starts in the same project
     Then a reader of the project's folders finds "scratch.tmp" byte-for-byte as it was
+    And the reader finds no temporary file that the earlier run left
+
+  @D172
+  Scenario: A later run leaves another run's young temporary file in place
+    Given another run of the same project wrote a temporary file of its own a moment ago and has not yet moved it into place
+    When a later run starts in the same project
+    Then a reader of the project's folders finds that temporary file byte-for-byte as it was
 
   @D132
   Scenario: A file under the temporary manifest's name that is not the runner's is never touched

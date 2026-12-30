@@ -1,5 +1,5 @@
 // Steps for runs-that-end-early.feature and manifest-integrity.feature (D17,
-// D18, D20, D59, D103, D132, D134), the Rust runner's rows. Included by
+// D18, D20, D59, D103, D132, D134, D172, D175), the Rust runner's rows. Included by
 // tests/features-0.13.rs as a module. Every run is a real child process: this
 // binary again, as the test target of a project in a folder of its own
 // (tests/supervised/project.rs). The other cases, and the exact words of every
@@ -16,6 +16,7 @@ use crate::project::*;
 const SAVED: &str = "the counter is saved";
 const SHOWN: &str = "the counter is shown";
 const CLOSED: &str = "the ledger is closed";
+const SET: &str = "the counter is set";
 const ENDED_EARLY: &str = "error[early-exit]: the process ended early, with code 0, ";
 
 /// How the When runs the suite.
@@ -27,9 +28,10 @@ enum How {
     /// until it came before the copy's own end.
     AfterTheLast,
     /// The exit comes from a thread while the harness is held at the outcome
-    /// of the last scenario, which is the last trial: every scenario has
-    /// passed and every check of the runner's own has ended.
-    AfterEveryTrial,
+    /// of this scenario: it has ended, every trial before it has ended, and no
+    /// later trial has started. The runner's check trials come first, so at
+    /// the last scenario every check of the runner's own has passed.
+    AtOutcomeOf(&'static str),
     /// The copy is held in a scenario and stopped from outside.
     Held,
     CannotStart,
@@ -92,9 +94,9 @@ impl W {
                 let older = self.earlier.clone();
                 until_the_exit_came_first(self.project(), self.mode(), older.as_deref())
             }
-            How::AfterEveryTrial => {
+            How::AtOutcomeOf(title) => {
                 let p = self.project();
-                until_the_exit_came_after(p, SAVED, || p.command(self.mode(), &IN_ORDER))
+                until_the_exit_came_after(p, title, || p.command(self.mode(), &IN_ORDER))
             }
             How::Held => {
                 let (child, _) = self.held.take().expect("a held run");
@@ -225,9 +227,38 @@ pub fn early_steps(reg: &mut StepRegistry<W>) {
         "a suite in which a step ends the process with the failure code 3",
         |ctx, _, _| ctx.world.suite(&[(SAVED, "exit 3"), (SHOWN, "nothing")]),
     );
-    reg.define(r"^the suite runs(?: in either runner)?$", |ctx, _, _| {
-        ctx.world.run();
-    });
+    // D175, the outline's Rust row; its other rows are the sibling's and stay
+    // unbound. "The test file's own code" is a definition of the project's
+    // test target: its thread outlives the scenario that passed and ends the
+    // process before the next one starts.
+    reg.define_exact(
+        "a suite of 3 scenarios in which the test file's own code ends the process with the success code 0 after \"the counter is set\" has passed and before the others have run",
+        |ctx, _, _| {
+            ctx.world.suite(&[(SET, "stall 0"), (SHOWN, "nothing"), (SAVED, "nothing")]);
+            ctx.world.how = How::AtOutcomeOf(SET);
+        },
+    );
+    reg.define_exact(
+        "the reader of the verdict sees one line saying the process ended early, before every scenario had run",
+        |ctx, _, _| {
+            let ran = ctx.world.ran();
+            assert_eq!(ran.said(), [early_short(BEFORE_EVERY_SCENARIO).as_str()]);
+            // With one test thread the harness prints a trial's name before
+            // it runs it: the first was started (the line alone also holds
+            // where none was; that it did not fail, the line says), and the
+            // two others were never started.
+            assert!(ran.stdout.contains(SET), "{}", ran.stdout);
+            for title in [SHOWN, SAVED] {
+                assert!(!ran.stdout.contains(title), "{}", ran.stdout);
+            }
+        },
+    );
+    reg.define(
+        r"^the suite runs(?: in either runner| in the Rust runner)?$",
+        |ctx, _, _| {
+            ctx.world.run();
+        },
+    );
     reg.define_exact(
         "the reader of the verdict sees one line saying the process ended early",
         |ctx, _, _| {
@@ -303,14 +334,13 @@ pub fn early_steps(reg: &mut StepRegistry<W>) {
         |ctx, _, _| assert_eq!(ctx.world.mode(), "plain"),
     );
     reg.define_exact(
-        "after the last scenario has passed, something ends the process with the success code 0",
+        "after the last scenario and every check of the runner's own have passed, something ends the process with the success code 0",
         |ctx, _, _| {
-            // After the amendment of D103 (unit X) a check of the runner's
-            // own that has not ended is no part of a clean run, so the exit
-            // comes after the last trial of all: the last scenario.
+            // The exit comes after the last trial of all, the last scenario:
+            // the check trials come before it.
             ctx.world
                 .suite(&[("one", "nothing"), (SHOWN, "nothing"), (SAVED, "stall 0")]);
-            ctx.world.how = How::AfterEveryTrial;
+            ctx.world.how = How::AtOutcomeOf(SAVED);
         },
     );
     reg.define_exact(
@@ -495,25 +525,24 @@ pub fn manifest_steps(reg: &mut StepRegistry<W>) {
             ctx.world.mode = "manifest";
             ctx.world.suite(&[(SAVED, "nothing")]);
             // Beside the manifest, where the runner looks for its own.
-            ctx.world
-                .project()
-                .write(&format!("features/{}", args[0]), "scratch\n");
+            let name = format!("features/{}", args[0]);
+            ctx.world.project().write(&name, "scratch\n");
+            // As old as the leftover: a young file is spared whatever it is
+            // (D172), and this one is to be spared as the project's own.
+            date_back(ctx.world.project(), &name);
         },
     );
     reg.define_exact(
-        "an earlier run was killed and left a temporary file of its own behind",
+        "an earlier run was killed more than a minute ago and left a temporary file of its own behind",
         |ctx, _, _| {
-            // A kill inside a write cannot be staged from outside: the file is
-            // written here as that kill leaves it, under the runner's name.
+            // The test writes the file as a kill inside a write leaves it. A
+            // real one can be had on Linux (a run under a limit on a file's
+            // size); this one is the test's own idea of the runner's name and
+            // first bytes, and would not follow a change of them.
             let p = ctx.world.project();
-            p.write(TRANSIENT, "{\"run-manifest-pending\":1,\"run\":\"0f8f");
-            // Only an old leftover is cleared: the age is staged on the file.
-            let long_ago = SystemTime::now() - Duration::from_secs(3600);
-            fs::OpenOptions::new()
-                .write(true)
-                .open(p.dir.join(TRANSIENT))
-                .and_then(|file| file.set_modified(long_ago))
-                .expect("date the leftover");
+            p.write(TRANSIENT, CUT_SHORT);
+            // Only an old leftover is cleared (D172).
+            date_back(p, TRANSIENT);
         },
     );
     reg.define_exact("a later run starts in the same project", |ctx, _, _| {
@@ -525,8 +554,44 @@ pub fn manifest_steps(reg: &mut StepRegistry<W>) {
         |ctx, args, _| {
             let p = ctx.world.project();
             assert_eq!(p.read(&format!("features/{}", args[0])), "scratch\n");
-            // And its own is cleared.
-            assert!(!p.dir.join(TRANSIENT).exists());
+        },
+    );
+    reg.define_exact(
+        "the reader finds no temporary file that the earlier run left",
+        |ctx, _, _| {
+            // The later run placed its own manifest, so it came to the
+            // clearing; no file under a transient name is left.
+            let p = ctx.world.project();
+            assert!(p.read(MANIFEST).contains(SAVED), "{}", p.read(MANIFEST));
+            let prefix = format!("{PENDING}.");
+            let left: Vec<String> = p
+                .files()
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| name.starts_with(&prefix))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+        },
+    );
+    // The test writes the file as another run has it before its rename, under
+    // the runner's name, with the time of now. A real run can be held there
+    // from outside (on Linux, a tracer that delays its first rename); as above,
+    // this file would not follow a change of the name or the bytes. A later run that takes
+    // more than a minute to come to its clearing would turn this red.
+    reg.define_exact(
+        "another run of the same project wrote a temporary file of its own a moment ago and has not yet moved it into place",
+        |ctx, _, _| {
+            ctx.world.mode = "manifest";
+            ctx.world.suite(&[(SAVED, "nothing")]);
+            ctx.world.project().write(TRANSIENT, CUT_SHORT);
+        },
+    );
+    reg.define_exact(
+        "a reader of the project's folders finds that temporary file byte-for-byte as it was",
+        |ctx, _, _| {
+            let p = ctx.world.project();
+            assert!(p.read(MANIFEST).contains(SAVED), "{}", p.read(MANIFEST));
+            assert_eq!(p.read(TRANSIENT), CUT_SHORT);
         },
     );
     reg.define_exact(
@@ -557,7 +622,20 @@ pub fn manifest_steps(reg: &mut StepRegistry<W>) {
     );
 }
 
+/// Date a file of the project 90 s back: half a minute past the minute after
+/// which a leftover is old (D172).
+fn date_back(p: &Project, name: &str) {
+    let long_ago = SystemTime::now() - Duration::from_secs(90);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(p.dir.join(name))
+        .and_then(|file| file.set_modified(long_ago))
+        .expect("date the file");
+}
+
 const TRANSIENT: &str = "features/run-manifest.ndjson.pending.0f8fad5b-d9cb-469f-a165-70867728950e";
+/// A transient file cut short while it was written: the runner's first bytes.
+const CUT_SHORT: &str = "{\"run-manifest-pending\":1,\"run\":\"0f8f";
 
 /// A run killed whole while its scenario runs: the supervisor first, so that
 /// it judges nothing, then the copy.

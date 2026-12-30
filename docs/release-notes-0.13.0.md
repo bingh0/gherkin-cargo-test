@@ -383,8 +383,8 @@ names that are printed.
   list gives to that runner only. Proposed for this runner, not yet
   approved.
 - `manifest-placing-failed` when the manifest is in its place and its pending
-  file cannot be removed: words of this runner; the JavaScript runner has none
-  of its own for the case.
+  file cannot be removed: words of this runner, which the JavaScript runner has
+  taken for the case.
 - `GCT_SUPERVISED_RUN`: the name of the variable that tells a copy it is
   supervised. Chosen in the build.
 - `second-run`: a name of this runner only, admitted on 2026-12-29.

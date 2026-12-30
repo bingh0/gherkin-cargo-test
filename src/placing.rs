@@ -15,7 +15,7 @@
 //!
 //! The transient name is `M.pending.<run id>`, this run's alone. A kill
 //! leaves at most a transient file, which a later full run clears once it is
-//! old (D132 as amended on 2026-12-24), and
+//! old (D172, which amends D132), and
 //! `M.pending` as the record of what the run saw. Nothing here removes,
 //! truncates or writes into `M` itself: `M` changes only by the rename of a
 //! whole file over it.
@@ -77,8 +77,8 @@ const MARK_TAIL: &str = "\"}\n";
 const TRANSIENT_HEAD: &[u8] = b"{\"run-manifest";
 
 /// A transient file is a leftover only when it is older than this: a younger one may
-/// be the file another live run is about to rename (D132; D171 as amended on
-/// 2026-12-24).
+/// be the file another live run is about to rename (D172, which amends
+/// D132).
 const LEFTOVER_AGE: Duration = Duration::from_secs(60);
 
 /// Whether a file is old enough to be cleared. The age is the distance between
@@ -221,7 +221,7 @@ fn remove_leftover(path: &Path) -> std::io::Result<()> {
 /// pending file included, is left as it is. So is a leftover that is in use
 /// (`in_use`): it is a live run's, or another run is clearing it at this
 /// instant; and a younger one, which may be the file a live run is about to
-/// rename (D132 as amended on 2026-12-24). A later run clears it if it is still
+/// rename (D172). A later run clears it if it is still
 /// there.
 fn clear_leftovers(real: &Path) -> Result<(), Fault> {
     let pending = pending_path(real);
@@ -308,8 +308,8 @@ fn rename_whole(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Write `text` whole under the run's transient name and rename it over
 /// `target`. The transient file is removed when the write or the rename fails.
-/// "Not found" on the rename is a fault at once, like every other (D171 as
-/// amended on 2026-12-24).
+/// "Not found" on the rename is a fault at once, like every other (D173, which
+/// amends D171).
 fn write_whole(target: &Path, text: &str, transient: &Path) -> Result<(), Fault> {
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -390,8 +390,8 @@ pub(crate) fn place(real: &Path, manifest: &str, run_id: &str) -> Result<(), Fau
 /// Remove the pending file if it still carries this run's id, which is asked
 /// again before each try: a file that was in use may be another run's by then.
 /// The pending file is shared by every run of one manifest, so this call waits
-/// for a file in use, as the others on a shared file do (D171 as amended on
-/// 2026-12-24).
+/// for a file in use, as the others on a shared file do (D173, which amends
+/// D171).
 fn remove_own_pending(real: &Path, run_id: &str) -> Result<(), Fault> {
     let pending = pending_path(real);
     let own = Pending::Ours(run_id.to_string());

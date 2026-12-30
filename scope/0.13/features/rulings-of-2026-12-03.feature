@@ -1,10 +1,12 @@
 Feature: Skips, late failures and red runs, as ruled on 2026-12-03
   A test file's own skip is judged on a full run, on every runtime alike,
   whether or not the run asked for a manifest, and a test file that skips
-  everything is red where the runner can tell it from a name filter. A red
-  run places no manifest, an all-unmet run included. On vitest the manifest
-  waits for the end of the whole run, and on Bun every full run with a
-  manifest goes through the check, whatever runner is bound.
+  everything is red where the runner can tell it from a name filter. A
+  runner call whose own account is red when it comes to place its manifest
+  places it only if a row of it reads failed, so an all-unmet run places
+  none. On vitest the manifest waits for the end of the whole run, and on Bun
+  every full run with a manifest goes through the check, whatever runner is
+  bound.
 
   @D160
   Scenario: A run of one test file is not judged for a scenario the test file itself skips
