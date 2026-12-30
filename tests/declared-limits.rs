@@ -27,6 +27,8 @@ use evidence::Command;
 const CHILD_VAR: &str = "GCT_DECLARED_LIMITS_CHILD";
 const PREFIX: &str = "gherkin-cargo-test: ";
 const MANIFEST: &str = "features/run-manifest.ndjson";
+const PENDING: &str = "features/run-manifest.ndjson.pending";
+const FOREIGN: &str = "another program's file\n";
 
 // --- The child: a project's test target ----------------------------------------
 
@@ -45,6 +47,7 @@ const EXPECTS: &str = "a step joins a thread and expects its panic";
 const OWN_CATCH: &str = "a thread catches its own panic and goes on";
 const SERVES: &str = "a step starts a server beside a job it does not wait for";
 const FAILS_LATE: &str = "a step fails after a while";
+const ASKS: &str = "a step asks for a limit";
 const HOOK_MARK: &str = "the project's hook saw a panic";
 
 /// The step code of a case: only the sentences its feature file holds, since
@@ -107,6 +110,11 @@ fn steps(reg: &mut StepRegistry<World>) {
                 "tasks alive: {}",
                 fs::read_dir("/proc/self/task").expect("the tasks").count()
             );
+        });
+    }
+    if text.contains(ASKS) {
+        reg.define_exact(ASKS, |_, _, _| {
+            gherkin_cargo_test::harness::patience(Duration::from_secs(1));
         });
     }
     // It says that it has started, and fails long after: time for a thread of
@@ -370,6 +378,36 @@ fn child(case: &str) -> ! {
             features().__unsupervised_run_with(&Arguments::from_args());
             exit(0)
         }
+        // A setting that is good in the first process and bad in the second:
+        // `main` gives a variable that is there another value, or the settings
+        // file changes between the two.
+        "value-changed-in-copy" | "file-changed-in-copy" => {
+            let copy = std::env::var_os("GCT_SUPERVISED_RUN").is_some();
+            if case == "value-changed-in-copy" {
+                std::env::set_var("ABDD_TIME_SCALE", if copy { "never" } else { "1" });
+            } else {
+                let file = std::env::current_dir()
+                    .expect("the folder")
+                    .join("settings");
+                let scale = if copy { "never" } else { "1" };
+                fs::write(&file, format!("ABDD_TIME_SCALE={scale}\n")).expect("write it");
+                std::env::set_var("ABDD_MACHINE_ENV", file);
+            }
+            features().run()
+        }
+        // A variable under a new name: the second process takes itself for a
+        // run of its own, and reads the settings first.
+        "name-added-in-copy" | "bad-in-both" => {
+            if case == "bad-in-both" || std::env::var_os("GCT_SUPERVISED_RUN").is_some() {
+                std::env::set_var("ABDD_TIME_SCALE", "never");
+            }
+            features().run()
+        }
+        // As cargo-nextest sets it, in both processes.
+        "manifest-under-nextest" => {
+            std::env::set_var("NEXTEST", "1");
+            features().manifest(MANIFEST).run()
+        }
         "main-catches" => {
             let caught = catch_unwind(|| {
                 Features::new("features").feature("limits", loose).run();
@@ -468,6 +506,10 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
             "Feature: Broken\n  Scenario: broken\n    Given x\n    \"\"\"\n",
         )
         .expect("write the broken feature");
+    }
+    // A file of another program under the manifest's pending name.
+    if name.starts_with("foreign-") {
+        fs::write(dir.join(PENDING), FOREIGN).expect("write the foreign file");
     }
     // A file that does not parse until the definer of the file before it
     // writes it anew.
@@ -1133,6 +1175,137 @@ fn an_unmet_scenario_made_to_run_does_not_withhold_the_manifest() {
     );
 }
 
+/// README, "Known limits", Settings: the first process reads the settings;
+/// a setting that is bad in the second process only stops nothing by itself.
+fn a_bad_setting_of_the_second_process_alone_is_not_refused() {
+    let one = scenario("one", NOTHING);
+    // Bad in the first process, or under a name the second one alone has:
+    // the refusal.
+    for mode in ["bad-in-both", "name-added-in-copy"] {
+        let ran = run(mode, mode, &one, &[]);
+        ran.ends(2);
+        assert!(ran.all().contains("settings error"), "{}", ran.all());
+        assert!(!ran.stdout.contains("running "), "{}", ran.stdout);
+    }
+    for mode in ["value-changed-in-copy", "file-changed-in-copy"] {
+        let ran = run(mode, mode, &one, &[]);
+        ran.ends(0);
+        ran.names_no_refusal();
+        assert!(!ran.all().contains("settings error"), "{}", ran.all());
+        assert!(
+            ran.stdout.contains("test result: ok. 3 passed"),
+            "{}",
+            ran.all()
+        );
+    }
+    // A step that asks for a limit reads the settings there: under both
+    // modes, which shows that the second process did have a bad setting.
+    let asks = scenario("asks", ASKS);
+    for mode in ["value-changed-in-copy", "file-changed-in-copy"] {
+        let ran = run(&format!("{mode}-asks"), mode, &asks, &[]);
+        ran.ends(101);
+        assert!(ran.all().contains("is not a time factor"), "{}", ran.all());
+    }
+    the_readme_says("stops nothing unless a step asks: the run can be green");
+}
+
+/// README, "Known limits", The manifest: with cargo-nextest's variable set, a
+/// file of another program under the pending name is not refused.
+fn under_nextest_a_foreign_pending_file_is_not_refused() {
+    let one = scenario("one", NOTHING);
+    let left = |ran: &Ran| {
+        assert_eq!(
+            fs::read_to_string(ran.dir.join(PENDING)).expect("the file"),
+            FOREIGN
+        );
+        assert!(!ran.dir.join(MANIFEST).exists(), "no manifest");
+    };
+    // Without the variable it is the refusal.
+    let ran = run("foreign-plain", "manifest", &one, &[]);
+    ran.ends(101);
+    assert!(
+        ran.all().contains("error[foreign-pending-file]"),
+        "{}",
+        ran.all()
+    );
+    left(&ran);
+    // As cargo-nextest runs one scenario.
+    let args = ["Limits :: one", "--exact"];
+    let ran = run("foreign-exact", "manifest-under-nextest", &one, &args);
+    ran.ends(0);
+    ran.names_no_refusal();
+    assert!(
+        ran.stdout.contains("test result: ok. 1 passed"),
+        "{}",
+        ran.all()
+    );
+    left(&ran);
+    // Without `--exact` too: red by the manifest's own test, not by the file.
+    let ran = run("foreign-all", "manifest-under-nextest", &one, &[]);
+    ran.ends(101);
+    assert!(
+        ran.all().contains("requires a single-process full run"),
+        "{}",
+        ran.all()
+    );
+    ran.names_no_refusal();
+    left(&ran);
+    the_readme_says("So cargo-nextest's run of one scenario is green over it.");
+}
+
+/// README, "Not yet true in 0.13.0": a scenario with no step code that nobody
+/// holds is red only where the selection lets the check run.
+fn a_selection_without_the_check_passes_over_a_scenario_with_no_step_code() {
+    let two = scenario("good", NOTHING) + &scenario("new", "a sentence nobody defines");
+    // The whole run is red, by the check.
+    let ran = run("unbound-whole", "run", &two, &[]);
+    ran.ends(101);
+    assert!(
+        ran.stdout
+            .contains("step definitions are complete and unambiguous"),
+        "{}",
+        ran.all()
+    );
+    // A filter that reaches the scenario itself, by the feature's title,
+    // ignores it; one that does not reach it leaves it out.
+    for (name, args, ignored) in [
+        ("unbound-skip", &["--skip", "step definitions"][..], 1),
+        ("unbound-filter", &["good"][..], 0),
+        ("unbound-title", &["Limits"][..], 1),
+    ] {
+        let ran = run(name, "run", &two, args);
+        ran.ends(0);
+        ran.names_no_refusal();
+        assert!(ran.stdout.contains("test result: ok. "), "{}", ran.all());
+        assert!(!ran.stdout.contains("FAILED"), "{}", ran.all());
+        let count = format!("; {ignored} ignored;");
+        assert!(ran.stdout.contains(&count), "{}", ran.all());
+    }
+    // No scenario ran: red, though the checks passed.
+    let ran = run("unbound-alone", "run", &two, &["new"]);
+    ran.ends(101);
+    assert!(
+        ran.all().contains("matched only ignored scenarios"),
+        "{}",
+        ran.all()
+    );
+    the_readme_says(
+        "the scenario is then ignored or left out, and the run is green if at least one \
+         scenario ran and what ran passed.",
+    );
+}
+
+/// README, "Known limits", An early end: the moment of a lost report. A run
+/// that owed a manifest is green there too, once its second process has said
+/// that it finished. No run here: the moment lies between two neighbouring
+/// statements of `src/supervise.rs`, so this pins the sentence alone.
+fn the_readme_says_that_a_placed_manifest_does_not_rule_out_a_lost_refusal() {
+    the_readme_says(
+        "and either the run owed no manifest or the second process had already said that it \
+         finished (its manifest is then placed), the run can be green over a refusal",
+    );
+}
+
 fn main() {
     if let Ok(case) = std::env::var(CHILD_VAR) {
         child(&case);
@@ -1251,6 +1424,22 @@ fn main() {
         (
             "an unmet scenario made to run does not withhold the manifest",
             an_unmet_scenario_made_to_run_does_not_withhold_the_manifest,
+        ),
+        (
+            "a bad setting of the second process alone is not refused",
+            a_bad_setting_of_the_second_process_alone_is_not_refused,
+        ),
+        (
+            "under nextest a foreign pending file is not refused",
+            under_nextest_a_foreign_pending_file_is_not_refused,
+        ),
+        (
+            "a selection without the check passes over a scenario with no step code",
+            a_selection_without_the_check_passes_over_a_scenario_with_no_step_code,
+        ),
+        (
+            "the readme says that a placed manifest does not rule out a lost refusal",
+            the_readme_says_that_a_placed_manifest_does_not_rule_out_a_lost_refusal,
         ),
     ];
     // The device that is always full is Linux's.

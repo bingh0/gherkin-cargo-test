@@ -340,9 +340,10 @@ waiting code of its own.
   `ABDD_MACHINE_ENV` names a file (even one that sets nothing), `run()` prints
   one line to stderr first, for example
   `gherkin-cargo-test: patience x3 (default 3 x machine 1); ABDD_TIME_SCALE unset`.
-  With none of these, a run prints nothing new. A bad setting stops any
-  project's run there, before any trial, with exit status 2, whether or not
-  the project uses `harness`.
+  With none of these, a run prints nothing new. A bad setting that the first
+  process of the run reads stops any project's run there, before any trial,
+  with exit status 2, whether or not the project uses `harness` (one that only
+  the second process has does not: [Known limits](#known-limits)).
 
 ### Debug-build hot spots
 
@@ -803,7 +804,8 @@ detached.**
   to a second temporary file, renames it over the manifest and removes the
   pending file, so a reader finds the whole old manifest or the whole new one,
   never a fragment. A file under the pending name that does not carry the runner's
-  mark is not touched: `error[foreign-pending-file]`, and no scenario runs.
+  mark is not touched: `error[foreign-pending-file]`, and no scenario runs
+  (under cargo-nextest it is not refused: [Known limits](#known-limits)).
 - **Ignore two patterns in git**: `*.ndjson.pending` and `*.ndjson.pending.*`.
   A killed run, a failed placing, an exit or a refusal that a left-over thread
   makes after the copy wrote it, a second call of `run()` that comes after the
@@ -1216,7 +1218,8 @@ the fault is:
   thread that keeps the lock of standard error, a destructor that waits for a
   thread or that takes that long), the copy is aborted: `copy-stopped` names
   that end (on Windows the exit status is then the abort's code), and the line
-  of `copy-report-failed` may be missing.
+  of `copy-report-failed` may be missing. The cases in which this does not
+  hold are under [Known limits](#known-limits).
 - **Under a selection that leaves the failing test out** (a name filter,
   `--skip`, `--exact`, `--ignored`, `--list`) or under `--bench`, which runs
   no test: the refusal is printed once at the end of the run, and the exit
@@ -1387,6 +1390,21 @@ adds nothing against deliberate deception.
 - A run whose copy cannot write its report ends at that moment: the clean-up of
   the scenarios still running does not run, and a process that one of them
   started is left running.
+- The abort that ends a held copy after a lost report needs a thread. Where
+  none can be started (a starved system), a held lock of standard error, or a
+  destructor that waits, hangs the run.
+- A green run cannot be ruled out in one moment. An exit that comes between
+  the report that could not be written and the emptying of the run's file, two
+  neighbouring statements, ends the copy with its own code, and the run is
+  judged from the reports written before. Where that code is 0, every
+  scenario and every check of the runner's own had been reported, and either
+  the run owed no manifest or the second process had already said that it
+  finished (its manifest is then placed), the run can be green over a refusal
+  whose report was the lost one.
+- Where the supervising process cannot read the run's file after the second
+  process has ended, the run is red (`copy-stopped`, with the second
+  process's code when that is not 0) and no manifest is placed. The line says
+  that the second process ended before it finished, which can be untrue.
 - An interrupt or a kill that reaches both processes ends them with no line
   from the runner. The run is not green: the system records how the test
   process ended. A signal sent to the supervising process alone leaves the
@@ -1435,6 +1453,9 @@ adds nothing against deliberate deception.
   `--help`. Two versions of this crate in one test binary do not know of each
   other's `run()`. `run` taken as a function value does not give your line as
   the place.
+- A second call of `run()` in the first process, from a thread that holds the
+  lock of standard error, hangs the run: the call never returns, so the lock
+  is never released, and the first process waits for it to print its line.
 - The words of `early-exit` name a step also where a thread that outlived its
   step made the exit, while another scenario was running. They say "let the
   step fail" also where a step had failed and the exit came before the end of
@@ -1542,6 +1563,15 @@ adds nothing against deliberate deception.
   (each bad part reads `U+FFFD`), so a definer or a held entry meant for another
   file can take it, and the run passes. Refused from 0.14.
 
+**Settings** (see [Waiting](#waiting)).
+
+- The first process of a run reads the settings and refuses a bad one. The
+  second reads them again only when a step asks. So a setting that is good in
+  the first and bad in the second stops nothing unless a step asks: the run
+  can be green. It takes a variable that is there already and that `main`
+  gives another value in the second process, or a settings file that changes
+  between the two.
+
 **Host needs** (see [Host needs](#host-needs-a-scenario-this-host-cannot-run)).
 
 - Two test targets, or two processes, that declare one need differently are
@@ -1604,6 +1634,12 @@ adds nothing against deliberate deception.
 - A World whose `default` panics leaves its scenario with no row, and the
   manifest is withheld with no line that says so ([When the manifest is
   placed](#when-the-manifest-is-placed-and-when-it-is-withheld)).
+- With `NEXTEST` or `NEXTEST_EXECUTION_MODE` set, a file of another program
+  under `<manifest>.pending` is not refused (`foreign-pending-file`): the file
+  is not touched, the scenarios run and no manifest is written. So
+  cargo-nextest's run of one scenario is green over it. `--exact` is not
+  needed for this; a wider run is red by the manifest's own test
+  ([The run manifest](#the-run-manifest)), where the selection lets it run.
 - A runner that starts a process for each test and sets none of cargo-nextest's
   variables is not recognised: a manifest asked for is then never written, and
   nothing says so ([The run manifest](#the-run-manifest)).
@@ -1647,6 +1683,12 @@ release closes it.
   not run. A `@skip` or an unbound one has its label in cargo's list and no
   more.
 - A run under a name filter or `--skip` does not say that it was a selected one.
+- A scenario with a sentence that has no step code, and that no register
+  holds, turns a whole run red by the check `step definitions are complete and
+  unambiguous`. A selection can leave that check out (`--skip "step
+  definitions"`, or a name filter that does not reach the check, such as the
+  feature's title): the scenario is then ignored or left out, and the run is
+  green if at least one scenario ran and what ran passed.
 - The line of an early exit names none of the scenarios that the run never
   reached. Where a feature file is broken, no line says that the scenarios of
   the other files ran.

@@ -511,6 +511,14 @@ The README states every limit in one place:
   `run()` and that ends that process with code 0 ends the run green.
 - An early end is seen by `run()` only. A call of `run()` that would have come
   after the first run ended is never made.
+- A setting (`ABDD_TIME_SCALE`, `ABDD_MACHINE_ENV`) that is bad in the second
+  process only is not refused.
+- With cargo-nextest's variable set, a file of another program under the
+  manifest's pending name is not refused.
+- A lost report, a starved system or a second `run()` that holds the lock of
+  standard error can hang a run; in one moment of a lost report a run can be
+  green over a refusal. A run's file that cannot be read is called
+  `copy-stopped`.
 - `--list` of a test target with a refusal other than `all-unmet` and
   `unused-need`, or with a feature file or folder at fault, ends with exit
   status 101, so cargo-nextest cannot list such a target.
@@ -521,7 +529,9 @@ The README states every limit in one place:
   the folder is `@skip` or held, is green, its manifest is placed, and no line
   says so (red from 0.14). The runner runs no lint. It has no line of its own
   for a `@skip` or held scenario (cargo's list shows a label), nor for a run
-  that was a selected one. An early end names none of the scenarios it never
+  that was a selected one. A selection that leaves out the check of step
+  definitions can be green over a scenario with no step code that no register
+  holds. An early end names none of the scenarios it never
   reached, and a broken feature file does not say that the scenarios of the good
   file beside it ran. A keyword written nearly right (`scenario:`, `then`) is
   dropped with no line; `gct-lint --strict` reports it. The whole list, "Not yet

@@ -59,8 +59,9 @@
 //! it uses this module. It prints one line to stderr naming the factors and
 //! where each came from when a project default is set, `ABDD_TIME_SCALE` has a
 //! value, or `ABDD_MACHINE_ENV` names a file (even one that sets nothing). A
-//! settings error stops any project's run there, before any trial, with exit
-//! status 2.
+//! settings error that the first process of the run reads stops any project's
+//! run there, before any trial, with exit status 2. The second process reads
+//! the settings again only when a step asks (the README, "Known limits").
 //!
 //! # The cause line
 //!

@@ -3693,7 +3693,8 @@ impl Features {
     /// The settings are resolved for every project, whether or not it uses
     /// `harness`. A settings error (`ABDD_TIME_SCALE` not a number from 0.01
     /// to 1000, an `ABDD_MACHINE_ENV` that is relative or names a file that is
-    /// malformed on an `ABDD_` line or cannot be read) stops any project's run
+    /// malformed on an `ABDD_` line or cannot be read) that the first process
+    /// of the run reads stops any project's run
     /// before any trial, with exit status 2: like a second filter, the run as
     /// configured cannot mean anything, and 101 would read as a run that
     /// happened and failed. Without an error, one line on stderr names the
