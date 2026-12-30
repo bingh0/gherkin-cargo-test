@@ -376,7 +376,7 @@ fn filter_guard_cases(failures: &mut Vec<String>) {
             &case,
             &r,
             &format!(
-                "gherkin-cargo-test: the filter \"{filter}\" matched only ignored scenarios in {dir}; nothing ran"
+                "gherkin-cargo-test: the filter \"{filter}\" matched only ignored scenarios in {dir}; no scenario ran"
             ),
             &[],
         );
@@ -531,9 +531,71 @@ fn filter_guard_cases(failures: &mut Vec<String>) {
         failures,
         "skip: only ignored left",
         &r,
-        "gherkin-cargo-test: the selection --skip \"step def\" matched only ignored scenarios in tests/fixtures/skip; nothing ran",
+        "gherkin-cargo-test: the selection --skip \"step def\" matched only ignored scenarios in tests/fixtures/skip; no scenario ran",
         &[],
     );
+
+    // --bench: the harness counts the runner's own checks as ignored too. A
+    // filter that reaches a check only matched no scenario; one that reaches a
+    // scenario left it parked.
+    let bench = |filter: &str| Arguments {
+        bench: true,
+        ..filtered(filter)
+    };
+    let r = guarded(good(), &bench("step definitions"));
+    expect_counts(failures, "filter: --bench, a check only", &r, 0, 0, 1);
+    expect_refusal(
+        failures,
+        "filter: --bench, a check only",
+        &r,
+        "gherkin-cargo-test: the filter \"step definitions\" ran no scenario in tests/fixtures/good;",
+        &[],
+    );
+    let r = guarded(good(), &bench("bound and passing"));
+    expect_counts(failures, "filter: --bench, a scenario", &r, 0, 0, 1);
+    expect_refusal(
+        failures,
+        "filter: --bench, a scenario",
+        &r,
+        "gherkin-cargo-test: the filter \"bound and passing\" matched only ignored scenarios in tests/fixtures/good; no scenario ran",
+        &[],
+    );
+
+    // Under --bench no flag about ignored tests makes a scenario run: one that
+    // the filter reaches is left parked beside them too.
+    for (case, build, filter, ignored, dir) in [
+        (
+            "filter: --bench --include-ignored, a scenario",
+            good as fn() -> Features,
+            "bound and passing",
+            false,
+            "tests/fixtures/good",
+        ),
+        (
+            "filter: --bench --ignored, a parked scenario",
+            skip_fixture as fn() -> Features,
+            "would explode",
+            true,
+            "tests/fixtures/skip",
+        ),
+    ] {
+        let args = Arguments {
+            ignored,
+            include_ignored: !ignored,
+            ..bench(filter)
+        };
+        let r = guarded(build(), &args);
+        expect_counts(failures, case, &r, 0, 0, 1);
+        expect_refusal(
+            failures,
+            case,
+            &r,
+            &format!(
+                "gherkin-cargo-test: the filter \"{filter}\" matched only ignored scenarios in {dir}; no scenario ran"
+            ),
+            &[],
+        );
+    }
 
     // --list: a selection that lists nothing gets a note, never a refusal.
     let r = guarded(
@@ -696,6 +758,14 @@ fn child_mode() {
             exit(0);
         }
         "patience" => Features::new("tests/fixtures/patience").feature("patience", patience_steps),
+        "noscenarios" => Features::new("tests/fixtures/noscenarios")
+            .feature("header-only", |_reg: &mut StepRegistry<World>| {}),
+        "parse-error" => Features::new("tests/fixtures/parse-error")
+            .feature("bad", |_reg: &mut StepRegistry<World>| {})
+            .feature("ok", value_steps),
+        "missing-dir" => Features::new("tests/fixtures/does-not-exist"),
+        "unreadable-file" => Features::new(std::env::var_os(FAULT_DIR).expect(FAULT_DIR))
+            .feature("counter", value_steps),
         other => {
             eprintln!("guard-proof: unknown child case {other:?}");
             exit(3);
@@ -784,6 +854,57 @@ fn expect_shown(failures: &mut Vec<String>, case: &str, shown: &str, what: &str,
             evidence::tell()
         ));
     }
+}
+
+/// The folder of the child case `unreadable-file`.
+const FAULT_DIR: &str = "GCT_GUARD_FAULT_DIR";
+
+/// A fault of the folder or of a file is on the process's record, so each case
+/// is a child of its own: (passed, failed) is libtest's count of its trials.
+fn fault_cases(failures: &mut Vec<String>, token: &std::path::Path) {
+    let dir = std::env::temp_dir().join(format!("gct-guards-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let folder = dir.display().to_string();
+    let file = dir.join("counter.feature");
+    // A folder under a feature file's name, which no user can read as a file.
+    std::fs::create_dir_all(&file).expect("mkdir");
+    // Fixture, passed, failed, what the failing trial says.
+    let cases = [
+        // A Feature with no scenarios (header + narrative) is a parse error:
+        // a file that registers nothing must never read as passing. The
+        // orphan guard passes.
+        ("noscenarios", 1, 1, "test header-only :: parses"),
+        // A parse error fails as its own trial WITHOUT silencing sibling
+        // features: orphan, ok's binding and ok's scenario pass.
+        ("parse-error", 3, 1, "test bad :: parses"),
+        // A feature directory that doesn't exist: one loud failing trial,
+        // never a silently empty (vacuously green) suite.
+        ("missing-dir", 0, 1, "test the feature directory is missing"),
+        ("unreadable-file", 1, 1, "cannot read "),
+    ];
+    for (fixture, passed, failed, says) in cases {
+        let case = format!("fault: {fixture}");
+        let out = run_child_env(token, fixture, &[], &[(FAULT_DIR, &folder)]);
+        let shown = format!("stdout {:?}, stderr {:?}", out.stdout, out.stderr);
+        let counts = format!("{passed} passed; {failed} failed; 0 ignored");
+        expect_shown(
+            failures,
+            &case,
+            &shown,
+            "exit code 101",
+            out.code == Some(101),
+        );
+        for wanted in [counts.as_str(), says] {
+            expect_shown(
+                failures,
+                &case,
+                &shown,
+                &format!("stdout contains {wanted:?}"),
+                out.stdout.contains(wanted),
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).expect("cleanup");
 }
 
 /// What a failing step's failure looks like in the real runner's output: the
@@ -1400,6 +1521,7 @@ fn process_cases(failures: &mut Vec<String>) {
         }
     }
 
+    fault_cases(failures, &token);
     role_line_cases(failures, &token);
     waiting_cases(failures, &token);
 
@@ -1772,31 +1894,6 @@ fn main() {
         0,
     );
 
-    // A Feature with no scenarios (header + narrative) is a parse error, so
-    // it fails as the feature's "parses" trial — a file that registers
-    // nothing must never read as passing.
-    check(
-        &mut failures,
-        "noscenarios",
-        run(Features::new("tests/fixtures/noscenarios")
-            .feature("header-only", |_reg: &mut StepRegistry<World>| {})),
-        1, // orphan guard
-        1, // header-only :: parses
-        0,
-    );
-
-    // A parse error fails as its own trial WITHOUT silencing sibling features.
-    check(
-        &mut failures,
-        "parse-error",
-        run(Features::new("tests/fixtures/parse-error")
-            .feature("bad", |_reg: &mut StepRegistry<World>| {})
-            .feature("ok", value_steps)),
-        3, // orphan + ok binding + ok scenario
-        1, // bad :: parses
-        0,
-    );
-
     // Deferred cleanup runs even though the scenario's last step fails, and
     // the reported failure is the step's (failure outranks cleanup).
     DEFER_RAN.store(false, Ordering::SeqCst);
@@ -1821,34 +1918,6 @@ fn main() {
     if !DEFER_RAN.load(Ordering::SeqCst) {
         failures
             .push("defer-on-failure: deferred cleanup did not run after the step failure".into());
-    }
-
-    // A feature directory that doesn't exist: one loud failing trial, never a
-    // silently empty (vacuously green) suite.
-    check(
-        &mut failures,
-        "missing-dir",
-        run(Features::new("tests/fixtures/does-not-exist")),
-        0,
-        1, // "feature directory is readable"
-        0,
-    );
-
-    // An unreadable feature FILE: its "parses" trial fails; the orphan guard
-    // still passes. (Permission bits — unix only.)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("gct-guards-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let file = dir.join("counter.feature");
-        std::fs::copy("tests/fixtures/good/counter.feature", &file).expect("copy");
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let c = run(Features::new(&dir).feature("counter", value_steps));
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
-            .expect("chmod back");
-        std::fs::remove_dir_all(&dir).expect("cleanup");
-        check(&mut failures, "unreadable-file", c, 1, 1, 0); // orphan guard passes; "counter :: parses" fails
     }
 
     filter_guard_cases(&mut failures);

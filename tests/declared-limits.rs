@@ -40,6 +40,7 @@ const CATCHES: &str = "a step defines a loose pattern and catches the refusal";
 const FAILS: &str = "a step fails";
 const CATCHES_ANOTHER: &str = "a step defines another loose pattern and catches the refusal";
 const OWN_RUN_FAILS: &str = "a step runs a failing run of its own";
+const EXITS: &str = "a step ends the process with 0";
 
 /// The step code of a case: only the sentences its feature file holds, since
 /// the runner refuses a definition that no scenario uses.
@@ -73,6 +74,9 @@ fn steps(reg: &mut StepRegistry<World>) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
+    }
+    if text.contains(EXITS) {
+        reg.define_exact(EXITS, |_, _, _| exit(0));
     }
     if text.contains(FAILS) {
         reg.define_exact(FAILS, |_, _, _| panic!("a step that fails"));
@@ -168,10 +172,30 @@ impl Default for FirstFails {
     }
 }
 
+/// A project whose definer for `limits` writes `zz.feature` anew, with `tag`
+/// on its scenario, and whose host lacks the need `net`.
+fn mending(tag: &'static str) -> Features {
+    Features::new("features")
+        .feature("limits", move |reg: &mut StepRegistry<World>| {
+            fs::write(
+                "features/zz.feature",
+                format!("Feature: Mended\n{tag}{}", scenario("late", NOTHING)),
+            )
+            .expect("mend the file");
+            reg.define_exact(NOTHING, |_, _, _| {});
+        })
+        .feature("zz", |reg: &mut StepRegistry<World>| {
+            reg.define_exact(NOTHING, |_, _, _| {});
+        })
+        .need("net", "These scenarios need a network.", || false)
+}
+
 fn child(case: &str) -> ! {
     let features = || Features::new("features").feature("limits", steps);
     match case {
         "run" => features().run(),
+        "mend-every" => mending("").every_need_met().run(),
+        "mend-all" => mending("  @needs:net\n").run(),
         "manifest" => features().manifest(MANIFEST).run(),
         "manifest-bad-world" => Features::new("features")
             .feature("limits", |reg: &mut StepRegistry<FirstFails>| {
@@ -195,6 +219,13 @@ fn child(case: &str) -> ! {
                 report.conclusion.num_failed,
                 report.refusal.is_some()
             );
+            exit(0)
+        }
+        "run-with-twice" => {
+            let first = features().__unsupervised_run_with(&Arguments::from_args());
+            println!("first: failed={}", first.conclusion.num_failed);
+            let second = Features::new("inner").__unsupervised_run_with(&Arguments::from_args());
+            println!("second: failed={}", second.conclusion.num_failed);
             exit(0)
         }
         // The tests run by the caller itself, all of them.
@@ -322,13 +353,24 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
         format!("Feature: Limits\n{scenarios}"),
     )
     .expect("write the feature");
+    #[cfg(unix)]
+    if name == "lock-link" {
+        std::os::unix::fs::symlink("user@host.1", dir.join("features/.#limits.feature"))
+            .expect("make the lock link");
+    }
     // A second file, which does not parse.
-    if name == "skip-parses" {
+    if ["later", "early", "not-early"].contains(&name) {
         fs::write(
             dir.join("features/broken.feature"),
             "Feature: Broken\n  Scenario: broken\n    Given x\n    \"\"\"\n",
         )
         .expect("write the broken feature");
+    }
+    // A file that does not parse until the definer of the file before it
+    // writes it anew.
+    if name.starts_with("mend-") {
+        fs::write(dir.join("features/zz.feature"), "no feature here\n")
+            .expect("write the file to mend");
     }
     // The second folder of `loop-over-folders`, with a broken scenario.
     if name == "loop" {
@@ -695,14 +737,64 @@ fn a_value_for_the_steps_taken_before_a_move_is_not_seen() {
     assert!(ran.stdout.contains("Limits :: the value"), "{}", ran.all());
 }
 
-/// README, "Known limits", The manifest: the `parses` check of a broken file
-/// left out by `--skip`.
-fn a_broken_file_is_green_when_its_check_is_skipped() {
-    let good = scenario("good", NOTHING);
-    let ran = run("skip-parses", "manifest", &good, &["--skip", "parses"]);
-    ran.ends(0);
-    assert!(!ran.dir.join(MANIFEST).exists(), "{}", ran.all());
-    assert_eq!(ran.said(), Vec::<String>::new());
+/// README, "Known limits": an editor's lock link beside an unsaved feature
+/// file has a feature file's name and cannot be read, so a run of a part of
+/// the folder is red too.
+#[cfg(unix)]
+fn an_editors_lock_link_turns_a_filtered_run_red() {
+    let ran = run("lock-link", "run", &scenario("good", NOTHING), &["good"]);
+    ran.ends(101);
+    assert!(ran.stdout.contains("Limits :: good"), "{}", ran.all());
+    let said = ran.said();
+    assert_eq!(said.len(), 1, "{}", ran.all());
+    assert!(
+        said[0].starts_with("cannot read features/.#limits.feature: "),
+        "{}",
+        said[0]
+    );
+}
+
+/// README, "Faults of a file or of the folder": where the run ends early and
+/// the selection left the file's check out, the fault is not said.
+fn an_early_end_says_that_and_not_the_fault_of_a_file() {
+    // The same folder and selection with a step that returns: the fault is said.
+    let ran = run("not-early", "run", &scenario("good", NOTHING), &["good"]);
+    ran.ends(101);
+    assert!(ran.all().contains("broken.feature"), "{}", ran.all());
+    let ran = run("early", "run", &scenario("good", EXITS), &["good"]);
+    ran.ends(101);
+    // The line follows the harness's own on stdout.
+    assert!(ran.all().contains("error[early-exit]"), "{}", ran.all());
+    assert!(!ran.all().contains("broken.feature"), "{}", ran.all());
+}
+
+/// README, "Feature files": a definer that rewrites a file which did not parse,
+/// between the runner's two readings of it, leaves `host-lacks-need` and
+/// `all-unmet` unsaid, and the run is green.
+fn a_definer_that_mends_a_file_leaves_a_refusal_of_needs_unsaid() {
+    let tagged = format!("  @needs:net\n{}", scenario("good", NOTHING));
+    for mode in ["mend-every", "mend-all"] {
+        let ran = run(mode, mode, &tagged, &[]);
+        ran.ends(0);
+        assert!(
+            ran.said().iter().any(|l| l.contains("unmet: ")),
+            "{}",
+            ran.all()
+        );
+        ran.names_no_refusal();
+        assert!(!ran.all().contains("zz.feature:2"), "{}", ran.all());
+    }
+}
+
+/// The unsupervised seam: a fault of a folder or a file is on the process's
+/// record, so a later call in the same process, over a sound folder too, is
+/// stopped, by an unwind that prints nothing.
+fn the_seam_stops_a_later_run_after_a_broken_file_without_a_line() {
+    let ran = run("later", "run-with-twice", &scenario("good", NOTHING), &[]);
+    ran.ends(101);
+    assert!(ran.stdout.contains("first: failed=1"), "{}", ran.all());
+    assert!(!ran.stdout.contains("second: "), "{}", ran.all());
+    assert!(!ran.all().contains("panicked at"), "{}", ran.all());
 }
 
 /// README, "When the manifest is placed": a scenario whose World's `default`
@@ -790,7 +882,8 @@ fn main() {
         child(&case);
     }
     evidence::on_panic();
-    let cases: [(&str, fn()); 20] = [
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cases: Vec<(&str, fn())> = vec![
         (
             "a thread still running at the end is not seen",
             a_thread_still_running_at_the_end_is_not_seen,
@@ -852,8 +945,16 @@ fn main() {
             a_value_for_the_steps_taken_before_a_move_is_not_seen,
         ),
         (
-            "a broken file is green when its check is skipped",
-            a_broken_file_is_green_when_its_check_is_skipped,
+            "an early end says that and not the fault of a file",
+            an_early_end_says_that_and_not_the_fault_of_a_file,
+        ),
+        (
+            "a definer that mends a file leaves a refusal of needs unsaid",
+            a_definer_that_mends_a_file_leaves_a_refusal_of_needs_unsaid,
+        ),
+        (
+            "the seam stops a later run after a broken file without a line",
+            the_seam_stops_a_later_run_after_a_broken_file_without_a_line,
         ),
         (
             "a World that panics withholds the manifest without a line",
@@ -872,6 +973,12 @@ fn main() {
             one_message_for_every_filter_that_reached_only_parked_scenarios,
         ),
     ];
+    // A link that leads nowhere is made here on Unix only.
+    #[cfg(unix)]
+    cases.push((
+        "an editor's lock link turns a filtered run red",
+        an_editors_lock_link_turns_a_filtered_run_red,
+    ));
     let trials = cases
         .into_iter()
         .map(|(name, case)| {

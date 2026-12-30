@@ -10,7 +10,7 @@
 use std::fs;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{exit, Stdio};
 use std::time::{Duration, Instant};
 
@@ -773,45 +773,39 @@ fn a_failed_check_then_an_exit_with_0() {
             assert_eq!(p.read(MANIFEST), OLDER);
         }
     }
-    // A file that does not parse, whose check had not run yet: the check was
-    // due, so the run is red (the amendment of D103); with a manifest asked
-    // for it is red under the name of the manifest alone (D134).
+    // A file that does not parse, whose check had not run yet: the file is on
+    // record, so the run was red already, with a manifest asked for or not.
     let p = Project::new(&[("one", "later 0")]).with_a_long_last_check();
     p.write("features/zz.feature", broken);
     // Come later, that check has run and failed, as in the cases above.
     let zz = "zz :: parses";
-    until_the_exit_came_before(&p, "plain", zz).is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
-    until_the_exit_came_before(&p, "manifest", zz).is(101, &[UNPLACED]);
+    until_the_exit_came_before(&p, "plain", zz).is(101, &[&ended]);
+    until_the_exit_came_before(&p, "manifest", zz).is(101, &[&ended]);
     assert_eq!(p.read(MANIFEST), OLDER);
 }
 
-/// The check of a folder with no feature file is a check of the runner's own
-/// too: failed, or not yet run, it is not followed by a green run (D17, D134,
-/// the amendment of D103). A `--list` run is no full run and runs no check, so
-/// an early end of it says nothing about its manifest or its checks.
+/// A folder with no feature file is on record: its check failed, not yet run or
+/// left out, an exit with 0 is never followed by a green run (D17, D134, the
+/// amendment of D103), and the line is that of a run that was red already.
 #[cfg(target_os = "linux")]
 fn a_folder_fault_then_an_exit_with_0() {
     // Room for the trial's own lines, not for the report of the failure.
     const AFTER_THE_CHECK: usize = 65536 - 90;
     let p = Project::new(&THREE);
     fs::remove_file(p.dir.join("features/counter.feature")).unwrap();
+    let ended = stopped("ended with code 0", "");
     for mode in ["plain", "manifest"] {
         let ran = blocked_at(&p, p.command(mode, &[]), AFTER_THE_CHECK);
         assert!(ran.stdout.contains("... FAILED"), "{}", ran.stdout);
-        ran.is(101, &[&stopped("ended with code 0", "")]);
+        ran.is(101, &[&ended]);
     }
-    blocked_at_once(&p, p.command("manifest", &[])).is(101, &[UNPLACED]);
-    // No manifest asked for: the exit left out the one check that was due
-    // (the amendment of D103). Under `--list` none is due, and no scenario
-    // was to run: red all the same, as under `--bench`.
-    blocked_at_once(&p, p.command("plain", &[])).is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
-    let ended = stopped("ended with code 0", "");
+    blocked_at_once(&p, p.command("manifest", &[])).is(101, &[&ended]);
+    blocked_at_once(&p, p.command("plain", &[])).is(101, &[&ended]);
     blocked_at_once(&p, p.command("plain", &["--list"])).is(101, &[&ended]);
     blocked_at_once(&p, p.command("manifest", &["--list"])).is(101, &[&ended]);
     // Neither is a full run: no manifest is owed, whatever was asked for.
     blocked_at_once(&p, p.command("manifest", &["--bench"])).is(101, &[&ended]);
-    blocked_at_once(&p, p.command("manifest", &["--skip", "nothing"]))
-        .is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
+    blocked_at_once(&p, p.command("manifest", &["--skip", "nothing"])).is(101, &[&ended]);
 
     // The same for a `--list` run with a file that does not parse.
     let p = Project::new(&[]);
@@ -2961,6 +2955,134 @@ fn one_run_is_not_refused() {
     p.run("seam-then-run", &[]).is(0, &[&line, &line]);
 }
 
+// --- A fault of the folder or of a file, under every selection -----------------
+
+/// The arguments of one column, and whether the failing trial runs under them:
+/// of a file (`<file> :: parses`) and of the folder.
+const FAULT_SELECTIONS: [(&[&str], bool, bool); 12] = [
+    (&[], true, true),
+    (&["one"], false, false),
+    (&["no such scenario"], false, false),
+    (&["--skip", "parses"], false, true),
+    // Each fault of the folder has a title that begins "the feature".
+    (&["--skip", "the feature"], true, false),
+    (&["--exact", "The counter :: one"], false, false),
+    (&["--ignored"], false, false),
+    (&["--include-ignored"], true, true),
+    (&["--bench"], false, false),
+    (&["--bench", "one"], false, false),
+    (&["--list"], false, false),
+    (&["--list", "--ignored"], false, false),
+];
+
+/// One row: each selection and cargo-nextest's one process for a trial is red,
+/// says the fault once (on stdout where its trial runs, else on stderr) and
+/// leaves the older manifest.
+fn red_under_every_selection(p: &Project, fault: &str, of_a_file: bool) {
+    p.write(BESIDE, OLDER);
+    let mut wrong = Vec::new();
+    let nextest: (&[&str], bool, bool) = (&["--exact", "The counter :: one"], false, false);
+    for (column, (args, file, folder)) in FAULT_SELECTIONS.iter().chain([&nextest]).enumerate() {
+        let mut cmd = p.command("account-beside", args);
+        if column == FAULT_SELECTIONS.len() {
+            cmd.env("NEXTEST", "1");
+        }
+        let ran = Ran::of(cmd.output().expect("start a run"));
+        let shown = if of_a_file { *file } else { *folder };
+        let got = (
+            ran.code,
+            ran.stdout.matches(fault).count(),
+            ran.stderr.matches(fault).count(),
+            p.read(BESIDE) == OLDER,
+        );
+        let want = (Some(101), usize::from(shown), usize::from(!shown), true);
+        if got != want {
+            wrong.push(format!(
+                "column {column} {args:?}: (code, stdout, stderr, older kept) {got:?}, \
+                 expected {want:?}\n{}{}",
+                ran.stdout, ran.stderr
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{fault}:\n{}", wrong.join("\n"));
+}
+
+fn a_file_that_does_not_parse_is_red_under_every_selection() {
+    let p = Project::new(&THREE);
+    p.write("features/broken.feature", "no feature here\n");
+    red_under_every_selection(&p, "broken.feature", true);
+    // The selected scenarios of the other files still run.
+    let ran = p.run("plain", &["one"]);
+    assert_eq!(ran.code, Some(101));
+    assert!(
+        ran.stdout.contains("test The counter :: one"),
+        "{}",
+        ran.stdout
+    );
+    // The fault keeps its words and gets no name (D79).
+    let said = ran.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with(
+            &Path::new("features")
+                .join("broken.feature")
+                .display()
+                .to_string()
+        ) && !said[0].contains("error["),
+        "{said:?}"
+    );
+}
+
+fn a_file_that_cannot_be_read_is_red_under_every_selection() {
+    let p = Project::new(&THREE);
+    // A folder under a feature file's name, which no user can read as a file.
+    fs::create_dir(p.dir.join("features/broken.feature")).unwrap();
+    // The path as the system joins it.
+    let path = Path::new("features").join("broken.feature");
+    red_under_every_selection(&p, &format!("cannot read {}", path.display()), true);
+}
+
+fn a_missing_folder_is_red_under_every_selection() {
+    let p = Project::new(&THREE);
+    fs::remove_dir_all(p.dir.join("features")).unwrap();
+    red_under_every_selection(&p, "does not exist", false);
+}
+
+fn an_empty_folder_is_red_under_every_selection() {
+    let p = Project::new(&THREE);
+    fs::remove_file(p.dir.join("features/counter.feature")).unwrap();
+    red_under_every_selection(&p, "no .feature files were found", false);
+}
+
+fn a_file_for_a_folder_is_red_under_every_selection() {
+    let p = Project::new(&THREE);
+    fs::remove_dir_all(p.dir.join("features")).unwrap();
+    p.write("features", "");
+    red_under_every_selection(&p, "is not a directory \u{2014} nothing", false);
+}
+
+#[cfg(unix)]
+fn a_folder_that_cannot_be_read_is_red_under_every_selection() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new(&THREE);
+    let folder = p.dir.join("features");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+    // Given back also where the case fails, so the project can be removed.
+    struct GiveBack(std::path::PathBuf);
+    impl Drop for GiveBack {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _back = GiveBack(folder.clone());
+    // A user who reads it all the same (root) cannot set this stage.
+    if fs::read_dir(&folder).is_err() {
+        red_under_every_selection(&p, "cannot read feature dir", false);
+    } else {
+        println!("not looked at: this user reads a folder that has no permission");
+    }
+}
+
 fn main() {
     stuck_mode();
     differ_mode();
@@ -2970,6 +3092,26 @@ fn main() {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cases: Vec<(&str, fn())> = vec![
         ("a run that ends by itself", a_run_that_ends_by_itself),
+        (
+            "a file that cannot be read is red under every selection",
+            a_file_that_cannot_be_read_is_red_under_every_selection,
+        ),
+        (
+            "a file that does not parse is red under every selection",
+            a_file_that_does_not_parse_is_red_under_every_selection,
+        ),
+        (
+            "a missing folder is red under every selection",
+            a_missing_folder_is_red_under_every_selection,
+        ),
+        (
+            "an empty folder is red under every selection",
+            an_empty_folder_is_red_under_every_selection,
+        ),
+        (
+            "a file for a folder is red under every selection",
+            a_file_for_a_folder_is_red_under_every_selection,
+        ),
         ("a definer that panics", a_definer_that_panics),
         (
             "a refused file then a definer that panics",
@@ -3135,8 +3277,12 @@ fn main() {
     #[cfg(unix)]
     cases.extend([
         (
+            "a folder that cannot be read is red under every selection",
+            a_folder_that_cannot_be_read_is_red_under_every_selection as fn(),
+        ),
+        (
             "a move into a folder with a line feed in its name",
-            a_move_into_a_folder_with_a_line_feed_in_its_name as fn(),
+            a_move_into_a_folder_with_a_line_feed_in_its_name,
         ),
         (
             "a move by a binary with a line feed in its name",

@@ -25,6 +25,7 @@ pub const CHILD_VAR: &str = "GCT_SUPERVISED_COPY_CHILD";
 pub const PREFIX: &str = "gherkin-cargo-test: ";
 pub const DEFINER_TRACE: &str = "definer.log";
 pub const MANIFEST: &str = "features/run-manifest.ndjson";
+pub const BESIDE: &str = "account.ndjson";
 pub const PENDING: &str = "features/run-manifest.ndjson.pending";
 pub const OLDER: &str = "{\"run-manifest\":1}\n{\"file\":\"old.feature\",\"title\":\"an earlier run\",\"status\":\"passed\"}\n";
 
@@ -253,8 +254,10 @@ pub fn child_mode() {
         .expect("log the start");
     starts.write_all(b"start\n").expect("log the start");
     let mut features = Features::new("features");
+    // A folder that cannot be listed names no feature: the run finds the fault.
     let mut names: Vec<String> = fs::read_dir("features")
-        .expect("features")
+        .into_iter()
+        .flatten()
         .filter_map(|e| {
             let path = e.expect("entry").path();
             (path.extension()? == "feature")
@@ -287,6 +290,10 @@ pub fn child_mode() {
     }
     if mode.contains("manifest") {
         features = features.manifest(MANIFEST);
+    }
+    // A manifest beside the feature folder, for a fault of the folder itself.
+    if mode.contains("account-beside") {
+        features = features.manifest(BESIDE);
     }
     // The roads to a second `run()` in one process.
     if mode.contains("again-check") {

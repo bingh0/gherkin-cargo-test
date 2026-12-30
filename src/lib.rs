@@ -2573,11 +2573,12 @@ fn readable_features(files: &[PathBuf]) -> Vec<(String, ParsedFeature)> {
         .collect()
 }
 
-/// Whether `feature_trials` refuses this file with a named refusal, which is
-/// on record and so red under every selection.
+/// Whether `feature_trials` refuses this file, which puts it on record and so
+/// makes the run red under every selection: it cannot be read, does not parse,
+/// or holds a named refusal.
 fn is_refused_on_record(path: &Path, host: &needs::Host) -> bool {
     let Ok(bytes) = fs::read(path) else {
-        return false;
+        return true;
     };
     let file = path.display().to_string();
     let Ok(text) = characters::decode(&bytes) else {
@@ -2586,7 +2587,7 @@ fn is_refused_on_record(path: &Path, host: &needs::Host) -> bool {
     characters::invisible_refusal(text, &file).is_some()
         || match parse_feature(text, &file) {
             Ok(parsed) => host.refused_file(&parsed).is_some(),
-            Err(e) => e.rule == "near-miss-need-tag",
+            Err(_) => true,
         }
 }
 
@@ -2614,9 +2615,10 @@ fn name_collision(readable: &[(String, ParsedFeature)]) -> Option<names::Collisi
 
 // --- High-level runner --------------------------------------------------------
 
-/// The one failing check trial of a file that holds a refusal of its own
-/// (a named refusal of 0.13.0): the refusal is put on record and the manifest
-/// writer is turned off.
+/// The one failing check trial of a file that gives no scenario: a named
+/// refusal of 0.13.0, or a file that cannot be read or does not parse, which
+/// keeps its words and has no name (D79). The text is put on record and the
+/// manifest writer is turned off.
 fn refused_file_trial(
     base: &str,
     recorder: &Option<Arc<ManifestRecorder>>,
@@ -2671,15 +2673,11 @@ fn feature_trials<W: Default + 'static>(
     let file = path.display().to_string();
     let bytes = match fs::read(&source.read) {
         Ok(b) => b,
+        // On record, as every fault of a file is: red under every selection,
+        // and no manifest, which could not hold this feature's rows.
         Err(e) => {
-            // The manifest's account cannot be complete without this
-            // feature's rows — never write one that omits them (the node
-            // sibling reaches the same end by refusing at load).
-            if let Some(r) = &recorder {
-                r.disable();
-            }
             let msg = format!("cannot read {file}: {e}");
-            return vec![watch.check(format!("{base} :: parses"), move || Err(Failed::from(msg)))];
+            return refused_file_trial(base, &recorder, &watch, msg);
         }
     };
     // 0.13.0: a fault in the file's bytes or characters fails this file's own
@@ -2713,13 +2711,7 @@ fn feature_trials<W: Default + 'static>(
             };
             return refused_file_trial(base, &recorder, &watch, framed);
         }
-        Err(e) => {
-            if let Some(r) = &recorder {
-                r.disable();
-            }
-            let msg = e.to_string();
-            return vec![watch.check(format!("{base} :: parses"), move || Err(Failed::from(msg)))];
-        }
+        Err(e) => return refused_file_trial(base, &recorder, &watch, e.to_string()),
     };
     // The near misses that only a declaration makes one (`@needs-<n>`,
     // `@requires:<n>`) refuse the whole file too (D144).
@@ -3397,10 +3389,12 @@ impl Features {
     ) -> (Vec<Planned>, Option<Arc<ManifestRecorder>>) {
         let only = |check: Planned| (vec![check], None);
         // A fault of the directory is a check of the runner's own: its
-        // failure is reported as every other's is.
+        // failure is reported as every other's is. It is on record, so the
+        // run is red also where a selection leaves the check out, and under
+        // `--list`. It keeps its words and has no name (D79).
         let fault = |title: &str, msg: String| {
-            let check = watch.check(title, move || Err(Failed::from(msg)));
-            (vec![check], None)
+            refusal::put_text_on_record(&msg);
+            only(watch.refused(title.to_string(), msg))
         };
         // A refusal already on record in this process (raised by code that
         // caught it, outside any definer) stops this run too.
@@ -3418,8 +3412,7 @@ impl Features {
                 // A missing directory is refused BY NAME — a raw io error
                 // names the OS's complaint, not the fix. Other read errors
                 // (permissions, a file where a directory should be) keep the
-                // OS detail. Registered refusals, not panics, so the rest of
-                // a multi-directory suite still reports.
+                // OS detail. A failing trial and the record, not a panic.
                 let (title, msg) = match e.kind() {
                     std::io::ErrorKind::NotFound => (
                         "the feature directory is missing",
@@ -3546,9 +3539,7 @@ impl Features {
         };
         // D77: a host said to have everything that lacks a need. A fault of a
         // tag or of a file that is put on record is said instead (D61, and
-        // the sibling's order), and the run goes on as for that fault alone. A
-        // file that fails without a record would be hidden by a name filter,
-        // so it does not take this refusal's place.
+        // the sibling's order), and the run goes on as for that fault alone.
         if self.every_need_met {
             if let Some(f) = host.lacks_a_need() {
                 if host.undeclared(&tags).is_none()
@@ -3746,10 +3737,11 @@ impl Features {
     ///
     ///  - while a scenario was running, or after one failed: red
     ///    (`early-exit`);
-    ///  - in a run that was red already (a refusal is on record, a check of the
-    ///    runner's own had failed, or the copy was about to end with another
-    ///    code), or before it had counted its trials (`main`, a definer or the
-    ///    check of a need ended it): red (`copy-stopped`);
+    ///  - in a run that was red already (a refusal, or a fault of the folder or
+    ///    of a feature file, is on record, a check of the runner's own had
+    ///    failed, or the copy was about to end with another code), or before it
+    ///    had counted its trials (`main`, a definer or the check of a need ended
+    ///    it): red (`copy-stopped`);
     ///  - before every scenario that was to run had run: red (`early-exit`);
     ///  - before a check trial of the runner's own that the selection lets run
     ///    had ended: red (`early-exit`, or `unplaced-manifest` where the run
@@ -3920,9 +3912,9 @@ impl Features {
                 .iter()
                 .filter(|p| p.role == Role::Check && will_run(&p.trial))
                 .count();
-            // A full run whose writer is off (a file that does not parse,
-            // say), or has none because the directory itself is at fault: an
-            // early end is still no green run (D134).
+            // A full run whose writer is off, or has none: an early end is
+            // still no green run (D134). Where a fault of the folder or of a
+            // file is on record, the record alone makes it red.
             let asked = owed.as_deref();
             let (owed, withheld) = (asked.filter(|_| full), asked.filter(|_| whole && !full));
             if let Err(e) = copy.plan(to_run, checks, owed, withheld) {
@@ -3955,6 +3947,9 @@ struct HostReport {
     lines: Option<String>,
     /// The line for a selection that reached scenarios of this kind only.
     only_unmet: Option<String>,
+    /// The selection reached a scenario under the name this process holds it
+    /// by: one it could leave parked.
+    reached_a_scenario: bool,
     /// cargo-nextest asked for a scenario by the name its listing showed, and
     /// this process holds it under another label, so it ran nothing: the check
     /// of a need answered otherwise here than while nextest listed.
@@ -3994,6 +3989,7 @@ impl HostReport {
             .iter()
             .filter(|p| p.role != Role::Check && !args.is_filtered_out(&p.trial))
             .collect();
+        let reached_a_scenario = !reached.is_empty();
         let others = under_another_label(args, planned);
         let relabelled = !others.is_empty();
         reached.extend(others);
@@ -4018,6 +4014,7 @@ impl HostReport {
         HostReport {
             lines: (!lines.is_empty()).then(|| lines.join("\n")),
             only_unmet,
+            reached_a_scenario,
             relabelled,
         }
     }
@@ -4068,13 +4065,16 @@ fn guarded_report(
         return report;
     }
     if watch.ran.load(Ordering::Relaxed) == 0 {
-        let parked_left_parked =
-            report.conclusion.num_ignored > 0 && !args.ignored && !args.include_ignored;
+        // Not the harness's count of ignored trials: under `--bench` it
+        // counts the runner's own checks too. No flag is asked beside this:
+        // without `--bench` a reached scenario under `--ignored` or
+        // `--include-ignored` has run, or its line is `only_unmet`'s.
+        let parked_left_parked = host.reached_a_scenario;
         report.refusal = Some(if let Some(line) = host.only_unmet {
             line
         } else if parked_left_parked {
             format!(
-                "gherkin-cargo-test: {what} matched only ignored scenarios in {dir}; nothing ran"
+                "gherkin-cargo-test: {what} matched only ignored scenarios in {dir}; no scenario ran"
             )
         } else {
             format!(
@@ -4146,8 +4146,10 @@ mod report {
         ///    cannot see, a file that is not UTF-8, names that collide, a need
         ///    that is undeclared, unused, undecided, lacking on a host said to
         ///    have everything, or declared twice with two answers, a tag that is
-        ///    nearly a need tag) is on
-        ///    the process-wide record and its failing check trial did not run in
+        ///    nearly a need tag), or a fault of one (a file that cannot be read
+        ///    or does not parse; a folder that is missing, empty, unreadable or
+        ///    no folder), is on the process-wide record and its failing check
+        ///    trial did not run in
         ///    this call (a selection left it out: a name filter, `--skip`,
         ///    `--exact`, `--ignored`, `--list`; or `--bench`, which runs none).
         ///    The text is the refusal's, with the runner's prefix, one line per

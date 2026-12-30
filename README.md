@@ -170,19 +170,24 @@ not:
 - **The runner's own check trials don't count.** A filter that matches only
   `counter :: step definitions are complete and unambiguous` passes that
   check and is still refused: no scenario was observed.
-- **A filter matching only parked scenarios says so.** If everything it
-  matched is `@skip` or unbound and stays parked, the message reads "matched
-  only ignored scenarios"; nothing ran. If every scenario it matched is one
-  this host cannot run, the refusal is `error[all-unmet]` (see
+- **A filter matching only parked scenarios says so.** If it matched a
+  scenario and none ran, because each is `@skip` or unbound and stays parked,
+  the message reads "matched only ignored scenarios ... no scenario ran".
+  Under `--bench` no scenario runs, so a filter that matches a scenario this
+  host can run gets this message too (beside `--ignored`, only a filter that
+  matches a parked one does), and one that matches only a check of the runner's
+  own reads "ran no scenario". If every scenario it matched is one this host cannot run, the
+  refusal is `error[all-unmet]` (see
   [Host needs](#host-needs-a-scenario-this-host-cannot-run)).
 - **A failed trial outranks the refusal.** The run is already red, and
   libtest's failure says why.
 - **Not refused: `--list`, and cargo-nextest.** `--list` runs nothing; a
   selection that lists nothing prints a note and fails nothing. One exception:
   when a feature file or the folder has a [named refusal](#named-refusals)
-  other than `all-unmet`, `--list` prints the list, then the refusal, and ends
-  with exit status 101. nextest runs every trial in its own process with
-  `--exact`, so there "this process ran no scenario" is the normal case; the
+  other than `all-unmet`, or a
+  [fault of a file or of the folder](#faults-of-a-file-or-of-the-folder),
+  `--list` prints the list, then the fault, and ends with exit status 101.
+  nextest runs every trial in its own process with `--exact`, so there "this process ran no scenario" is the normal case; the
   exemption needs a nextest variable and `--exact` both.
 - **One filter per run.** A second positional filter is refused before any
   trial runs, naming every filter in the order given, with exit status 2.
@@ -550,7 +555,7 @@ status 101, however the copy ended ([One run for each process](#one-run-for-each
 | stopped by a signal | red, 101: `error[copy-stopped]`, with the signal's number |
 | with another code than 0, before it finished | red, with that code: `error[copy-stopped]` |
 | with code 0 while a scenario was running, or after a scenario failed | red, 101: `error[early-exit]`, naming every scenario that was running, or else the scenario that failed last |
-| with code 0 in a run that was red already: a named refusal is on record, a check of the runner's own had failed, or the copy was about to end with another code | red, 101: `error[copy-stopped]`, "ended with code 0" |
+| with code 0 in a run that was red already: a named refusal, or a fault of a file or of the folder, is on record, a check of the runner's own had failed, or the copy was about to end with another code | red, 101: `error[copy-stopped]`, "ended with code 0" |
 | with code 0 before it had counted its tests: `main`, a definer or the check of a need ended it | red, 101: `error[copy-stopped]`, "ended with code 0" |
 | with code 0 between two scenarios or before the first, when not every scenario that was to run had run | red, 101: `error[early-exit]`, "before every scenario had run" |
 | with code 0 when every scenario that was to run had passed, and a check of the runner's own that was to run had not ended | red, 101: `error[early-exit]`, "before every check of the runner had run". Where the run owed a manifest: `error[unplaced-manifest]`, and that line alone |
@@ -789,8 +794,8 @@ detached.**
   `gherkin-cargo-test: the manifest <path> was withheld: the run is red and no
   row of it reads failed. A manifest already in that place is not this run's.`
   The manifest is withheld with no such line where every scenario of the folder
-  is unmet, beside a feature file that cannot be parsed, and after a named
-  refusal. It is also withheld without one after a World's `default` panicked,
+  is unmet, at a fault of the folder, beside a feature file that cannot be read
+  or parsed, and after a named refusal. It is also withheld without one after a World's `default` panicked,
   or its `drop` panicked after a step or cleanup had failed: that scenario gets
   no row, and this holds where another row reads `failed`.
   One red run places a manifest without such a row: the placing itself turns it
@@ -800,8 +805,10 @@ detached.**
   stays. Where every scenario passed and the manifest still could not be
   placed, the run is red: `error[unplaced-manifest]`.
 - **A named refusal withholds it.** After any [named refusal](#named-refusals)
-  in the process, no manifest of that process is placed, and an older manifest
-  stays. The run prints no line about the manifest for it.
+  in the process, or a
+  [fault of a file or of the folder](#faults-of-a-file-or-of-the-folder), no
+  manifest of that process is placed, and an older manifest stays. The run
+  prints no line about the manifest for it.
 - **A failed placing is red.** `error[manifest-placing-failed]`, with the
   reason the file system gave. It is one line and exit status 101, not a
   failing test. The same name is used, with other words, when the manifest is
@@ -875,7 +882,9 @@ gherkin-cargo-test: features/jobs.feature:7: unmet: "Jobs :: a job runs in a san
   under `--include-ignored` only where a row reads `failed`.
 - **`.every_need_met()`** declares that this host has every need (a CI host
   that must run everything): a check that answers `false` there is red
-  (`error[host-lacks-need]`), and no scenario runs.
+  (`error[host-lacks-need]`), and no scenario runs. A fault of a feature file
+  or of a need tag is said instead: the run is then as for that fault alone,
+  in which the scenarios of the sound files run.
 - **Manifests can differ between hosts.** A host that lacks a need writes
   `unmet` where another writes `passed`. Commit the manifest of the host that
   runs the most. Readers of the manifest must know the status: use
@@ -1128,7 +1137,9 @@ How it arrives depends on where the fault is:
 - **In the folder as a whole**: one failing test named `refused: <name>`.
   For `duplicate-feature-name`, `duplicate-test-name`, `undecided-need`,
   `host-lacks-need`, `foreign-pending-file` and that form of `duplicate-need`
-  it is the only test, and no scenario runs. For `undeclared-need`,
+  it is the only test, and no scenario runs (`host-lacks-need` gives way to a
+  fault of a feature file or of a need tag, which is said instead). For
+  `undeclared-need`,
   `unused-need` and `all-unmet` the other tests run beside it. A scenario
   whose tag names an undeclared need is not run and fails too, with a sentence
   that has no name.
@@ -1176,6 +1187,18 @@ The full message of each is in the
 [release notes of 0.13.0](docs/release-notes-0.13.0.md#every-new-refusal-its-message-and-its-fix).
 `not-utf8` and `manifest-placing-failed` are proposed names in this release
 candidate.
+
+### Faults of a file or of the folder
+
+A feature file that does not parse or cannot be read, and a feature folder
+that is missing, empty, unreadable or not a folder, are not named refusals:
+their words are older and they have no name. They are red in the same way,
+under every selection, `--list` included. The fault fails the check
+`<file> :: parses`, or the one test about the folder; where a selection leaves
+that test out, or under `--bench`, the fault is printed once at the end of the
+run and the exit status is 101. A run in which a step, a definer or a thread
+ends the process early is red and says that, and may not say the fault. No
+manifest is placed. Mend the file or the path.
 
 ### Whole-sentence patterns
 
@@ -1334,10 +1357,14 @@ adds nothing against deliberate deception.
 
 **Refusals** (see [Named refusals](#named-refusals)).
 
-- A refusal ends the test target with exit status 101 under every selection,
-  `--list` included, so cargo-nextest cannot list a target that has one.
-  `all-unmet` does not stop a listing, and `unused-need` is judged in a full
-  run only.
+- A refusal, and a
+  [fault of a file or of the folder](#faults-of-a-file-or-of-the-folder), ends
+  the test target with exit status 101 under every selection, `--list`
+  included, so cargo-nextest cannot list a target that has one. `all-unmet`
+  does not stop a listing, and `unused-need` is judged in a full run only.
+- A name that begins with `.` is not left out: the lock link an editor keeps
+  beside an unsaved file (`.#a.feature`) is read as a feature file that cannot
+  be read, so every run of the folder is red until the editor removes it.
 - The place of a refusal in step code is the line that called `define` or
   `.need`. A helper function of your own around the call is the place, unless
   the helper carries `#[track_caller]`.
@@ -1369,8 +1396,9 @@ adds nothing against deliberate deception.
   with code", and the exit status is that code.
 - A refusal raised by a thread that a definer started and did not join can
   come after the runner looked.
-- In a folder whose names collide, a refused feature file is not reported in
-  that run: the folder's refusal is the only test.
+- In a folder whose names collide, a refused feature file, or one that cannot
+  be read or parsed, is not reported in that run: the folder's refusal is the
+  only test.
 - When a folder holds two faults of need tags, the folder's test and a file's
   test each say one. `unused-need` is also said beside `undeclared-need`.
   Refusals printed at the end of the run begin with the folder's, whatever the
@@ -1392,7 +1420,9 @@ adds nothing against deliberate deception.
   built (a definer can) is read in two states: its names and need tags are
   judged in the first, and its tests are built from the second. Names that
   collide only in the second are not refused, and a scenario that has its need
-  tag only there can run on a host that lacks the need.
+  tag only there can run on a host that lacks the need. A file that does not
+  parse at first and parses at the second reading leaves `host-lacks-need` and
+  `all-unmet` unsaid, so such a run can be green.
 - A scenario whose test name equals the name of one of the runner's own
   checks (`<file> :: parses`, for example) is not refused: two tests then have
   one name.
@@ -1413,17 +1443,16 @@ adds nothing against deliberate deception.
   yes.
 - A run under a name filter or `--skip` does not judge `unused-need`, and it
   names no unmet scenario that the selection left out.
-- `--ignored` alone on a folder with no ignored scenario runs nothing and is
-  green. `--bench` runs no test. It is green unless a refusal is on record,
-  and it is green for a folder whose scenarios are all unmet.
+- `--ignored` alone on a folder with no ignored scenario runs nothing, and
+  `--bench` alone runs no test. Each is green unless a refusal or a fault of a
+  file or of the folder is on record, also for a folder whose scenarios are all
+  unmet.
 - Under cargo-nextest `unused-need` is never judged, and the line of an unmet
   scenario is not printed: nextest shows the test as skipped.
 
 **The manifest** (see
 [When the manifest is placed](#when-the-manifest-is-placed-and-when-it-is-withheld)).
 
-- A feature file with a syntax error whose `parses` check a `--skip` leaves
-  out: the run is green.
 - A relative manifest path and a relative feature folder are resolved once,
   when `run()` builds its trials: a definer or a step that changes the working
   folder changes neither the rows nor the manifest's place. A `main` that changes the
@@ -1495,7 +1524,7 @@ different, and those are deliberate.
 | `bindRunner(testFn)` + a `gherkin-node-test/vitest` adapter entry | **no analog** | node-only by nature: it rebinds registration onto a foreign JS runner's `test()`. The dialect and lint surface stay in lockstep; runner *hosting* is each sibling's own business |
 | manifest refuses a RE-INVOKED body (vitest retry/repeats re-run the same registered fn) | **no code** — libtest-mimic invokes each trial closure at most once, so the hazard is structurally unreachable | same doctrine, different fence: the cross-process cousin (nextest's one-test-per-process model) is what gets refused here, at build time via nextest's env vars |
 | manifest disabled by a parse error **at load** (validate-everything-first throws before registration) | no manifest is placed after the parse failure **trial** (`base :: parses`; the other files still run) | same end — a run that failed validation places nothing — reached through each sibling's own parse-failure channel |
-| name-filter guard (0.12.0): per test **file** (one `runFeatures` call per file) on node, bun and Deno; a selection under which no scenario ran is red, and the runner's own checks don't count. Under vitest it is not covered (no hook runs when every test is filtered out). The refusal names the filter text on node only (bun and Deno cannot read it). A skip pattern as a selection, the separate "only wip-held" message and the refusal of a second name filter are node-only. bun does not refuse a zero-match file when another file matched. node's `--test-only` with no pattern can run no scenario and stay green: a stated gap | same doctrine, per test **target** (one process): the refusal names the filter, any `--skip` patterns and the feature directory, and says to pick the target; exit status 101. **A second positional filter is refused before any trial, naming each; exit status 2.** `--ignored` and `--include-ignored` are not exempt (parked bodies really run there, and one that ran counts). A filter on a folder in which nothing can run (every scenario `@skip`) is refused here and left alone by the sibling. Exempt: `--list` (a note only; but with a named refusal other than `all-unmet`, `--list` prints it and ends 101), and cargo-nextest when `--exact` is also given (it runs one trial per process) | each sibling can only see its own process or file, and each runtime owns its own filter flag, so the scope and the wording differ. Refusal text is runner-specific and not parity-compared; the shared scenarios are in gnt's `features/honest-run.feature` and proven here in `tests/guards-proof.rs` |
+| name-filter guard (0.12.0): per test **file** (one `runFeatures` call per file) on node, bun and Deno; a selection under which no scenario ran is red, and the runner's own checks don't count. Under vitest it is not covered (no hook runs when every test is filtered out). The refusal names the filter text on node only (bun and Deno cannot read it). A skip pattern as a selection, the separate "only wip-held" message and the refusal of a second name filter are node-only. bun does not refuse a zero-match file when another file matched. node's `--test-only` with no pattern can run no scenario and stay green: a stated gap | same doctrine, per test **target** (one process): the refusal names the filter, any `--skip` patterns and the feature directory, and says to pick the target; exit status 101. **A second positional filter is refused before any trial, naming each; exit status 2.** `--ignored` and `--include-ignored` are not exempt (parked bodies really run there, and one that ran counts). A filter on a folder in which nothing can run (every scenario `@skip`) is refused here and left alone by the sibling. Exempt: `--list` (a note only; but with a named refusal other than `all-unmet`, or a fault of a file or of the folder, `--list` prints it and ends 101), and cargo-nextest when `--exact` is also given (it runs one trial per process) | each sibling can only see its own process or file, and each runtime owns its own filter flag, so the scope and the wording differ. Refusal text is runner-specific and not parity-compared; the shared scenarios are in gnt's `features/honest-run.feature` and proven here in `tests/guards-proof.rs` |
 | role of a failing step (0.12.0): one stderr line just before the failure propagates; what the step threw is rethrown untouched. Printed for any failure inside the step loop, an undefined step and an args-consumption refusal included, because that line is the only place gnt names the failing step. A cleanup-only failure prints `cleanup failed`. The token `role: Given\|When\|Then\|unresolved` and the resolution of And, But and `*` are shared | **a `  role: ...` line inside the failure text**, after the whole panic message and before the `in <file>` line; the first line stays byte-for-byte as 0.11.1 printed it. **None for an undefined step (its text already names the step), the ambiguity refusal, or a cleanup-only failure** | information only on both sides: no tool should count or discard a failure by it. The two differ where each runner already did, or did not, name the step |
 | no analog in 0.12.0 | **the `harness` module**: `patience`, `wait_for`, `wait_for_some`, `absence_window`, `absent_for`, `absent_until`, `harness_error`, `Features::patience_default`, reading `ABDD_TIME_SCALE` and an optional file named by `ABDD_MACHINE_ENV`; a `cause: patience` / `cause: harness` line after the role line and one header line on stderr | harness helpers, not Gherkin: projects on this runner each wrote their own waiting code and got the same things wrong. gnt would ship them as a `./harness` export and use the same two cause words; until then this row stands |
 | **an early end is judged inside the process** (0.13.0): the runner's own check at the end of the process on Node, at the end of the test file on Deno, and the check `gnt-bun-test` on Bun | **a second process judges it**: `run()` starts the test binary again and runs the scenarios in that copy ([A supervised run](#a-supervised-run)). The code before `run()` runs twice, and `GCT_SUPERVISED_RUN` must stay in the environment. `copy-stopped` and `copy-start-failed` are names of this runner only | the Rust standard library gives a process no code to run at its own exit, and no process sees the signal that kills it |
@@ -1504,7 +1533,7 @@ different, and those are deliberate.
 | an exit with code 0 after every scenario passed can be green on Node when a check of the runner's own failed (`@only`, for example) | **red**, `copy-stopped` | the copy reports a failed check to the supervising process at once |
 | the manifest is placed by the process that ran the scenarios (Node, Deno, vitest with the reporter), or by the check (Bun) | placed by **the supervising process**, after the copy has ended | only a process that outlives the run can know how it ended |
 | a refusal that a step raised from a registry of its own, and caught, leaves the manifest placed on a red run (Node, Deno, vitest without the reporter). A refusal that step code caught is said again at the end of the run; one case of its own (`caught-refusal-green`: Node, Deno, vitest) ends green with no line | **that refusal withholds the manifest**; the run is red. A refusal that step code caught is said again at the end of `run()` when no trial failed. | one record for the process. `run()` never returns, so a process has one manifest; cargo runs each test target as its own process, so two targets never share a record |
-| no `--list` flag of its own | **`--list` of a target with a named refusal (`all-unmet` apart) prints the refusal and ends with exit status 101**, so cargo-nextest cannot list such a target | a list of tests that will not run as listed is not a clean answer |
+| no `--list` flag of its own | **`--list` of a target with a named refusal (`all-unmet` apart), or with a feature file or folder at fault, prints it and ends with exit status 101**, so cargo-nextest cannot list such a target | a list of tests that will not run as listed is not a clean answer |
 | a faulty definer is refused before the folder's names are compared | **the folder's names are compared first**: `duplicate-feature-name` and `duplicate-test-name` come before any definer runs, and are then the only test of the folder | the names need only the files; neither order is fixed by a shared rule |
 | `need(name, explanation, check)` passed in `needs`; a check that answers anything but `true` or `false` is refused at run time (`undecided-need`); `everyNeedMet` takes only `true` (`malformed-needs`) | **`.need(name, explanation, check)` with `check: Fn() -> bool`**, and `.every_need_met()` with no argument: any other answer does not compile. `undecided-need` is left for a check that panics; `malformed-needs` cannot occur | the compiler does the refusing |
 | the faults of need tags: the run stops at the first refusal; a filter that reached unmet and parked scenarios only is `all-unmet`, counted over the folder | `unused-need` is also said beside `undeclared-need`; such a filter keeps the older line "matched only ignored scenarios", and `all-unmet` counts the scenarios the selection reached | built apart; the shared scenarios fix neither |

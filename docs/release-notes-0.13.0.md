@@ -95,7 +95,20 @@ a port that was in use, and passed when they were run again.
   like one. None of those tag lines holds a word with no `@`, so none is
   refused or read otherwise for what a tag line holds.
 
+The filter line "matched only ignored scenarios in `<dir>`; nothing ran" now
+ends "no scenario ran": a check of the runner's own may have run. Under
+`--bench`, a filter that matches only such a check now reads "ran no
+scenario".
+
 What turns red, and the fix:
+
+- **A run of a part of a folder, and `--list`, are red (101)** while any
+  feature file of the folder does not parse or cannot be read, or the folder is
+  missing, empty, unreadable or not a folder. In 0.12.0 a name filter,
+  `--skip`, `--exact`, `--ignored` or `--bench` could be green over a broken
+  file. These faults keep their words and have no name. Fix: mend the file or
+  the path. An editor's lock link beside an unsaved file (`.#a.feature`) is
+  such a file.
 
 - **A pattern that does not start with `^` and end with `$`, that has a bar
   outside every group, or that has the multi-line flag**: `whole-sentence`.
@@ -315,7 +328,8 @@ check of a need is a function that returns `bool`, so an answer other than yes
 or no does not compile; a refusal that a step raised from a registry of its
 own, and caught, withholds the manifest, which the JavaScript runner places on
 Node, Deno and vitest without the reporter; `--list` of a target with a refusal
-other than `all-unmet` ends with exit status 101.
+other than `all-unmet`, or with a feature file or folder at fault, ends with
+exit status 101.
 [What the JavaScript runner has alone](../README.md#what-the-javascript-runner-has-alone)
 says, for each refusal of the JavaScript runner that this runner does not
 print, why it is absent or what this runner does in its place.
@@ -354,8 +368,9 @@ names that are printed.
 - `second-run`: a name of this runner only, admitted on 2026-12-29.
 - `copy-stopped`: the signal is printed as its number. An exit with code 0
   while no scenario is running and none has failed, in a run that was red
-  already (a named refusal on record, a check of the runner's own that failed,
-  or a copy that was about to end with another code), is printed as
+  already (a named refusal, or a fault of a file or of the folder, on record,
+  a check of the runner's own that failed, or a copy that was about to end with
+  another code), is printed as
   `copy-stopped` with "ended with code 0". So is an exit with code 0 before the
   copy knew which scenarios it was to run, and one in a run that had no
   scenario to run.
@@ -418,8 +433,9 @@ The README states every limit in one place:
   last scenario ends, are not seen.
 - An early end is seen by `run()` only. A call of `run()` that would have come
   after the first run ended is never made.
-- `--list` of a test target with a refusal other than `all-unmet` ends with
-  exit status 101, so cargo-nextest cannot list such a target.
+- `--list` of a test target with a refusal other than `all-unmet`, or with a
+  feature file or folder at fault, ends with exit status 101, so cargo-nextest
+  cannot list such a target.
 - Under cargo-nextest a manifest is refused (as in 0.12.0), `unused-need` is
   never judged, and the line of a scenario this host cannot run is not
   printed.

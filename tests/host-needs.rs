@@ -602,7 +602,7 @@ fn a_selection_that_reaches_only_unmet_scenarios_is_red() {
     );
     s.run(&["a sandboxed run"]).is(
         101,
-        &[UNMET, "the filter \"a sandboxed run\" matched only ignored scenarios in features; nothing ran"],
+        &[UNMET, "the filter \"a sandboxed run\" matched only ignored scenarios in features; no scenario ran"],
     );
 }
 
@@ -752,14 +752,47 @@ fn a_host_said_to_have_everything_hides_no_fault_of_a_file() {
             ran.stderr
         );
     }
-    // A file that cannot be read is not on record, so a filter would hide it:
-    // the host's lack is still said, under every selection.
+    // A file that does not parse is on record too: it is said, and the host's
+    // lack is not, under every selection.
     let mut s = two("no").say(&["every"]);
     s.file("bad", "no feature here\n");
+    for (what, args) in SELECTIONS {
+        let ran = s.run(args);
+        assert_eq!(
+            (
+                ran.code,
+                times(&ran, "bad.feature"),
+                times(&ran, "host-lacks-need")
+            ),
+            (Some(101), 1, 0),
+            "{what}: {}{}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(s.manifest_text(), OLDER);
+    }
+    // Beside such a file the other scenarios run, and the one that lacks the
+    // need is left unmet (README, "Host needs").
+    let mut s = two("no").say(&["every"]);
+    s.file("bad", "no feature here\n");
+    let ran = s.run(&[]);
+    assert_eq!(ran.code, Some(101), "{}{}", ran.stdout, ran.stderr);
+    assert_eq!(s.ran(), ["^the counter is 1$"]);
+    assert_eq!(
+        outcome(&ran, "Sandboxed runs :: a sandboxed run is confined"),
+        ["unmet ignored"]
+    );
+    // And a file that cannot be read: a folder under a feature file's name.
+    let s = two("no").say(&["every"]);
+    std::fs::create_dir(s.project.dir.join("features/d.feature")).expect("a folder");
     let ran = s.run(&["is saved"]);
     assert_eq!(
-        (ran.code, times(&ran, "error[host-lacks-need]")),
-        (Some(101), 1),
+        (
+            ran.code,
+            times(&ran, "cannot read "),
+            times(&ran, "host-lacks-need")
+        ),
+        (Some(101), 1, 0),
         "{}{}",
         ran.stdout,
         ran.stderr
@@ -1055,6 +1088,15 @@ fn a_nextest_process_whose_label_changed_since_the_listing_is_red() {
             ran.stderr
         );
         assert_eq!(s.ran(), [""; 0]);
+        // Without `--ignored` too: the scenario is under no name this process
+        // was asked for, so none was reached and left parked.
+        let ran = nextest(&s, &["--exact", &asked]);
+        assert_eq!(
+            times(&ran, "ran no scenario in features"),
+            1,
+            "{}",
+            ran.stderr
+        );
     }
     // A name this process does not hold at all is another directory's.
     let saved = "[todo] Sandboxed runs :: the counter is saved";

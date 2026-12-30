@@ -30,6 +30,10 @@ impl Features {
     /// Build every trial (guards + scenarios) without running them. A seam
     /// for testing the runner: no supervisor watches these trials.
     ///
+    /// A refusal, and a fault of the folder or of a file, is put on the
+    /// process-wide record here as in `__unsupervised_run_with`, whose
+    /// comment says what a later call then does.
+    ///
     /// Panics, at the caller's line, when `.manifest()` asked for one.
     #[doc(hidden)]
     #[track_caller]
@@ -84,9 +88,13 @@ impl Features {
     /// refused, and cargo stops there. The message says to name the target.
     ///
     /// A refusal of a feature file, or of a folder (names that collide, a
-    /// fault of a need), is on the process-wide record and fails its check
-    /// trial. When that trial did not run in this call (a selection left it
-    /// out) nobody has said the refusal: the report's `refusal` holds its text,
+    /// fault of a need), and a fault of one (a file that cannot be read or does
+    /// not parse, a folder that is missing, empty, unreadable or no folder), is
+    /// on the process-wide record and fails its check trial. A later call of
+    /// one of these two functions in the same process is then stopped, by an
+    /// unwind that prints nothing, and a later `run` ends with 101. When
+    /// that trial did not run in this call (a selection left it out) nobody has
+    /// said the refusal: the report's `refusal` holds its text,
     /// with the runner's prefix, one line per refusal, the folder's first and
     /// then the files' in their order, and under any selection (`--list` and
     /// `--ignored` too, and when another trial failed). It is then the
