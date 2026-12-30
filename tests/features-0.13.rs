@@ -386,7 +386,11 @@ impl NamesRun {
 /// The feature file `file` of a names folder: line 1 the feature, line 3 the
 /// scenario.
 fn name_file_text(feature: &str, title: &str) -> String {
-    format!("Feature: {feature}\n\n  Scenario: {title}\n    Given a total is shown\n")
+    // A title written "@skip <title>" is a parked scenario.
+    let (tag, title) = title
+        .strip_prefix("@skip ")
+        .map_or(("", title), |title| ("  @skip\n", title));
+    format!("Feature: {feature}\n\n{tag}  Scenario: {title}\n    Given a total is shown\n")
 }
 
 /// Run a folder under the runner as a child process, from the scratch folder
@@ -700,6 +704,24 @@ fn prove_name_cases() {
         check(
             r.refusals(name).len() == 1,
             format!("{label}: not refused under {name}:\n{}", r.output),
+        );
+    }
+
+    // A name made equal by a label (the owner, 2026-12-29): the parked
+    // scenario is listed as "[skip] Pay :: refund", the name of the other
+    // feature's scenario. Refused with both places; cargo-nextest, which
+    // lists and then runs one exact name in a process, gets the refusal too.
+    let labelled: [NameFile; 2] = [
+        ("counter.feature", "[skip] Pay", "refund"),
+        ("totals.feature", "Pay", "@skip refund"),
+    ];
+    for args in [&[][..], &["--list"], &["--exact", "[skip] Pay :: refund"]] {
+        let r = names_run(&labelled, args, None);
+        check(
+            r.code == Some(101)
+                && r.ran.is_empty()
+                && r.output.matches("features/counter.feature:3: error[duplicate-test-name]: the scenario \"refund\" has the test name \"[skip] Pay :: refund\", which the scenario \"refund\" at features/totals.feature:4 also has. A test name points at one scenario; rename one of them, avoiding \" :: \" inside a feature name or title.").count() == 1,
+            format!("a name made equal by a label, {args:?}: {:?}\n{}", r.code, r.output),
         );
     }
 
@@ -1283,7 +1305,7 @@ fn prove_the_other_messages() {
             .need(name, suite::SANDBOX, "yes")
             .run(&[])
     };
-    let runs: [(&str, String); 7] = [
+    let mut runs: Vec<(&str, String)> = vec![
         ("not-utf8", {
             let p = project();
             fs::write(p.dir.join("features/ledger.feature"), b"Feature: C\xff\n").expect("write");
@@ -1321,19 +1343,74 @@ fn prove_the_other_messages() {
             fs::create_dir(p.dir.join(project::MANIFEST)).expect("a folder in the way");
             all_of(p.run("manifest", &[]))
         }),
+        ("unmet-scenario", {
+            let tagged = [("the total is shown", "@needs:sandbox", "the total is shown")];
+            let suite = suite::Suite::new()
+                .feature("jobs", "Jobs", "", &tagged)
+                .need("sandbox", suite::SANDBOX, "no");
+            all_of(suite.run(&["--include-ignored"]))
+        }),
     ];
+    runs.extend(supervisor_lines());
     for (name, output) in &runs {
         let tag = format!("error[{name}]: ");
         let lines: Vec<&str> = output.lines().filter(|l| l.contains(&tag)).collect();
         assert_eq!(lines.len(), 1, "one line of {name}:\n{output}");
         notes::upgrade_section_names(lines[0]);
     }
+    // The two lines that only Linux can stage here (`supervisor_lines`).
+    let unstaged: &[&str] = if cfg!(target_os = "linux") {
+        &[]
+    } else {
+        &["copy-end-unknown", "copy-report-failed"]
+    };
     assert_eq!(
         notes::rows_not_fitted(),
-        Vec::<String>::new(),
+        unstaged,
         "rows of the release notes' table whose message no run was held against"
     );
     eprintln!("features-0.13: every message of the release notes' table fits a line a run printed");
+}
+
+/// A run for `copy-end-unknown` (SIGCHLD ignored) and one for
+/// `copy-report-failed` (a limit on a file's size, for a full disk).
+#[cfg(target_os = "linux")]
+fn supervisor_lines() -> Vec<(&'static str, String)> {
+    let p = project::Project::new(&[("saved", "nothing")]);
+    let under = |args: &[String]| {
+        let mut cmd = p.command_of(Path::new("env"), "plain", &[]);
+        cmd.args(args)
+            .arg(std::env::current_exe().expect("this binary"));
+        project::Ran::of(cmd.output().expect("run env"))
+    };
+    let unknown = all_of(under(&["--ignore-signal=CHLD".to_string()]));
+    let limited = |limit: usize| {
+        under(&[
+            "--ignore-signal=XFSZ".to_string(),
+            "prlimit".to_string(),
+            format!("--fsize={limit}"),
+        ])
+    };
+    // The smallest limit under which the run is green; one byte less cuts
+    // the copy's last report alone.
+    let (mut red, mut green) = (0, 8192);
+    assert_eq!(limited(green).code, Some(0), "a green run under the limit");
+    while green - red > 1 {
+        let limit = (red + green) / 2;
+        match limited(limit).code {
+            Some(0) => green = limit,
+            _ => red = limit,
+        }
+    }
+    vec![
+        ("copy-end-unknown", unknown),
+        ("copy-report-failed", all_of(limited(red))),
+    ]
+}
+
+#[cfg(not(target_os = "linux"))]
+fn supervisor_lines() -> Vec<(&'static str, String)> {
+    Vec::new()
 }
 
 fn main() {

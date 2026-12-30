@@ -25,6 +25,11 @@ name = "features"
 harness = false
 ```
 
+Without `harness = false` cargo runs its own harness, which never calls `main`:
+it prints `running 0 tests` and is green. The runner cannot see it. The
+`#[test]` in the [quick start](#quick-start) can: it fails then, unless a name
+filter leaves it out.
+
 ## Why another BDD tool
 
 There is an excellent full Cucumber implementation for Rust —
@@ -124,7 +129,15 @@ fn counter_steps(reg: &mut StepRegistry<Counter>) {
     });
 }
 
-fn main() {
+// Fails when Cargo.toml lacks `harness = false`: cargo's own harness then
+// runs this one test and never calls `main`.
+#[test]
+fn harness_false_is_missing() {
+    panic!("add `harness = false` to this target in Cargo.toml: its main never ran");
+}
+
+// `-> !`: a `main` that returns early, or forgets `.run()`, does not compile.
+fn main() -> ! {
     Features::new("features")
         .feature("counter", counter_steps)   // feature basename → step definer
         .run()
@@ -134,6 +147,10 @@ fn main() {
 ```sh
 cargo test
 ```
+
+The `#[test]` and `-> !` are two guards against a green that the runner cannot
+see: a target without `harness = false`, and a `main` that never reaches
+`run()` ([Known limits](#known-limits)).
 
 Each scenario becomes one trial named `Feature :: Scenario`. A fresh `World`
 (`W::default()`) is created per scenario; `Background` steps run before each
@@ -552,6 +569,7 @@ status 101, however the copy ended ([One run for each process](#one-run-for-each
 | How the copy ended: the first row that fits | The run |
 |---|---|
 | it could not start | red, exit status 101, and no scenario ran: `error[copy-start-failed]` |
+| the system does not say how it ended | red, 101: `error[copy-end-unknown]`, with the system's reason; no manifest is placed |
 | stopped by a signal | red, 101: `error[copy-stopped]`, with the signal's number |
 | with another code than 0, before it finished | red, with that code: `error[copy-stopped]` |
 | with code 0 while a scenario was running, or after a scenario failed | red, 101: `error[early-exit]`, naming every scenario that was running, or else the scenario that failed first (on several threads, the first failure the copy reported) |
@@ -767,8 +785,10 @@ detached.**
   fragment. A file under the pending name that does not carry the runner's
   mark is not touched: `error[foreign-pending-file]`, and no scenario runs.
 - **Ignore two patterns in git**: `*.ndjson.pending` and `*.ndjson.pending.*`.
-  A killed run, a failed placing or a second call of `run()` that comes after
-  the copy wrote it leaves `<manifest>.pending`. A run that is killed, or ended
+  A killed run, a failed placing, a second call of `run()` that comes after
+  the copy wrote it, an end of the copy that the system does not report
+  (`copy-end-unknown`), or a report of the manifest that cannot be written
+  (`copy-report-failed`) leaves `<manifest>.pending`. A run that is killed, or ended
   by a second call of `run()`, while it writes one of its files can leave
   `<manifest>.pending.<id>`, where
   `<id>` tells runs apart and is no secret (it comes from the hash seed that
@@ -875,9 +895,10 @@ gherkin-cargo-test: features/jobs.feature:7: unmet: "Jobs :: a job runs in a san
 - **The step code stays owed.** Every sentence of an unmet scenario must have
   step code, and that step code counts as used.
 - **`--ignored` and `--include-ignored` do not run an unmet scenario.** Its
-  test fails there, with the line above, without `gherkin-cargo-test: `, as
-  its message, so the run is red. Under `--ignored` it places no manifest, and
-  under `--include-ignored` only where a row reads `failed`.
+  test fails there, so the run is red. Under `--ignored` it places no manifest,
+  and under `--include-ignored` only where a row reads `failed`. The message
+  names the scenario and each need that this host lacks:
+  `features/jobs.feature:7: error[unmet-scenario]: "Jobs :: a job runs in a sandbox" was not run: it needs what this host lacks, and --ignored and --include-ignored do not change that. It needs sandbox: These scenarios start a sandbox, and this host cannot make one. Run it on a host that has it, or leave the flag out.`
 - **`.every_need_met()`** declares that this host has every need (a CI host
   that must run everything): a check that answers `false` there is red
   (`error[host-lacks-need]`), and no scenario runs. A fault of a feature file
@@ -1110,10 +1131,11 @@ from the refusal's own line. Where the runner cannot find the line of the code
 it says so ("The place of this ... could not be found.") and names no file. Two
 refusals are about a file of the manifest, and their place is that file's path
 with no line: `foreign-pending-file` (the pending file) and
-`manifest-placing-failed` (the manifest). Five have no place, and begin with
-`error[<name>]`: `all-unmet`, `early-exit`, `copy-stopped`, `copy-start-failed`
-and `unplaced-manifest`. The message says what to do. A line the runner prints
-itself, outside a failing test, begins with `gherkin-cargo-test: `.
+`manifest-placing-failed` (the manifest). Seven have no place, and begin with
+`error[<name>]`: `all-unmet`, `early-exit`, `copy-stopped`, `copy-end-unknown`,
+`copy-report-failed`, `copy-start-failed` and `unplaced-manifest`. The message
+says what to do. A line the runner prints itself, outside a failing test, begins
+with `gherkin-cargo-test: `.
 
 A tool recognises a refusal by the pattern `error\[[a-z][a-z0-9-]*\]`, never
 by the words of the message. A name once published does not change. Refusals
@@ -1139,15 +1161,20 @@ How it arrives depends on where the fault is:
   fault of a feature file or of a need tag, which is said instead). For
   `undeclared-need`,
   `unused-need` and `all-unmet` the other tests run beside it. A scenario
-  whose tag names an undeclared need is not run and fails too, with a sentence
-  that has no name.
+  whose tag names an undeclared need is not run and fails too, under
+  `undeclared-need` at its own place.
 - **In how the run ended**: a line of the runner's own and no failing test.
   `early-exit`, `copy-stopped`, `unplaced-manifest` and `second-run` come at
   the end, from the supervising process. `manifest-placing-failed` comes at the end from
   either process, and so does `foreign-pending-file` when the file appeared
   during the run. `copy-start-failed` comes in place of the run, from either
   process; `copy-stopped` lines follow it when the copy cannot take the run's
-  file, or when each copy started another.
+  file, or when each copy started another. `copy-end-unknown` comes at the end,
+  from the supervising process. `copy-report-failed` comes from the copy, when it
+  cannot write to the run's file (a full disk, for one): as the text of a failing
+  test, as a line of the runner's own, or, where the first report of all cannot
+  be written, as a panic before any test, which only the panic hook prints.
+  `copy-stopped` follows it where the copy could not say that it finished.
 - **Under a selection that leaves the failing test out** (a name filter,
   `--skip`, `--exact`, `--ignored`, `--list`) or under `--bench`, which runs
   no test: the refusal is printed once at the end of the run, and the exit
@@ -1163,7 +1190,7 @@ How it arrives depends on where the fault is:
 | `invisible-character` | a feature file holds a character a reader cannot see for what it is | remove or replace it; build it in step code where a scenario is about it |
 | `not-utf8` | a feature file holds bytes that are not valid UTF-8 | save the file as UTF-8 |
 | `duplicate-feature-name` | two feature files of one folder declare one feature name | give each file a name of its own |
-| `duplicate-test-name` | two scenarios of one folder would get one test name | rename one; keep ` :: ` out of names and titles |
+| `duplicate-test-name` | two scenarios of one folder would get one test name, also where the label of one makes it (`[skip] Pay` beside `Pay`) | rename one; keep ` :: ` out of names and titles |
 | `undeclared-need` | a tag `@needs:<name>` names a need the call does not declare | declare it with `.need(...)`, or remove the tag |
 | `unused-need` | a declared need that no scenario of the folder is tagged with (judged in a full run) | remove the declaration, or tag the scenarios |
 | `unexplained-need` | the explanation of a need is empty or one word | explain it in a sentence |
@@ -1176,6 +1203,9 @@ How it arrives depends on where the fault is:
 | `early-exit` | the process ended with code 0 while a scenario was running, after one failed, after a check of the runner's own failed, before every scenario had run, or before every check of the runner's own had run | remove the exit call or, where a scenario was running, let the step panic |
 | `copy-stopped` | the process that runs the scenarios ended before it finished: another exit code, a signal, an exit with 0 in a run that was red already (after a named refusal that no check has shown, for example), before its tests were counted or when no scenario was to run and no check of the runner's own was left to run | find what ended it; the output above may show it |
 | `copy-start-failed` | the second process could not start the run: it reached `run()` in another working folder than the first, was about to run something else (the feature files, the manifest's place or the names given), cannot read its working folder, or cannot take the run's file; the temporary folder is inside the project or cannot be written, `GCT_SUPERVISED_RUN` was removed, too many runs started at once, or runs started each other more than 8 deep | fix the cause the message names |
+| `copy-end-unknown` | the second process ran, and the system does not say how it ended | on Unix, do not start the test binary with the signal SIGCHLD ignored, and let no code in `main` wait for a process it did not start |
+| `copy-report-failed` | the second process cannot write its report to the run's file in the system's temporary folder | make sure that the process can write there; a full disk or a limit on file size prevents it |
+| `unmet-scenario` | `--ignored` or `--include-ignored` started a scenario that needs what this host lacks; it fails, and nothing of it ran | run it on a host that has the need, or leave the flag out |
 | `unplaced-manifest` | every scenario that was to run passed, the run [owed a manifest](#a-supervised-run), and it ended before the manifest was placed | let the process end by itself after the last scenario |
 | `manifest-placing-failed` | the finished manifest could not be moved into its place, or it is in its place and the run's pending file could not be removed | make the manifest's path a file in a folder that exists and can be written; in the second case remove the file the line names |
 | `foreign-pending-file` | a file named `<manifest>.pending` that the runner did not write | move or remove it |
@@ -1251,7 +1281,10 @@ leading byte-order mark is skipped.
 
 Two feature files of one folder with one feature name are refused, naming
 both files and lines; two scenarios of different files with one test name
-likewise. The whole folder is refused: no scenario of it runs. Names are
+likewise. A test name includes its label, so a feature named `[skip] Pay` with
+a scenario `refund` is refused beside a feature `Pay` with a scenario
+`refund`, under each of the labels `[unbound]`, `[unmet]`, `[skip]` and
+`[todo]`, on every host. The whole folder is refused: no scenario of it runs. Names are
 compared as written: names that differ only in letter case are two names, and
 look-alike spellings and doubled spaces pass. With three files declaring one
 name, the refusal names the first two; files are ordered by the code points
@@ -1285,6 +1318,11 @@ adds nothing against deliberate deception.
   would turn such a suite red on every run.
 
 **An early end** (see [A supervised run](#a-supervised-run)).
+
+- Nothing watches the supervising process. The code before `run()` runs in it
+  too: a thread or a handler it leaves behind that ends the process with code 0
+  ends the run green, and the copy is not judged. The copy goes on, so a red
+  report can stand under a green status.
 
 - Code that ends the process with code 0 after every scenario and every check
   of the runner's own had passed, with no refusal and no fault of a file or of
@@ -1377,15 +1415,23 @@ adds nothing against deliberate deception.
   file of the same relative path that stands there in its place is named
   instead. The place is not found either when `--remap-path-prefix` changes the
   path that the compiler was given for the file.
-- A refusal at a definition is printed by the panic hook. A project hook that
-  prints nothing hides it, as it hides an invalid pattern and a definer's own
-  panic: the run ends with exit status 101 and no text. A refusal that a step
-  raises and does not catch is printed twice.
+- A refusal at a definition is printed by the panic hook, and once more by the
+  runner as the last line, so a project hook that prints nothing does not hide
+  it. Such a hook still hides an invalid pattern, a definer's own panic, and a
+  refusal at a declaration (`.need`), which `main` raises before `run()`: the
+  run ends with exit status 101 and no text. A refusal that a step raises and
+  does not catch is printed twice, or once under such a hook, and once more
+  where its scenario is `@todo`.
+- A project hook that prints nothing also hides a first report that cannot be
+  written (`copy-report-failed`, raised as a panic before any test). The run is
+  red, and only the `copy-stopped` line stands, which does not name the cause.
+  Where a fault of a feature file or of the folder is on record too, that
+  fault and `copy-report-failed` are printed before it.
 - A refusal that a step raises and catches (a registry built inside a step)
   ends `run()` with exit status 101. When no trial of that run failed, the
   runner says the refusal at the end, after "test result: ok", once. When a
   trial failed it adds no line: the text stands where the panic hook printed
-  it.
+  it, and under a project hook that prints nothing it is not printed at all.
 - Refusals are recorded for the whole process. `run()` never returns, so a
   process has one manifest at most, and any refusal of the process withholds
   it, one too that a step raised from a registry of its own and caught. There gherkin-node-test places the manifest
@@ -1396,8 +1442,12 @@ adds nothing against deliberate deception.
   in the output above it. On Unix the abort is a signal: the line names it, and
   the exit status is still 101. On Windows it is a code: the line reads "ended
   with code", and the exit status is that code.
-- A refusal raised by a thread that a definer started and did not join can
-  come after the runner looked.
+- A refusal raised by a thread that a definer or a step started and did not
+  join can come after the runner looked. Before the process ends, it makes the
+  run red, with exit status 101, after "test result: ok": the panic hook's
+  print is its only text, no manifest is placed, and `<manifest>.pending` can
+  stay. After the process has ended nothing was refused and the run is green.
+  Join the thread.
 - In a folder whose names collide, a refused feature file, or one that cannot
   be read or parsed, is not reported in that run: the folder's refusal is the
   only test.
@@ -1432,6 +1482,10 @@ adds nothing against deliberate deception.
   and the title) of more than 65,535 characters panics the harness where it
   prints a line for each test. The run is red, and the text does not name the
   scenario.
+- A feature file whose name begins with a label (`[skip] b.feature`) is not
+  refused. The test of the runner's own check of that file can share its name
+  with a parked scenario of another feature, and under cargo-nextest such a
+  check can then be left out.
 
 **Host needs** (see [Host needs](#host-needs-a-scenario-this-host-cannot-run)).
 
@@ -1491,7 +1545,15 @@ adds nothing against deliberate deception.
 - A World whose `drop` panics after the steps passed fails the scenario's test,
   and the scenario's row still reads `passed`. Where another row reads
   `failed`, the manifest is placed with both rows.
-- A `main` that returns before it calls `run()` is green, with no manifest.
+- A manifest row can name a file that is not there, where a folder on the way
+  to the feature file has a name that is not Unicode.
+- A `main` that returns before it calls `run()`, or that builds its `Features`
+  and forgets `.run()`, is green, with no manifest. An older manifest stays as
+  it was; only the missing test output shows it. Written `fn main() -> !`, as
+  in the [quick start](#quick-start), a `main` that returns early, or that
+  forgets `.run()`, does not compile. It still compiles, and can be green, where
+  `main` ends the process itself (`std::process::exit(0)`), also after it built
+  a `Features` that it never ran.
 
 **Not run.** On Windows and on macOS 0.13.0 has run only in this repository's
 CI (every test target, and the targets that start processes or race ten times
@@ -1536,6 +1598,7 @@ different, and those are deliberate.
 | a refusal that a step raised from a registry of its own, and caught, leaves the manifest placed on a red run (Node, Deno, vitest without the reporter). A refusal that step code caught is said again at the end of the run; one case of its own (`caught-refusal-green`: Node, Deno, vitest) ends green with no line | **that refusal withholds the manifest**; the run is red. A refusal that step code caught is said again at the end of `run()` when no trial failed. | one record for the process. `run()` never returns, so a process has one manifest; cargo runs each test target as its own process, so two targets never share a record |
 | no `--list` flag of its own | **`--list` of a target with a named refusal (`all-unmet` apart), or with a feature file or folder at fault, prints it and ends with exit status 101**, so cargo-nextest cannot list such a target | a list of tests that will not run as listed is not a clean answer |
 | a faulty definer is refused before the folder's names are compared | **the folder's names are compared first**: `duplicate-feature-name` and `duplicate-test-name` come before any definer runs, and are then the only test of the folder | the names need only the files; neither order is fixed by a shared rule |
+| a test name that begins with another title in brackets (`[skip] Pay :: refund` beside `Pay :: refund`) is accepted | **refused as `duplicate-test-name`** where the words in brackets are one of the four labels, `unbound`, `unmet`, `skip` and `todo` | the runner puts these labels before a test's name, and cargo-nextest then runs one of two equal names in place of both |
 | `need(name, explanation, check)` passed in `needs`; a check that answers anything but `true` or `false` is refused at run time (`undecided-need`); `everyNeedMet` takes only `true` (`malformed-needs`) | **`.need(name, explanation, check)` with `check: Fn() -> bool`**, and `.every_need_met()` with no argument: any other answer does not compile. `undecided-need` is left for a check that panics; `malformed-needs` cannot occur | the compiler does the refusing |
 | the faults of need tags: the run stops at the first refusal; a filter that reached unmet and parked scenarios only is `all-unmet`, counted over the folder | `unused-need` is also said beside `undeclared-need`; such a filter keeps the older line "matched only ignored scenarios", and `all-unmet` counts the scenarios the selection reached | built apart; the shared scenarios fix neither |
 

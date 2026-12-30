@@ -2896,7 +2896,7 @@ fn feature_trials<W: Default + 'static>(
         // this host can run the scenario is not known, so its body never runs
         // and its trial fails. The refusal is on record, said once by its own
         // check trial (`Features::build`), and withholds the manifest.
-        if let Some(why) = host.undeclared_by(&sc.tags) {
+        if let Some(why) = host.undeclared_by(&sc.tags, &shown, sc.line) {
             trials.push(Planned {
                 trial: watch.scenario(title, move || Err(Failed::from(why))),
                 role: Role::Scenario,
@@ -2906,8 +2906,8 @@ fn feature_trials<W: Default + 'static>(
         // A scenario this host cannot run (D35, D49): after the two binding
         // checks above, so its sentences must have step code here too (D38),
         // and before the other tags (D51). Ignored, and the body never runs
-        // its steps: under `--ignored` and `--include-ignored` it fails with
-        // the same words, as an unbound scenario does. DECIDED IN UNIT G, for
+        // its steps: under `--ignored` and `--include-ignored` it fails under
+        // the name `unmet-scenario`, as an unbound scenario fails. DECIDED IN UNIT G, for
         // review (map question 3, the narrowest reading): the need forbids
         // running them on this host, and an Ok(()) would pass vacuously.
         let lacked = host.lacked_by(&sc.tags);
@@ -2916,10 +2916,10 @@ fn feature_trials<W: Default + 'static>(
                 r.record_static(&file, &sc.name, "unmet");
             }
             let unmet = needs::Unmet::new(&shown, sc.line, &title, &lacked);
-            let line = unmet.line.clone();
+            let red = unmet.red.clone();
             trials.push(Planned {
                 trial: watch
-                    .scenario(title, move || Err(Failed::from(line)))
+                    .scenario(title, move || Err(Failed::from(red)))
                     .with_kind("unmet")
                     .with_ignored_flag(true),
                 role: Role::Unmet(unmet),
@@ -3697,7 +3697,9 @@ impl Features {
     ///
     /// Each scenario this host could not run (`need`) is named at the end, one
     /// line each on stderr. A run in which this host could run no scenario at
-    /// all is red, with no selection too.
+    /// all is red, with no selection too. Under `--ignored` or
+    /// `--include-ignored` the test of such a scenario fails
+    /// (`unmet-scenario`).
     ///
     /// The settings are resolved for every project, whether or not it uses
     /// `harness`. A settings error (`ABDD_TIME_SCALE` not a number from 0.01
@@ -3736,7 +3738,10 @@ impl Features {
     ///  - a copy that cannot start is red and nothing runs
     ///    (`copy-start-failed`). Nothing turns the supervision off;
     ///  - a copy that ended early with another code than 0 keeps that code, and
-    ///    one that a signal stopped is red (`copy-stopped`).
+    ///    one that a signal stopped is red (`copy-stopped`);
+    ///  - a copy whose end the system does not tell is red
+    ///    (`copy-end-unknown`), and so is one that cannot write its report
+    ///    (`copy-report-failed`).
     ///
     /// A second call of `run()` comes before all of this (see below).
     ///
@@ -3812,8 +3817,10 @@ impl Features {
         // failed run, and no unwinding leaves `run()`: a caller's
         // `catch_unwind` around it cannot turn the run green. A refusal that
         // was raised was printed then, by the panic hook; one put on record
-        // without a panic (a file's, a folder's) is said by its check trial,
-        // or here at the end.
+        // without a panic (a file's, a folder's) is said by its check trial.
+        // At the end the runner says it too, so that a project hook that
+        // prints nothing does not leave a red run with no text (the owner,
+        // 2026-12-29).
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             self.run_guarded(&args, &Watch::new(Some(copy)))
         }));
@@ -3821,13 +3828,12 @@ impl Features {
             Ok(done) => done,
             Err(panic) => {
                 if refusal::recorded() > 0 {
-                    // A refusal on record stops a LATER `Features` in the
-                    // same process, by an unwind that no panic hook prints.
-                    // If the refusal's own check trial never ran, nobody has
-                    // said it yet: say it here, so the red run is never
-                    // silent (second-read finding 2.1). A raised refusal was
-                    // printed by the hook and is not among the unshown.
-                    refusal::print_unshown();
+                    // Said as the last line, whatever a hook printed: a
+                    // refusal of a definition is here, and so is one of an
+                    // earlier `Features` in this process, whose stop no hook
+                    // prints (second-read finding 2.1). Under Rust's own hook
+                    // the text of a raised refusal stands twice.
+                    refusal::say_at_the_end(false);
                     end_of_copy(copy, 101);
                 }
                 // A definer's own panic, printed by the hook: the process ends
@@ -3948,8 +3954,8 @@ fn end_of_copy(copy: &supervise::Copy, code: i32) -> ! {
 /// planned trials and the selection before anything runs.
 struct HostReport {
     /// One line for each such scenario the selection reached and whose body
-    /// does not run (a body that runs, under `--ignored`, fails with the same
-    /// words), with the runner's prefix. None when there is none, and under
+    /// does not run (a body that runs, under `--ignored`, fails with words of
+    /// its own, `error[unmet-scenario]`), with the runner's prefix. None when there is none, and under
     /// `--list`, which runs nothing.
     lines: Option<String>,
     /// The line for a selection that reached scenarios of this kind only.

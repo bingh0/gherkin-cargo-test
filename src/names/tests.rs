@@ -155,3 +155,106 @@ fn a_long_input_is_one_linear_pass() {
         .collect();
     assert!(collision(facts).is_none());
 }
+
+/// cargo-nextest tells the trials apart by the name the harness lists, label
+/// included: a feature named like a label would hide its scenario behind a
+/// parked one.
+#[test]
+fn a_name_that_begins_with_a_label_and_ends_as_another_is_refused() {
+    for label in ["unbound", "unmet", "skip", "todo"] {
+        let labelled = format!("[{label}] Pay");
+        let c = collision(vec![
+            file("f/a.feature", &labelled, 1, &[("refund", 4)]),
+            file("f/b.feature", "Pay", 1, &[("refund", 3)]),
+        ])
+        .expect("a collision");
+        assert_eq!(
+            text(&c),
+            format!("f/a.feature:4: error[duplicate-test-name]: the scenario \"refund\" has the test name \"[{label}] Pay :: refund\", which the scenario \"refund\" at f/b.feature:3 also has. A test name points at one scenario; rename one of them, avoiding \" :: \" inside a feature name or title.")
+        );
+        // The place is the first file's, whichever of the two has the label.
+        let c = collision(vec![
+            file("f/b.feature", &labelled, 1, &[("refund", 4)]),
+            file("f/a.feature", "Pay", 1, &[("refund", 3)]),
+        ])
+        .expect("a collision");
+        assert!(
+            text(&c).starts_with("f/a.feature:3: ")
+                && text(&c).contains(&format!("test name \"[{label}] Pay :: refund\""))
+                && text(&c).contains("at f/b.feature:4 also has."),
+            "{}",
+            text(&c)
+        );
+    }
+    // No partner, another word in brackets, or no space: two names.
+    for feature in [
+        "[skip] Pay",
+        "[later] Pay",
+        "[skip]Pay",
+        "[skip] [skip] Pay",
+    ] {
+        let other = if feature == "[skip] Pay" {
+            "Paid"
+        } else {
+            "Pay"
+        };
+        assert!(
+            collision(vec![
+                file("f/a.feature", feature, 1, &[("refund", 4)]),
+                file("f/b.feature", other, 1, &[("refund", 3)]),
+            ])
+            .is_none(),
+            "{feature}"
+        );
+    }
+}
+
+/// Every scenario of a file is looked at, not its first only, and the message
+/// names each one by its own title.
+#[test]
+fn a_label_pair_is_found_in_a_later_scenario_and_names_both_titles() {
+    let c = collision(vec![
+        file(
+            "f/a.feature",
+            "[skip] Pay",
+            1,
+            &[("other", 2), ("x :: refund", 4)],
+        ),
+        file("f/b.feature", "Pay :: x", 1, &[("refund", 3)]),
+    ])
+    .expect("a collision");
+    assert_eq!(
+        text(&c),
+        "f/a.feature:4: error[duplicate-test-name]: the scenario \"x :: refund\" has the test name \"[skip] Pay :: x :: refund\", which the scenario \"refund\" at f/b.feature:3 also has. A test name points at one scenario; rename one of them, avoiding \" :: \" inside a feature name or title."
+    );
+}
+
+/// Two equal test names are said before a pair that a label makes equal,
+/// whatever the order of the files.
+#[test]
+fn two_equal_names_are_said_before_a_pair_made_by_a_label() {
+    let c = collision(vec![
+        file("f/a.feature", "[skip] Pay", 1, &[("refund", 4)]),
+        file("f/b.feature", "Pay", 1, &[("refund", 3)]),
+        file("f/c.feature", "Q :: r", 1, &[("s", 5)]),
+        file("f/d.feature", "Q", 1, &[("r :: s", 6)]),
+    ])
+    .expect("a collision");
+    assert!(text(&c).starts_with("f/c.feature:5: "), "{}", text(&c));
+}
+
+/// The label pair is found by the words in `LABELS`: each kind the runner puts
+/// before a test's name must be among them.
+#[test]
+fn every_kind_the_runner_puts_on_a_trial_is_among_the_labels() {
+    let mut kinds: Vec<&str> = include_str!("../lib.rs")
+        .split(".with_kind(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    let mut labels = LABELS.to_vec();
+    labels.sort_unstable();
+    assert_eq!(kinds, labels);
+}

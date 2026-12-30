@@ -227,7 +227,11 @@ impl W {
     /// The one named refusal of the run: `<place>: error[<name>]: <message>`.
     fn refusal(&self) -> String {
         let out = self.output();
-        let mut lines = out.lines().filter(|l| l.contains("error["));
+        // A scenario that was not run for the refusal fails under the same
+        // name, at its own place: that is its result, not a second refusal.
+        let mut lines = out.lines().filter(|l| {
+            l.contains("error[") && !l.contains("error[undeclared-need]: this scenario ")
+        });
         let line = lines.next().unwrap_or_else(|| panic!("no refusal:\n{out}"));
         assert!(lines.next().is_none(), "one refusal, once:\n{out}");
         line.strip_prefix(PREFIX).unwrap_or(line).to_string()

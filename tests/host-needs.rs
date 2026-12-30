@@ -23,6 +23,8 @@ use suite::{outcome, times, Suite, LINE_14, LINE_8, SANDBOX};
 const CONFINED: &str = "a sandboxed run is confined";
 const SAVED: &str = "the counter is saved";
 const UNMET: &str = "features/sandbox.feature:4: unmet: \"Sandboxed runs :: a sandboxed run is confined\" was not run on this host. It needs sandbox: These scenarios start a sandbox, and this host cannot make one.";
+/// The failing test of the same scenario, where a flag starts it.
+const UNMET_RED: &str = "features/sandbox.feature:4: error[unmet-scenario]: \"Sandboxed runs :: a sandboxed run is confined\" was not run: it needs what this host lacks, and --ignored and --include-ignored do not change that. It needs sandbox: These scenarios start a sandbox, and this host cannot make one. Run it on a host that has it, or leave the flag out.";
 
 /// One scenario that needs the sandbox (tag on line 3) and one that needs
 /// nothing.
@@ -157,6 +159,17 @@ fn every_lacking_need_is_named_once_in_the_order_of_the_tags() {
         ],
     );
     assert_eq!(s.asked(), ["administrator", "sandbox", "windows"]);
+    // Started all the same, the failing test names every lacking need as the
+    // line does.
+    let ran = s.run(&["--include-ignored"]);
+    let red = format!("features/sandbox.feature:5: error[unmet-scenario]: \"Say \\\"hi\\\" :: a sandboxed run is confined\" was not run: it needs what this host lacks, and --ignored and --include-ignored do not change that. {windows} It needs administrator: Only an administrator may do this. Run it on a host that has it, or leave the flag out.");
+    assert_eq!(ran.code, Some(101));
+    assert_eq!(
+        ran.stdout.lines().filter(|l| *l == red).count(),
+        1,
+        "{}",
+        ran.stdout
+    );
 }
 
 fn an_outlines_tag_reaches_every_row() {
@@ -206,7 +219,7 @@ fn an_unmet_scenario_under_each_selection() {
         "{listed}"
     );
     assert_eq!(s.asked(), ["sandbox"], "a listing shows the label");
-    // The body never runs the steps: it fails with the same words.
+    // The body never runs the steps: it fails under its own name.
     // The full run of the two is red with no `failed` row, and says that its
     // manifest is withheld.
     let withheld = "the manifest features/run-manifest.ndjson was withheld: the run is red and no row of it reads failed. A manifest already in that place is not this run's.";
@@ -217,12 +230,12 @@ fn an_unmet_scenario_under_each_selection() {
         let ran = s.run(&args);
         ran.is(101, said);
         assert_eq!(s.manifest_text(), OLDER, "{args:?}");
-        assert_eq!(times(&ran, UNMET), 1, "{}{}", ran.stdout, ran.stderr);
+        assert_eq!(times(&ran, UNMET_RED), 1, "{}{}", ran.stdout, ran.stderr);
         assert!(!s.ran().contains(&"^the write is refused$".into()));
     }
     let name = "Sandboxed runs :: a sandboxed run is confined";
     let ran = nextest(&s, &["--exact", name, "--ignored"]);
-    assert_eq!((ran.code, times(&ran, UNMET)), (Some(101), 1));
+    assert_eq!((ran.code, times(&ran, UNMET_RED)), (Some(101), 1));
     let ran = nextest(&s, &["--exact", "Sandboxed runs :: the counter is saved"]);
     assert_eq!((ran.code, times(&ran, "unmet")), (Some(0), 0));
     assert_eq!(s.asked(), ["sandbox"], "asked in every process");
@@ -285,7 +298,15 @@ fn an_undeclared_need_is_red_in_every_run() {
         ["ok"]
     );
     assert_eq!(s.ran(), ["^the counter is 1$"]);
-    assert_eq!(times(&ran, "this scenario was not run: its tag @needs:sandbox names a need that the needs of \"features\" do not declare"), 1);
+    // The failing test of the scenario carries the refusal's name, at the
+    // scenario's place.
+    let why = "features/sandbox.feature:4: error[undeclared-need]: this scenario was not run: its tag @needs:sandbox names a need that the needs of \"features\" do not declare. Declare it, or remove the tag.";
+    assert_eq!(
+        ran.stdout.lines().filter(|l| *l == why).count(),
+        1,
+        "{}",
+        ran.stdout
+    );
     // Another need declared does not stand for it, and the first of two tags
     // in the order of the files is the one refused.
     let s = Suite::new()
@@ -306,7 +327,22 @@ fn an_undeclared_need_is_red_in_every_run() {
         ),
         1
     );
-    assert_eq!(times(&ran, "error[undeclared-need]"), 1);
+    // One refusal; the two other lines of the name are the scenarios' own.
+    assert_eq!(times(&ran, "error[undeclared-need]: the tag "), 1);
+    assert_eq!(times(&ran, "error[undeclared-need]: this scenario "), 2);
+    // A scenario with two such tags: its own failing test names the tag that
+    // the refusal names, the first.
+    let ran = Suite::new()
+        .feature(
+            "a",
+            "A",
+            "",
+            &[("a", "@needs:apple @needs:zebra", "it runs")],
+        )
+        .run(&[]);
+    assert_eq!(times(&ran, "the tag @needs:apple "), 1);
+    assert_eq!(times(&ran, "its tag @needs:apple names"), 1);
+    assert_eq!(times(&ran, "@needs:zebra"), 0);
 }
 
 fn an_unused_need_is_red_in_a_full_run_only() {
@@ -548,7 +584,17 @@ fn a_run_in_which_this_host_runs_no_scenario_is_red() {
             "{}",
             ran.stdout
         );
-        assert_eq!(times(&ran, "was not run on this host"), 2);
+        // The text of each failing test, not the line of a green run.
+        for (line, name) in [(4, CONFINED), (8, "another")] {
+            let red = format!("features/sandbox.feature:{line}: error[unmet-scenario]: \"Sandboxed runs :: {name}\" was not run: it needs what this host lacks, and --ignored and --include-ignored do not change that. It needs sandbox: {SANDBOX} Run it on a host that has it, or leave the flag out.");
+            assert_eq!(
+                ran.stdout.lines().filter(|l| *l == red).count(),
+                1,
+                "{}",
+                ran.stdout
+            );
+        }
+        assert_eq!(times(&ran, "was not run on this host"), 0);
         assert_eq!(every.manifest_text(), OLDER);
     }
     // A scenario held in the debt register beside it runs nothing either.
@@ -1144,8 +1190,11 @@ fn one_undeclared_need_is_said_for_a_folder() {
         assert_eq!(
             (
                 ran.code,
-                times(&ran, "features/a.feature:3: error[undeclared-need]"),
-                times(&ran, "error[")
+                times(
+                    &ran,
+                    "features/a.feature:3: error[undeclared-need]: the tag "
+                ),
+                times(&ran, "error[") - times(&ran, "error[undeclared-need]: this scenario ")
             ),
             (Some(101), 1, 1),
             "{args:?}: {}{}",

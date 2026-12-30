@@ -1,7 +1,8 @@
 // Executed proof of the refusal frame of 0.13.0 (D71, D119, D21, D152): a
 // refusal raised by `StepRegistry::define` is on record whatever the code
-// around it does, stops the test target before any scenario runs, prints once,
-// names the place cargo's path gives, and places no manifest.
+// around it does, stops the test target before any scenario runs, is said by
+// the runner as its last line (the owner, 2026-12-29), names the place cargo's
+// path gives, and places no manifest.
 //
 // harness = false. Every case runs this binary again as a child (a refusal on
 // record ends the run of the process that holds it, so no case can share a
@@ -66,6 +67,13 @@ fn good_steps(reg: &mut StepRegistry<World>) {
 
 // --- The child ------------------------------------------------------------
 
+/// Code of `main` after `run()`, which must never be reached.
+const WENT_ON: &str = "main-went-on";
+
+fn went_on(dir: &Path) {
+    fs::write(dir.join(WENT_ON), "").expect("write the mark");
+}
+
 fn child_mode() {
     let Some(value) = std::env::var_os(CHILD_VAR) else {
         return;
@@ -77,6 +85,14 @@ fn child_mode() {
         exit(3);
     }
     let dir = PathBuf::from(dir);
+    // A project's own panic hook that prints nothing.
+    let case = match case.strip_prefix("quiet:") {
+        Some(case) => {
+            std::panic::set_hook(Box::new(|_| {}));
+            case
+        }
+        None => case,
+    };
     match case {
         // The definer lets the refusal through.
         "plain" => Features::new(&dir)
@@ -151,6 +167,19 @@ fn child_mode() {
             });
             Features::new(&dir).feature("counter", good_steps).run()
         }
+        // The same, with `run()` inside `catch_unwind`: `main` goes on if
+        // anything unwinds out of it.
+        "catch-before-run" => {
+            let _ = catch_unwind(|| {
+                let mut own: StepRegistry<World> = StepRegistry::new();
+                own.define(LOOSE, |_, _, _| {});
+            });
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                Features::new(&dir).feature("counter", good_steps).run()
+            }));
+            went_on(&dir);
+            exit(0)
+        }
         // `main` wraps `run()` in `catch_unwind` and exits 0 if it unwinds.
         "catch-run" => {
             let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -160,6 +189,7 @@ fn child_mode() {
                     })
                     .run()
             }));
+            went_on(&dir);
             exit(0)
         }
         // A lower-level caller of `__unsupervised_build_trials` catches the stop: the
@@ -199,6 +229,27 @@ fn child_mode() {
                 good_steps(reg);
                 panic!("the definer blew up for its own reason");
             })
+            .run(),
+        // A definer catches one refusal and lets a second one through: the
+        // payload that reaches the runner is the first one's text alone.
+        "caught-two" => Features::new(&dir)
+            .feature("counter", |reg: &mut StepRegistry<World>| {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    reg.define(LOOSE, |_, _, _| {});
+                }));
+                reg.define(r"the total is (\d+)$", |_, _, _| {});
+            })
+            .run(),
+        // Older than 0.13.0: a pattern that is no regular expression.
+        "invalid-pattern" => Features::new(&dir)
+            .feature("counter", |reg: &mut StepRegistry<World>| {
+                reg.define(r"^(the counter$", |_, _, _| {});
+            })
+            .run(),
+        // A refusal at a declaration, which `main` raises before `run()`.
+        "bad-need" => Features::new(&dir)
+            .need("Sandbox", "These scenarios start a sandbox.", || true)
+            .feature("counter", good_steps)
             .run(),
         // A pattern in the whole-sentence form: the frame lets it through.
         "accepted" => Features::new(&dir).feature("counter", good_steps).run(),
@@ -285,35 +336,25 @@ impl Proof {
     }
 
     /// The common Thens of a refusal that stops the target: exit 101, the
-    /// refusal printed once, no trial started.
+    /// refusal printed where it was raised and said once more at the end, no
+    /// trial started.
     fn stopped(&mut self, case: &str, out: &Out) {
-        self.expect(
-            case,
-            "prints the refusal once",
-            out.all().matches("error[whole-sentence]").count() == 1,
-            out,
-        );
-        self.stopped_with_no_trial(case, out);
-    }
-
-    /// `stopped`, for a refusal that the code caught: printed where it was
-    /// raised, and said once more at the end.
-    fn stopped_and_caught(&mut self, case: &str, out: &Out) {
         self.said_at_the_end(case, out);
         self.stopped_with_no_trial(case, out);
     }
 
-    /// A caught refusal with no failed trial: the panic hook's print, and the
-    /// same text once under the runner's prefix.
+    /// The panic hook's print, and the same text once under the runner's
+    /// prefix, as the last line of standard error.
     fn said_at_the_end(&mut self, case: &str, out: &Out) {
         let all = out.all();
         let lines: Vec<&str> = all
             .lines()
             .filter(|l| l.contains("error[whole-sentence]"))
             .collect();
-        let said =
-            lines.len() == 2 && lines[1].strip_prefix("gherkin-cargo-test: ") == Some(lines[0]);
-        self.expect(case, "says the caught refusal at the end", said, out);
+        let said = lines.len() == 2
+            && lines[1].strip_prefix("gherkin-cargo-test: ") == Some(lines[0])
+            && out.stderr.lines().last() == Some(lines[1]);
+        self.expect(case, "says the refusal at the end", said, out);
     }
 
     fn stopped_with_no_trial(&mut self, case: &str, out: &Out) {
@@ -520,7 +561,7 @@ fn main() {
 
     let out = child("before-run", &counter);
     let case = "before-run (caught outside any definer)";
-    p.stopped_and_caught(case, &out);
+    p.stopped(case, &out);
     p.expect(
         "before-run",
         "names the line outside the definer",
@@ -581,6 +622,90 @@ fn main() {
                 .ends_with("never what it means. The place of this definition could not be found."),
         &out,
     );
+
+    // A project hook that prints nothing: the runner says a refusal of a
+    // definition itself, in one line and nothing else.
+    for (name, args) in [
+        ("plain", &[][..]),
+        ("caught", &[]),
+        ("thread", &[]),
+        ("static-manifest", &[]),
+        ("catch-run", &[]),
+        ("plain", &["--list"]),
+        ("plain", &["--exact", "Counter :: a count"]),
+    ] {
+        let case = format!("quiet:{name}");
+        let dir = feature_dir("quiet", &[("a-parked", SKIPPED), ("counter", COUNTER)]);
+        let out = child_with(&case, &dir, repo, args);
+        let lines: Vec<&str> = out.stderr.lines().collect();
+        let said = lines.len() == 1
+            && lines[0].starts_with("gherkin-cargo-test: tests/refusal-frame.rs:")
+            && lines[0].contains(": error[whole-sentence]: the pattern ");
+        let case = format!("{case} {}", args.join(" "));
+        p.expect(&case, "the runner says the refusal", said, &out);
+        p.stopped_with_no_trial(&case, &out);
+    }
+
+    // Two refusals of one definer under such a hook: the runner says each one
+    // on record, in their order, not only the one that stopped the target.
+    let out = child("quiet:caught-two", &counter);
+    let lines: Vec<&str> = out.stderr.lines().collect();
+    let said = lines.len() == 2
+        && lines
+            .iter()
+            .all(|l| l.contains(": error[whole-sentence]: "))
+        && lines[0].contains("the counter is")
+        && lines[1].contains("the total is");
+    p.expect("quiet:caught-two", "says both, in order", said, &out);
+    p.stopped_with_no_trial("quiet:caught-two", &out);
+
+    // Still silent under such a hook (declared, README "Known limits"): an
+    // invalid pattern, a definer's own panic, and a refusal at a declaration.
+    for name in ["invalid-pattern", "definer-panics", "bad-need"] {
+        let case = format!("quiet:{name}");
+        let out = child(&case, &counter);
+        p.expect(&case, "no text at all", out.all().is_empty(), &out);
+        p.stopped_with_no_trial(&case, &out);
+    }
+
+    // Standard error cannot be written where the refusal is to be said: the
+    // line does not unwind out of `run()`, neither in the copy (a refusal of a
+    // definition) nor in the first process (one raised before the run).
+    #[cfg(target_os = "linux")]
+    for name in ["catch-run", "catch-before-run"] {
+        let dir = feature_dir("full", &[("counter", COUNTER)]);
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+        for (k, _) in std::env::vars_os() {
+            // `ABDD_*`: a settings header would be printed first, and its
+            // line is not one of those this case is about.
+            let k_text = k.to_string_lossy();
+            if k_text.starts_with("NEXTEST") || k_text.starts_with("ABDD_") {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.current_dir(repo)
+            .env(CHILD_VAR, format!("{name}|{}", dir.display()))
+            .stdout(std::process::Stdio::piped())
+            .stderr(full);
+        let ran = cmd.output().expect("spawn the child");
+        let out = Out {
+            code: ran.status.code(),
+            stdout: String::from_utf8_lossy(&ran.stdout).into_owned(),
+            stderr: String::new(),
+        };
+        let case = format!("full standard error: {name}");
+        p.expect(&case, "exits 101", out.code == Some(101), &out);
+        p.expect(
+            &case,
+            "nothing unwinds out of run()",
+            !dir.join(WENT_ON).exists(),
+            &out,
+        );
+    }
 
     // A definer's own panic (no refusal) still stops the target (first
     // review, F5, M22).

@@ -22,6 +22,7 @@
 //! too, for a copy that something ends before its own end.
 
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -49,6 +50,13 @@ pub(crate) enum RefusalName {
     ForeignPendingFile,
     CopyStartFailed,
     CopyStopped,
+    // The two lines of the supervisor that had no name (the owner's accepted
+    // drafts of 2026-12-29).
+    CopyEndUnknown,
+    CopyReportFailed,
+    // The failing test of a scenario this host cannot run that a flag started
+    // (the same ruling); this runner's own.
+    UnmetScenario,
     // Faults the docket implies (A2 rows 32, 34).
     InvalidNeedName,
     DuplicateTestName,
@@ -68,7 +76,7 @@ impl RefusalName {
     /// Every name, in the order of part A2, then those that are no row of it
     /// for this runner.
     #[cfg(test)]
-    pub(crate) const ALL: [RefusalName; 21] = [
+    pub(crate) const ALL: [RefusalName; 24] = [
         RefusalName::WholeSentence,
         RefusalName::InvisibleCharacter,
         RefusalName::UndeclaredNeed,
@@ -85,6 +93,9 @@ impl RefusalName {
         RefusalName::ForeignPendingFile,
         RefusalName::CopyStartFailed,
         RefusalName::CopyStopped,
+        RefusalName::CopyEndUnknown,
+        RefusalName::CopyReportFailed,
+        RefusalName::UnmetScenario,
         RefusalName::InvalidNeedName,
         RefusalName::DuplicateTestName,
         RefusalName::NotUtf8,
@@ -111,6 +122,9 @@ impl RefusalName {
             RefusalName::ForeignPendingFile => "foreign-pending-file",
             RefusalName::CopyStartFailed => "copy-start-failed",
             RefusalName::CopyStopped => "copy-stopped",
+            RefusalName::CopyEndUnknown => "copy-end-unknown",
+            RefusalName::CopyReportFailed => "copy-report-failed",
+            RefusalName::UnmetScenario => "unmet-scenario",
             RefusalName::InvalidNeedName => "invalid-need-name",
             RefusalName::DuplicateTestName => "duplicate-test-name",
             RefusalName::NotUtf8 => "not-utf8",
@@ -173,7 +187,8 @@ pub(crate) fn recorded() -> usize {
 /// Stop with the first refusal recorded at or after `since`, if there is one.
 /// The stop is `resume_unwind`, which does not call the panic hook: a refusal
 /// that was raised was printed then, by the hook, and one put on record without
-/// a panic (`put_on_record`) is said by its check trial or at the end of `run`.
+/// a panic (`put_on_record`) is said by its check trial; `run` says either at
+/// its end (`say_at_the_end`).
 /// The payload is the refusal's text, for a caller of a lower-level entry point
 /// that catches the stop.
 pub(crate) fn stop_if_recorded_since(since: usize) {
@@ -269,8 +284,16 @@ pub(crate) fn unshown_lines() -> Option<String> {
 /// files, D119 names a place). Called before the run exits red.
 pub(crate) fn print_unshown() {
     for text in unshown().drain(..) {
-        eprintln!("{PREFIX}{text}");
+        say_line(&text);
     }
+}
+
+/// One of the two functions below says a refusal on a road of `run()`, where
+/// nothing may unwind: a line that cannot be written is dropped, as in
+/// `say_withheld`. `eprintln!` would panic out of `run()` there, and before a
+/// copy is started a `main` that catches it would end green.
+fn say_line(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{PREFIX}{text}");
 }
 
 /// What `run()` says before it ends red for the record. With no failed trial of
@@ -290,7 +313,7 @@ pub(crate) fn say_at_the_end(trial_failed: bool) {
     let shown = shown().clone();
     let mut said: HashSet<&str> = shown.iter().map(String::as_str).collect();
     for text in texts.iter().filter(|t| said.insert(t.as_str())) {
-        eprintln!("{PREFIX}{text}");
+        say_line(text);
     }
 }
 

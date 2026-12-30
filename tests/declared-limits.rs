@@ -41,6 +41,11 @@ const FAILS: &str = "a step fails";
 const CATCHES_ANOTHER: &str = "a step defines another loose pattern and catches the refusal";
 const OWN_RUN_FAILS: &str = "a step runs a failing run of its own";
 const EXITS: &str = "a step ends the process with 0";
+const EXPECTS: &str = "a step joins a thread and expects its panic";
+const OWN_CATCH: &str = "a thread catches its own panic and goes on";
+const SERVES: &str = "a step starts a server beside a job it does not wait for";
+const FAILS_LATE: &str = "a step fails after a while";
+const HOOK_MARK: &str = "the project's hook saw a panic";
 
 /// The step code of a case: only the sentences its feature file holds, since
 /// the runner refuses a definition that no scenario uses.
@@ -73,6 +78,44 @@ fn steps(reg: &mut StepRegistry<World>) {
             while !OVER.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
+        });
+    }
+    // Two correct scenarios in which a thread panics.
+    if text.contains(EXPECTS) {
+        reg.define_exact(EXPECTS, |_, _, _| {
+            assert!(std::thread::spawn(|| panic!("expected")).join().is_err());
+        });
+    }
+    if text.contains(OWN_CATCH) {
+        reg.define_exact(OWN_CATCH, |_, _, _| {
+            let worker = std::thread::spawn(|| {
+                assert!(catch_unwind(|| panic!("caught at home")).is_err());
+            });
+            worker.join().expect("the thread went on");
+        });
+    }
+    // A thread that waits for work until the process ends, which is correct,
+    // beside one still in a job, which is not waited for.
+    if text.contains(SERVES) {
+        reg.define_exact(SERVES, |_, _, _| {
+            let (work, server) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || server.recv());
+            std::mem::forget(work);
+            std::thread::spawn(|| std::thread::sleep(Duration::from_secs(60)));
+            #[cfg(target_os = "linux")]
+            eprintln!(
+                "tasks alive: {}",
+                fs::read_dir("/proc/self/task").expect("the tasks").count()
+            );
+        });
+    }
+    // It says that it has started, and fails long after: time for a thread of
+    // the supervising process to end that process.
+    if text.contains(FAILS_LATE) {
+        reg.define_exact(FAILS_LATE, |_, _, _| {
+            fs::write("step-started", "").expect("write the mark");
+            std::thread::sleep(Duration::from_secs(2));
+            panic!("a step that fails late");
         });
     }
     if text.contains(EXITS) {
@@ -194,6 +237,23 @@ fn child(case: &str) -> ! {
     let features = || Features::new("features").feature("limits", steps);
     match case {
         "run" => features().run(),
+        // A hook of the project's own that only prints a mark.
+        "marks" => {
+            std::panic::set_hook(Box::new(|_| eprintln!("{HOOK_MARK}")));
+            features().run()
+        }
+        // A thread that `main` left in the supervising process ends it with 0.
+        "exit-beside" => {
+            if std::env::var_os("GCT_SUPERVISED_RUN").is_none() {
+                std::thread::spawn(|| {
+                    while !std::path::Path::new("step-started").exists() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    exit(0)
+                });
+            }
+            features().run()
+        }
         "mend-every" => mending("").every_need_met().run(),
         "mend-all" => mending("  @needs:net\n").run(),
         "manifest" => features().manifest(MANIFEST).run(),
@@ -358,6 +418,14 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
         std::os::unix::fs::symlink("user@host.1", dir.join("features/.#limits.feature"))
             .expect("make the lock link");
     }
+    // A file named with a label, which no definer is bound to.
+    if name == "labelled-file" {
+        fs::write(
+            dir.join("features/[skip] Limits.feature"),
+            "Feature: Another\n  Scenario: a\n    Then a sentence nobody defines\n",
+        )
+        .expect("write the labelled file");
+    }
     // A second file, which does not parse.
     if ["later", "early", "not-early"].contains(&name) {
         fs::write(
@@ -486,6 +554,76 @@ fn a_panic_on_a_thread_nobody_joined_is_not_seen() {
         manifest.contains(r#""title":"a crash nobody waited for","status":"passed""#),
         "{manifest}"
     );
+}
+
+/// README, "Known limits", Threads; D115, kept as a test: why no hook and no
+/// count of threads judges a thread. A panic hook sees the panic of two correct
+/// scenarios, so a runner that judged by one would turn both red.
+fn a_hook_sees_the_panics_of_two_correct_scenarios() {
+    for (name, step) in [("expects", EXPECTS), ("own-catch", OWN_CATCH)] {
+        let ran = run(name, "marks", &scenario("correct", step), &[]);
+        ran.ends(0);
+        ran.names_no_refusal();
+        assert!(ran.stderr.contains(HOOK_MARK), "{}", ran.all());
+        assert!(ran.stdout.contains("test result: ok. "), "{}", ran.stdout);
+    }
+}
+
+/// README, "Known limits", An early end: nothing watches the supervising
+/// process. Its own thread ends it with 0, and the copy, which goes on and
+/// reports a red, is not judged.
+fn a_thread_of_the_supervising_process_can_end_it_green() {
+    let ran = run("beside", "exit-beside", &scenario("late", FAILS_LATE), &[]);
+    ran.ends(0);
+    assert!(
+        ran.stdout.contains("test result: FAILED. "),
+        "{}",
+        ran.all()
+    );
+}
+
+/// README, "Known limits", Names: a FILE whose name begins with a label is not
+/// refused. The test of its check and a parked scenario are listed under one
+/// name (the repair is 0.14's).
+fn a_file_named_with_a_label_can_share_a_test_name() {
+    let title = "step definitions are complete and unambiguous";
+    let ran = run(
+        "labelled-file",
+        "run",
+        &format!("  @skip\n{}", scenario(title, NOTHING)),
+        &["--list"],
+    );
+    ran.ends(0);
+    ran.names_no_refusal();
+    let name = format!("[skip] Limits :: {title}: test");
+    assert_eq!(
+        ran.stdout.lines().filter(|l| l.ends_with(&name)).count(),
+        2,
+        "{}",
+        ran.all()
+    );
+}
+
+/// The same, for a thread that still runs: a server that waits for ever and an
+/// unfinished job are both only threads that are alive at the end.
+fn a_server_thread_beside_an_unfinished_job_is_green() {
+    let ran = run("serves", "marks", &scenario("serving", SERVES), &[]);
+    ran.ends(0);
+    ran.names_no_refusal();
+    assert!(!ran.stderr.contains(HOOK_MARK), "{}", ran.all());
+    assert!(ran.stdout.contains("test result: ok. "), "{}", ran.stdout);
+    // Linux alone lists a process's tasks: the step's own thread, the server
+    // and the job at least, and the count does not say which is which.
+    #[cfg(target_os = "linux")]
+    {
+        let tasks: usize = ran
+            .stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("tasks alive: "))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no count:\n{}", ran.all()));
+        assert!(tasks >= 3, "{tasks}");
+    }
 }
 
 /// README, "What the JavaScript runner has alone": a scenario that the test
@@ -891,6 +1029,22 @@ fn main() {
         (
             "a panic on a thread nobody joined is not seen",
             a_panic_on_a_thread_nobody_joined_is_not_seen,
+        ),
+        (
+            "a hook sees the panics of two correct scenarios",
+            a_hook_sees_the_panics_of_two_correct_scenarios,
+        ),
+        (
+            "a thread of the supervising process can end it green",
+            a_thread_of_the_supervising_process_can_end_it_green,
+        ),
+        (
+            "a file named with a label can share a test name",
+            a_file_named_with_a_label_can_share_a_test_name,
+        ),
+        (
+            "a server thread beside an unfinished job is green",
+            a_server_thread_beside_an_unfinished_job_is_green,
         ),
         (
             "a test file that leaves tests out is not judged",

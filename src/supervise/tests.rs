@@ -435,7 +435,16 @@ fn a_report_that_cannot_be_written_is_an_error() {
     let _ = fs::remove_file(&path);
     for told in [start.map(drop), copy.ended(1, true), copy.finished(0)] {
         let why = told.unwrap_err();
-        assert!(why.contains("cannot report to its supervisor"), "{why}");
+        assert!(why.starts_with("error[copy-report-failed]: "), "{why}");
+    }
+}
+
+/// The reason the system gives stands on the line, whatever its own lines.
+#[test]
+fn a_reason_of_two_lines_leaves_the_red_on_one_line() {
+    for line in [report_failed("one\ntwo"), end_unknown("one\r\ntwo")] {
+        assert!(line.contains("one\\ntwo. The run is red"), "{line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
     }
 }
 
@@ -560,7 +569,7 @@ fn a_check_whose_end_cannot_be_reported_fails() {
     let said = fs::read_to_string(&log).unwrap();
     let _ = fs::remove_dir_all(&dir);
     assert_eq!((conclusion.num_passed, conclusion.num_failed), (0, 1));
-    assert!(said.contains("cannot report to its supervisor"), "{said}");
+    assert!(said.contains("error[copy-report-failed]"), "{said}");
 }
 
 /// A check whose failure cannot be told is not told to have ended either: the

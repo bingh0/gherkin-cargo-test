@@ -418,16 +418,21 @@ impl Host {
     }
 
     /// Why a scenario with a tag that names an undeclared need did not run, or
-    /// None. The refusal itself is said once, by its own check trial.
-    pub(crate) fn undeclared_by(&self, tags: &[String]) -> Option<String> {
+    /// None: the text of its failing test, under the refusal's name and at the
+    /// scenario's place. The refusal itself is said once, by its own check
+    /// trial.
+    pub(crate) fn undeclared_by(&self, tags: &[String], file: &str, line: usize) -> Option<String> {
         let name = tags
             .iter()
             .filter_map(|t| need_of_tag(t))
             .find(|n| !self.declares(n))?;
-        Some(format!(
-            "this scenario was not run: its tag @needs:{name} names a need that the needs of \"{}\" do not declare",
+        // The words are the owner's accepted draft of 2026-12-29, open until
+        // the final: here and nowhere else.
+        let message = format!(
+            "this scenario was not run: its tag @needs:{name} names a need that the needs of \"{}\" do not declare. Declare it, or remove the tag.",
             self.dir
-        ))
+        );
+        Some(red_line(RefusalName::UndeclaredNeed, file, line, &message))
     }
 
     /// The needs a scenario's tags name and this host lacks, in the order of
@@ -452,6 +457,15 @@ fn used_names<'a>(files: &[FileTags<'a>]) -> HashSet<&'a str> {
         .collect()
 }
 
+/// The text of a failing test of a scenario that was not run, framed.
+fn red_line(name: RefusalName, file: &str, line: usize, message: &str) -> String {
+    let place = Place::Line {
+        file: file.to_string(),
+        line: u32::try_from(line).unwrap_or(u32::MAX),
+    };
+    crate::refusal::frame_text(name, &place, message)
+}
+
 // --- What a reader of the run sees (D41, D48, D49; A7) ------------------------------
 
 /// A scenario this host did not run.
@@ -461,6 +475,9 @@ pub(crate) struct Unmet {
     pub(crate) line: String,
     /// The names of the needs this host lacks.
     pub(crate) needs: Vec<String>,
+    /// The text of its failing test, where `--ignored` or `--include-ignored`
+    /// starts it all the same.
+    pub(crate) red: String,
 }
 
 impl Unmet {
@@ -477,13 +494,17 @@ impl Unmet {
                 format!("It needs {}: {}{stop}", n.name, n.explanation)
             })
             .collect();
+        let (quoted, sentences) = (crate::json_string(test_name), sentences.join(" "));
+        // The words of the red are the owner's accepted draft of 2026-12-29,
+        // open until the final: here and nowhere else. With several needs they
+        // stand as in the line of a green run, and the last sentence says "it".
+        let red = format!(
+            "{quoted} was not run: it needs what this host lacks, and --ignored and --include-ignored do not change that. {sentences} Run it on a host that has it, or leave the flag out."
+        );
         Unmet {
-            line: format!(
-                "{file}:{line}: unmet: {} was not run on this host. {}",
-                crate::json_string(test_name),
-                sentences.join(" ")
-            ),
+            line: format!("{file}:{line}: unmet: {quoted} was not run on this host. {sentences}"),
             needs: lacked.iter().map(|n| n.name.clone()).collect(),
+            red: red_line(RefusalName::UnmetScenario, file, line, &red),
         }
     }
 }

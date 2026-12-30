@@ -72,6 +72,27 @@ fn test_file(place: &str, block: &str) -> (String, bool) {
     panic!("{place}: a Rust block that is neither a whole test file nor a part this test knows how to wrap:\n{block}");
 }
 
+/// cargo in the folder `dir`, with nothing inherited that changes what it
+/// builds or what the built test target does.
+fn cargo(dir: &Path) -> Command {
+    let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy();
+        if k.starts_with("CARGO_")
+            || k.starts_with("RUSTC")
+            || k.starts_with("ABDD_")
+            || k.starts_with("NEXTEST")
+            || k.starts_with("GCT_")
+            || k.starts_with("CLICOLOR")
+            || ["RUSTFLAGS", "GITHUB_ACTIONS", "CLAUDECODE", "NO_COLOR"].contains(&k.as_ref())
+        {
+            cmd.env_remove(k.as_ref());
+        }
+    }
+    cmd.current_dir(dir);
+    cmd
+}
+
 #[test]
 fn every_rust_example_of_the_readme_and_of_the_release_notes_compiles() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -105,20 +126,12 @@ fn every_rust_example_of_the_readme_and_of_the_release_notes_compiles() {
             places.push(place);
         }
     }
-    // The README has seven Rust blocks and the notes one: fewer means that
-    // the reading of the files broke, not that examples were removed.
+    // Fewer than eight Rust blocks means that the reading of the two files
+    // broke, not that examples were removed.
     assert!(places.len() >= 8, "the Rust blocks found: {places:?}");
     fs::write(dir.join("Cargo.toml"), manifest).expect("write the manifest");
 
-    let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy();
-        if k.starts_with("CARGO_") || k == "RUSTFLAGS" || k.starts_with("RUSTC") {
-            cmd.env_remove(k.as_ref());
-        }
-    }
-    let out = cmd
-        .current_dir(&dir)
+    let out = cargo(&dir)
         .env("CARGO_TARGET_DIR", repo.join("target/readme-examples"))
         .args(["check", "--tests", "--offline", "--color", "never"])
         .output()
@@ -128,5 +141,126 @@ fn every_rust_example_of_the_readme_and_of_the_release_notes_compiles() {
         "an example does not compile. The blocks, in order: {places:?}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The two guards of the quick start, each against the mistake it is for, and
+/// the same file without it, where the green still stands (a declared limit:
+/// README, "Known limits"). The files are the README's own quick start, with
+/// one thing changed.
+#[test]
+fn the_guards_of_the_quick_start_turn_three_greens_that_the_runner_cannot_see() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = fs::read_to_string(repo.join("README.md")).expect("the README");
+    let quick = rust_blocks(&readme)
+        .into_iter()
+        .map(|(_, block)| block)
+        .find(|b| b.contains("fn counter_steps"))
+        .expect("the quick start");
+    let guard = quick.find("#[test]").expect("the #[test] guard");
+    let main = quick.find("// `-> !`").expect("the guard on main");
+    let changed = |from: &str, to: &str| {
+        assert_eq!(
+            quick.matches(from).count(),
+            1,
+            "{from:?} in the quick start"
+        );
+        quick.replace(from, to)
+    };
+    let without_test = format!("{}{}", &quick[..guard], &quick[main..]);
+    let plain = changed("fn main() -> ! {", "fn main() {");
+    let early = (
+        "fn main() -> ! {",
+        "fn main() -> ! {\n    if true {\n        return;\n    }",
+    );
+    // Name, `harness = false`, the file.
+    let targets = [
+        ("guarded", true, quick.clone()),
+        ("no_entry", false, quick.clone()),
+        ("no_entry_bare", false, without_test),
+        ("forgot", true, changed("\n        .run()", "\n        ;")),
+        (
+            "forgot_bare",
+            true,
+            plain.replace("\n        .run()", "\n        ;"),
+        ),
+        ("early", true, changed(early.0, early.1)),
+        (
+            "early_bare",
+            true,
+            plain.replace(
+                "fn main() {",
+                "fn main() {\n    if true {\n        return;\n    }",
+            ),
+        ),
+    ];
+
+    let dir = std::env::temp_dir().join(format!("gct-quick-guards-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for folder in ["src", "tests", "features"] {
+        fs::create_dir_all(dir.join(folder)).expect("make the project");
+    }
+    fs::write(dir.join("src/lib.rs"), "").expect("write the library");
+    fs::copy(repo.join("Cargo.lock"), dir.join("Cargo.lock")).expect("copy the lock file");
+    fs::write(
+        dir.join("features/counter.feature"),
+        "Feature: Counter\n  Scenario: increment once\n    Given a counter at 0\n    When I add 5\n    Then the counter is 5\n",
+    )
+    .expect("write the feature");
+    let mut manifest = format!(
+        "[package]\nname = \"quick-guards\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dev-dependencies]\ngherkin-cargo-test = {{ path = {:?} }}\n",
+        repo.display().to_string()
+    );
+    for (name, own_main, source) in &targets {
+        fs::write(dir.join(format!("tests/{name}.rs")), source).expect("write a target");
+        manifest.push_str(&format!("\n[[test]]\nname = \"{name}\"\n"));
+        if *own_main {
+            manifest.push_str("harness = false\n");
+        }
+    }
+    fs::write(dir.join("Cargo.toml"), manifest).expect("write the manifest");
+
+    let test = |name: &str| {
+        let out = cargo(&dir)
+            .env("CARGO_TARGET_DIR", repo.join("target/readme-examples"))
+            .args(["test", "--offline", "--color", "never", "--test", name])
+            .output()
+            .expect("run cargo");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (ok, stdout, stderr) = test("guarded");
+    // The scenario's own line: the runner's checks alone also say "passed".
+    assert!(
+        ok && stdout
+            .lines()
+            .any(|l| l.starts_with("test Counter :: increment once ") && l.ends_with("... ok")),
+        "{stdout}{stderr}"
+    );
+    // No `harness = false`: the `#[test]` fails; without it, nothing runs.
+    let (ok, stdout, stderr) = test("no_entry");
+    assert!(
+        !ok && stdout
+            .contains("add `harness = false` to this target in Cargo.toml: its main never ran"),
+        "{stdout}{stderr}"
+    );
+    let (ok, stdout, stderr) = test("no_entry_bare");
+    assert!(ok && stdout.contains("running 0 tests"), "{stdout}{stderr}");
+    // `-> !`: neither mistake compiles; without it, each is green and silent.
+    for (guarded, bare, error) in [
+        ("forgot", "forgot_bare", "error[E0308]"),
+        ("early", "early_bare", "error[E0069]"),
+    ] {
+        let (ok, stdout, stderr) = test(guarded);
+        assert!(!ok && stderr.contains(error), "{guarded}: {stdout}{stderr}");
+        let (ok, stdout, stderr) = test(bare);
+        assert!(
+            ok && !stdout.contains("test result"),
+            "{bare}: {stdout}{stderr}"
+        );
+    }
     let _ = fs::remove_dir_all(&dir);
 }

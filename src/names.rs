@@ -61,10 +61,11 @@ fn place_text(file: &str, line: usize) -> String {
 /// code-point order of their path (a Rust string compares by bytes, which is
 /// code-point order for UTF-8), so the first of a pair is the same on every
 /// system; the refusal's place is the first, the other is named in its words.
+/// A name made equal by a label (below) is judged after the equal names.
 /// With three files of one name, the first two are named. A feature-name
 /// collision outranks a test-name one. A title used twice in ONE file is the
 /// older `duplicate-title` rule, not this one. Linear in the input: two hash
-/// maps, one pass each.
+/// maps, one pass each, and one for the labels.
 pub(crate) fn collision(mut facts: Vec<NameFacts>) -> Option<Collision> {
     facts.sort_by(|a, b| a.file.cmp(&b.file));
     let mut by_feature: HashMap<&str, &NameFacts> = HashMap::new();
@@ -108,6 +109,47 @@ pub(crate) fn collision(mut facts: Vec<NameFacts>) -> Option<Collision> {
                     });
                 }
             }
+        }
+    }
+    label_collision(&facts, &by_test)
+}
+
+/// The labels the runner puts before a test's name (`[skip] Pay :: refund`).
+const LABELS: [&str; 4] = ["unbound", "unmet", "skip", "todo"];
+
+/// A scenario whose name begins with a label and goes on as another
+/// scenario's name can share its test name, and cargo-nextest then runs one of
+/// the two in place of both (the owner, 2026-12-29; D145). Read from the names
+/// alone, whatever label the other one carries on this host, so that every
+/// host answers alike. The words are those of two equal names.
+fn label_collision<'a>(
+    facts: &'a [NameFacts],
+    by_test: &HashMap<&str, (&'a NameFacts, &'a TestFacts)>,
+) -> Option<Collision> {
+    for f in facts {
+        for t in &f.tests {
+            let rest = t.name.strip_prefix('[').and_then(|after| {
+                LABELS
+                    .iter()
+                    .find_map(|label| after.strip_prefix(label)?.strip_prefix("] "))
+            });
+            let Some(&(g, u)) = rest.and_then(|rest| by_test.get(rest)) else {
+                continue;
+            };
+            let (mut first, mut other) = ((f, t), (g, u));
+            if (&g.file, u.line) < (&f.file, t.line) {
+                std::mem::swap(&mut first, &mut other);
+            }
+            return Some(Collision {
+                name: RefusalName::DuplicateTestName,
+                place: line_place(&first.0.file, first.1.line),
+                message: duplicate_test_name_message(
+                    &first.1.title,
+                    &t.name,
+                    &place_text(&other.0.file, other.1.line),
+                    &other.1.title,
+                ),
+            });
         }
     }
     None

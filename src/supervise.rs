@@ -394,7 +394,11 @@ impl Copy {
     /// told what happened is never green.
     fn tell(&self, report: &[u8]) -> Result<(), String> {
         (&self.file).write_all(report).map_err(|e| {
-            format!("the runner cannot report to its supervisor, so this run cannot be judged: {e}")
+            refusal::frame_text(
+                RefusalName::CopyReportFailed,
+                &Place::Unplaced,
+                &report_failed(&e.to_string()),
+            )
         })
     }
 
@@ -447,13 +451,32 @@ impl Copy {
     pub(crate) fn write_pending(&self, manifest: &Path, text: &str) -> Result<(), Fault> {
         let real = placing::real_place(manifest)?;
         placing::write_pending(&real, text, &self.run_id)?;
-        self.tell(&manifest_report(&real, text)).map_err(Fault::Io)
+        (&self.file)
+            .write_all(&manifest_report(&real, text))
+            .map_err(|e| Fault::Report(e.to_string()))
     }
 
     /// The last report: the code this process is about to end with.
     pub(crate) fn finished(&self, code: i32) -> Result<(), String> {
         self.tell(format!("finished {code}\n").as_bytes())
     }
+}
+
+/// The words of `copy-report-failed` (the owner's accepted draft of
+/// 2026-12-29, open until the final): here and nowhere else.
+fn report_failed(reason: &str) -> String {
+    format!(
+        "the supervised copy cannot write its report to the run's file in the system's temporary folder: {}. The run is red: what is not reported cannot be judged. Make sure that this process can write there (a full disk or a limit on file size prevents it), and run again.",
+        one_line(reason)
+    )
+}
+
+/// The words of `copy-end-unknown`, from the same ruling.
+fn end_unknown(reason: &str) -> String {
+    format!(
+        "the supervised copy ran, but the system does not say how it ended: {}. The run is red and places no manifest. On Unix, do not start the test binary with the signal SIGCHLD ignored, and let no code in main wait for a process it did not start.",
+        one_line(reason)
+    )
 }
 
 /// A refusal was put on record in this process. The supervisor must know it
@@ -556,6 +579,13 @@ fn fault_line(cwd: &Path, manifest: &str, fault: &Fault) -> (RefusalName, Place,
                 RefusalName::ForeignPendingFile,
                 Place::File(crate::place_path_from(cwd, path)),
                 FOREIGN_PENDING.to_string(),
+            )
+        }
+        Fault::Report(reason) => {
+            return (
+                RefusalName::CopyReportFailed,
+                Place::Unplaced,
+                report_failed(reason),
             )
         }
         Fault::Io(reason) => (
@@ -1109,14 +1139,13 @@ pub(crate) fn supervise(what: &[String; 3]) -> ! {
     // Gone already when the copy took it.
     let _ = fs::remove_file(&path);
     let status = status.unwrap_or_else(|e| start_failed(&e.to_string()));
-    // It started, so "no scenario ran" would be untrue. No approved name has
-    // words for this (decided in the fix round of unit EF, for the owner).
+    // It started, so "no scenario ran" would be untrue.
     let status = status.unwrap_or_else(|e| {
-        eprintln!(
-            "{}the supervised copy ran, but the system does not say how it ended: {e}. The run is \
-             red and places no manifest. Start the test binary without ignoring SIGCHLD.",
-            refusal::PREFIX
-        );
+        say_last(&refusal::frame_text(
+            RefusalName::CopyEndUnknown,
+            &Place::Unplaced,
+            &end_unknown(&e.to_string()),
+        ));
         exit(RED)
     });
 

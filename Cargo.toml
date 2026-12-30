@@ -63,7 +63,8 @@ harness = false
 
 # Executed proof of the refusal frame of 0.13.0: a refusal raised at a
 # definition is on record whatever the code around it does, stops the target
-# before any scenario, prints once, names its place, and places no manifest.
+# before any scenario, is said by the runner as its last line, names its place,
+# and places no manifest.
 # Every case is a child process.
 [[test]]
 name = "refusal-frame"

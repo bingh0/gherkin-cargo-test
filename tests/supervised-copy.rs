@@ -963,8 +963,28 @@ fn a_wait_that_fails() {
     let ran = Ran::of(cmd.output().expect("run env"));
     assert_eq!(ran.code, Some(101), "{}", ran.stderr);
     assert!(ran.stdout.contains("test result: ok."), "{}", ran.stdout);
-    ran.is(101, &["the supervised copy ran, but the system does not say how it ended: No child processes (os error 10). The run is red and places no manifest. Start the test binary without ignoring SIGCHLD."]);
+    ran.is(101, &["error[copy-end-unknown]: the supervised copy ran, but the system does not say how it ended: No child processes (os error 10). The run is red and places no manifest. On Unix, do not start the test binary with the signal SIGCHLD ignored, and let no code in main wait for a process it did not start."]);
     assert_eq!(p.read(MANIFEST), OLDER);
+    assert!(p.dir.join(format!("{MANIFEST}.pending")).exists());
+}
+
+/// Standard error cannot be written where the line of an end that is not known
+/// is to be said: it does not unwind out of `run()`, so a `main` that catches
+/// what leaves it cannot turn the run green.
+#[cfg(target_os = "linux")]
+fn an_end_unknown_that_cannot_be_said_leaves_the_run_red() {
+    let p = Project::new(&THREE);
+    let mut cmd = p.command_of(std::path::Path::new("env"), "swallow", &[]);
+    cmd.arg("--ignore-signal=CHLD")
+        .arg(std::env::current_exe().unwrap());
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    cmd.stderr(full);
+    let ran = Ran::of(cmd.output().expect("run env"));
+    assert!(ran.stdout.contains("test result: ok."), "{}", ran.stdout);
+    assert_eq!(ran.code, Some(101), "{}", ran.stdout);
 }
 
 /// A run's file a killed supervisor left misleads no later run.
@@ -1138,6 +1158,10 @@ fn a_placing_fault_of_several_lines() {
     assert_eq!(ran.stderr, line, "the whole of standard error");
 }
 
+/// `copy-report-failed` as the copy says it under a limit on a file's size.
+#[cfg(target_os = "linux")]
+const NO_REPORT: &str = "error[copy-report-failed]: the supervised copy cannot write its report to the run's file in the system's temporary folder: File too large (os error 27). The run is red: what is not reported cannot be judged. Make sure that this process can write there (a full disk or a limit on file size prevents it), and run again.";
+
 /// The copy's last report cannot be written (the system's limit on a file's
 /// size stands for a full disk): every trial passed, and the run is red.
 #[cfg(target_os = "linux")]
@@ -1173,11 +1197,66 @@ fn a_last_report_that_cannot_be_written() {
     );
     ran.is(
         101,
+        &[NO_REPORT, &stopped("ended with code 101", " with code 101")],
+    );
+}
+
+/// The same fault in the two other places it is seen: a scenario's report
+/// makes its test fail with the text, and no prefix; the report that carries
+/// the manifest is said under the same name, not as a fault of its placing.
+#[cfg(target_os = "linux")]
+fn a_scenario_or_manifest_report_that_cannot_be_written() {
+    let p = Project::new(&THREE);
+    let run = |mode: &str, limit: usize| {
+        let mut cmd = p.command_of(std::path::Path::new("env"), mode, &[]);
+        cmd.args(["--ignore-signal=XFSZ", "prlimit"])
+            .arg(format!("--fsize={limit}"))
+            .arg(std::env::current_exe().unwrap())
+            .args(IN_ORDER);
+        let _ = fs::remove_file(p.dir.join("starts.log"));
+        Ran::of(cmd.output().expect("run env"))
+    };
+    let smallest_green = |mode: &str| {
+        let (mut red, mut green) = (0, 8192);
+        run(mode, green).is(0, &[]);
+        while green - red > 1 {
+            let limit = (red + green) / 2;
+            match run(mode, limit).code {
+                Some(0) => green = limit,
+                _ => red = limit,
+            }
+        }
+        green
+    };
+    // The first limit, going down, under which a test's own report fails.
+    let in_a_test = (0..smallest_green("plain"))
+        .rev()
+        .map(|limit| run("plain", limit))
+        .find(|ran| ran.stdout.contains("FAILED"))
+        .expect("a limit that fails a test");
+    assert_eq!(in_a_test.code, Some(101), "{}", in_a_test.stderr);
+    assert!(
+        in_a_test.stdout.lines().any(|l| l == NO_REPORT),
+        "{}",
+        in_a_test.stdout
+    );
+    // Room for every report but the last byte of the manifest's: the last
+    // report, `finished 0` and its line feed, is 11 bytes.
+    p.write(MANIFEST, OLDER);
+    let limit = smallest_green("manifest") - 12;
+    p.write(MANIFEST, OLDER);
+    let ran = run("manifest", limit);
+    assert!(ran.stdout.contains("test result: ok."), "{}", ran.stdout);
+    ran.is(
+        101,
         &[
-            "the runner cannot report to its supervisor, so this run cannot be judged: File too large (os error 27)",
+            NO_REPORT,
+            NO_REPORT,
             &stopped("ended with code 101", " with code 101"),
         ],
     );
+    assert_eq!(p.read(MANIFEST), OLDER);
+    assert!(p.dir.join(format!("{MANIFEST}.pending")).exists());
 }
 
 /// The copy cannot write the manifest whole (the same limit on a file's size):
@@ -2926,7 +3005,7 @@ fn a_second_run_that_cannot_be_reported() {
         Ran::of(cmd.output().expect("run env"))
     };
     // The smallest limit under which the copy's report of the call fits.
-    let cannot = "cannot report to its supervisor";
+    let cannot = "error[copy-report-failed]";
     let (mut cut, mut whole) = (0, 4096);
     refused_once(&run(whole), &line);
     while whole - cut > 1 {
@@ -2940,9 +3019,7 @@ fn a_second_run_that_cannot_be_reported() {
     }
     // One byte less: that report alone is cut short.
     let ran = run(cut);
-    let why = format!(
-        "{PREFIX}the runner cannot report to its supervisor, so this run cannot be judged: File too large (os error 27)"
-    );
+    let why = format!("{PREFIX}{NO_REPORT}");
     assert_eq!(ran.code, Some(101), "{}{}", ran.stdout, ran.stderr);
     let lines: Vec<&str> = ran.stderr.lines().collect();
     assert!(
@@ -3366,6 +3443,10 @@ fn main() {
             "a second run that cannot be reported",
             a_second_run_that_cannot_be_reported,
         ),
+        (
+            "an end unknown that cannot be said",
+            an_end_unknown_that_cannot_be_said_leaves_the_run_red,
+        ),
         ("a variable given twice", a_variable_given_twice),
         (
             "a working folder that cannot be read",
@@ -3382,6 +3463,10 @@ fn main() {
         (
             "a last report that cannot be written",
             a_last_report_that_cannot_be_written,
+        ),
+        (
+            "a scenario's or the manifest's report that cannot be written",
+            a_scenario_or_manifest_report_that_cannot_be_written,
         ),
         (
             "a manifest that cannot be written whole",

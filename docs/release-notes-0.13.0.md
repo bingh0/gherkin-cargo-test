@@ -216,12 +216,29 @@ What turns red, and the fix:
   UTF-8**: the line is now a finding on standard output, with the name
   `not-utf8`, and counts as one error.
 - Add `*.ndjson.pending` and `*.ndjson.pending.*` to `.gitignore`. A run that
-  was killed, whose manifest could not be placed, or that a second call of
-  `run()` ended after the manifest was written, leaves `<manifest>.pending`
+  was killed, whose manifest could not be placed, whose copy's end the system
+  did not report (`copy-end-unknown`), whose report of the manifest could not
+  be written (`copy-report-failed`), or that a second call of `run()` ended
+  after the manifest was written, leaves `<manifest>.pending`
   beside the manifest; a run killed, or ended that way, while it writes can
   leave `<manifest>.pending.<id>`. The next run that places the manifest
   clears both, the second once it is more than 60 seconds old; on Windows it
   also stays while another program has it open.
+
+Add two guards to each test file, against greens that the runner cannot see
+(the quick start of the README has both). Write `fn main() -> !`: a `main` that
+returns early, or that forgets `.run()`, then does not compile. A `main` that
+ends the process itself (`std::process::exit(0)`) still compiles, also after it
+built a `Features` that it never ran. Put beside it
+this test, which fails when the target lacks `harness = false`, where cargo
+otherwise prints `running 0 tests` and is green:
+
+```rust
+#[test]
+fn harness_false_is_missing() {
+    panic!("add `harness = false` to this target in Cargo.toml: its main never ran");
+}
+```
 
 Refusals that existed in 0.12.0 keep their words and have no name. In 0.13.0
 only the refusals it adds carry one.
@@ -250,6 +267,9 @@ fills in. The message says what to do, in its last sentences.
 | `early-exit` | the process ended early, with code 0, `<while the scenario "<test name>" was running / while these scenarios were running: "<test name>"; "<test name>" / after the scenario "<test name>" had failed / after the runner's own check "<check name>" had failed / before every scenario had run / before every check of the runner had run>`. The run is red. `<Remove the exit call, or let the step fail. (the two forms with a scenario running) / Remove the exit call. (every other form)>` |
 | `copy-stopped` | the supervised copy `<was stopped by signal <number> / ended with code <code>>` before it finished. The run is red`< with code <code>>`. Code of the test program may have ended the process (main, a definer, the check of a need, or a step), or something outside stopped it, such as a job's time limit. Find which: the output above may show it. |
 | `copy-start-failed` | the supervised copy of `<test binary>` could not start the run: `<why>`. This run ran no scenario; the runner never runs without supervision. Fix the cause named and run again. |
+| `copy-end-unknown` | the supervised copy ran, but the system does not say how it ended: `<the system's reason>`. The run is red and places no manifest. On Unix, do not start the test binary with the signal SIGCHLD ignored, and let no code in main wait for a process it did not start. |
+| `copy-report-failed` | the supervised copy cannot write its report to the run's file in the system's temporary folder: `<the system's reason>`. The run is red: what is not reported cannot be judged. Make sure that this process can write there (a full disk or a limit on file size prevents it), and run again. |
+| `unmet-scenario` | "`<test name>`" was not run: it needs what this host lacks, and --ignored and --include-ignored do not change that. It needs `<need>`: `<explanation>` Run it on a host that has it, or leave the flag out. |
 | `unplaced-manifest` | the run ended before its manifest `<path>` was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario. |
 | `manifest-placing-failed` | the manifest could not be placed when the process ended: `<reason>`. The run is red. Make the manifest's path one this process can write, a file in a folder that exists, and run again. |
 | `foreign-pending-file` | this file has the name of the manifest's pending file and does not carry the runner's mark, so the runner does not touch it and writes no manifest. Move or remove it. |
@@ -261,11 +281,17 @@ placed, and its pending file could not be removed: `<reason>`. The run is red.
 Remove that file, make sure this process can remove files in its folder, and
 run again."
 
+`undeclared-need` has a second message too, as the failing test of a scenario
+whose tag names the need, so one run can show that name more than once: "this
+scenario was not run: its tag @needs:`<name>` names a need that the needs of
+"`<dir>`" do not declare. Declare it, or remove the tag."
+
 ### A wrapper skip becomes a declared host need
 
-This heading is in the JavaScript runner's notes. It has no Rust form: a Rust
-test file has no wrapper around the test function that could skip a scenario,
-so there is nothing to turn into a need. A project that kept such scenarios
+This heading is in the JavaScript runner's notes. Its Rust form is a `main`
+that returns before `run()` on some hosts: the runner does not see it, so tag
+the scenarios, declare the need and always call `run()`. A project that kept
+such scenarios
 out of a host's run in another way (a name filter in a script, a `@skip` tag
 on some hosts) can now tag them `@needs:<name>` and declare the need:
 
@@ -362,6 +388,14 @@ names that are printed.
 - `GCT_SUPERVISED_RUN`: the name of the variable that tells a copy it is
   supervised. Chosen in the build.
 - `second-run`: a name of this runner only, admitted on 2026-12-29.
+- `copy-end-unknown` and `copy-report-failed`: names and words for two red
+  lines that had none, accepted by the owner on 2026-12-29 for the release
+  candidate and open until the final release.
+- `unmet-scenario`: a name of this runner only, and its words, from the same
+  ruling. `undeclared-need` also names the failing test of a scenario whose tag
+  names the need: "this scenario was not run: its tag @needs:`<name>` names a
+  need that the needs of "`<dir>`" do not declare. Declare it, or remove the
+  tag."
 - `copy-stopped`: the signal is printed as its number. A copy ending with code
   0 before it finished is `early-exit`, except where it had not yet counted its
   tests, where no scenario was to run and no check of the runner's own was left
@@ -401,9 +435,7 @@ names that are printed.
   withholds the manifest; `refused: <name>`, the name of the failing test that
   carries a refusal of a folder; the label `[unmet]` in test names;
   `<file>:<line>: unmet: "<test name>" was not run on this host. It needs
-  <need>: <explanation>`; "this scenario was not run: its tag @needs:`<name>`
-  names a need that the needs of "`<dir>`" do not declare"; "the supervised
-  copy ran, but the system does not say how it ended"; the prefix
+  <need>: <explanation>`; the prefix
   `gherkin-cargo-test: ` before a refusal that no failing test showed;
   `<file>:<line>: the word <word> on this tag line is not a tag — a line that
   begins with @ holds only tags, each with its own @; begin a line of prose

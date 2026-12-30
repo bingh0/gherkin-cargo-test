@@ -131,6 +131,10 @@ fn transient_path(real: &Path, run_id: &str) -> PathBuf {
 pub(crate) enum Fault {
     /// The file under the pending name is not the runner's.
     Foreign(PathBuf),
+    /// The copy wrote the pending file and cannot report it to its supervisor:
+    /// what the system said (`copy-report-failed`, not a fault of the
+    /// manifest's place).
+    Report(String),
     /// What the file system said, naming the file.
     Io(String),
     /// The manifest IS in its place; the run's own pending file could not be
