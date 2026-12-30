@@ -66,8 +66,17 @@ fn the_verdict_of_every_way_a_copy_can_end() {
         ("clean, a check due had not run", checked.clone(), code(0), 101, before_checks.clone(), false),
         ("clean, no check due had run", format!("{two}checks 1\n"), code(0), 101, before_checks.clone(), false),
         ("no scenario to run, a check due had not run", "plan 0\nchecks 1\n".into(), code(0), 101, before_checks.clone(), false),
-        ("no scenario to run, its one check ended", "plan 0\nchecks 1\ncheck-ended\n".into(), code(0), 0, String::new(), false),
-        ("nothing to run at all", "plan 0\nchecks 0\n".into(), code(0), 0, String::new(), false),
+        // No scenario was to run and the copy did not say it had finished:
+        // red (the owner, 2026-12-29).
+        ("no scenario to run, its one check ended", "plan 0\nchecks 1\ncheck-ended\n".into(), code(0), 101, stopped_0.clone(), false),
+        ("nothing to run at all", "plan 0\nchecks 0\n".into(), code(0), 101, stopped_0.clone(), false),
+        ("nothing to run at all, two runs of it", "plan 0\nplan 0\n".into(), code(0), 101, stopped_0.clone(), false),
+        ("nothing to run at all, manifest withheld", "plan 0\nwithheld features/m.ndjson\n".into(), code(0), 101, UNPLACED.into(), false),
+        // A folder whose every scenario is parked, in a full run: its manifest
+        // is owed, and placed or missed as any other.
+        ("nothing to run at all, manifest owed", "plan 0 features/m.ndjson\n".into(), code(0), 101, UNPLACED.into(), false),
+        ("nothing to run at all, manifest written", format!("plan 0 features/m.ndjson\n{written}finished 0\n"), code(0), 0, String::new(), true),
+        ("nothing to run at all, and it said so", "plan 0\nchecks 0\nfinished 0\n".into(), code(0), 0, String::new(), false),
         // D134 first: where a manifest was asked for, that line alone.
         ("a check due had not run, manifest owed", checked.replace("plan 2", "plan 2 features/m.ndjson"), code(0), 101, UNPLACED.into(), false),
         ("a check due had not run, manifest withheld", format!("{checked}withheld features/m.ndjson\n"), code(0), 101, UNPLACED.into(), false),
@@ -557,4 +566,14 @@ fn the_runs_file_ends_its_first_line_with_the_folders_digest() {
     fs::remove_file(&path).unwrap();
     let word = folder_digest(&working_folder().unwrap());
     assert!(text.ends_with(&format!(" {word}\n")), "{text}");
+}
+
+/// One line, also where the manifest's place holds a line feed.
+#[test]
+fn the_notice_of_a_withheld_manifest_is_one_line() {
+    assert_eq!(
+        withheld_line("features/m\nx.ndjson"),
+        "gherkin-cargo-test: the manifest features/m\\nx.ndjson was withheld: the run is red and \
+         no row of it reads failed. A manifest already in that place is not this run's."
+    );
 }

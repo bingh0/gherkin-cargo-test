@@ -196,14 +196,9 @@ fn an_unmet_scenario_under_each_selection() {
     ] {
         let ran = s.run(args);
         assert_eq!((ran.code, ran.said()), (Some(code), said.to_vec()), "{what}");
-        // Every scenario this host can run ran, so the account is whole, as it
-        // is when a selection leaves out a parked scenario only.
-        let placed = match what {
-            "check" | "list" => OLDER.to_string(),
-            _ => account(&[(CONFINED, "unmet"), (SAVED, "passed")]),
-        };
-        assert_eq!(s.manifest_text(), placed, "{what}");
-        s.project.write(project::MANIFEST, OLDER);
+        // None is a full run, so none places a manifest, also where every
+        // scenario this host can run ran.
+        assert_eq!(s.manifest_text(), OLDER, "{what}");
     }
     let listed = s.run(&["--list"]).stdout;
     assert!(
@@ -212,9 +207,16 @@ fn an_unmet_scenario_under_each_selection() {
     );
     assert_eq!(s.asked(), ["sandbox"], "a listing shows the label");
     // The body never runs the steps: it fails with the same words.
-    for args in [["--ignored"], ["--include-ignored"]] {
+    // The full run of the two is red with no `failed` row, and says that its
+    // manifest is withheld.
+    let withheld = "the manifest features/run-manifest.ndjson was withheld: the run is red and no row of it reads failed. A manifest already in that place is not this run's.";
+    for (args, said) in [
+        (["--ignored"], &[][..]),
+        (["--include-ignored"], &[withheld]),
+    ] {
         let ran = s.run(&args);
-        ran.is(101, &[]);
+        ran.is(101, said);
+        assert_eq!(s.manifest_text(), OLDER, "{args:?}");
         assert_eq!(times(&ran, UNMET), 1, "{}{}", ran.stdout, ran.stderr);
         assert!(!s.ran().contains(&"^the write is refused$".into()));
     }
@@ -1185,6 +1187,47 @@ fn build_trials_gives_the_trials_of_a_full_run() {
     }
 }
 
+// --- What a tag line holds (A-22, ruled 2026-12-29) -------------------------------
+
+/// Two scenarios under one tag line, and a second file that is as it should be.
+fn tag_line(line: &str) -> Suite {
+    Suite::new()
+        .manifest()
+        .feature(
+            "sandbox",
+            "Sandboxed runs",
+            "",
+            &[("first", line, "it runs"), ("second", "", "it runs")],
+        )
+        .feature("tally", "Tally", "", &[("adds up", "", "it adds up")])
+}
+
+fn a_scenario_behind_a_comment_on_a_tag_line_runs() {
+    let s = tag_line("@smoke # @skip was here once");
+    let ran = s.run(&[]);
+    ran.is(0, &[]);
+    assert_eq!(outcome(&ran, "Sandboxed runs :: first"), ["ok"]);
+    assert_eq!(s.ran(), ["^it adds up$", "^it runs$", "^it runs$"]);
+    let mut rows = account(&[("first", "passed"), ("second", "passed")]);
+    rows.push_str("{\"file\":\"tally.feature\",\"title\":\"adds up\",\"status\":\"passed\"}\n");
+    assert_eq!(s.manifest_text(), rows);
+}
+
+fn a_line_of_prose_that_begins_like_a_tag_refuses_the_file() {
+    let s = tag_line("@skip this one fails on Mondays");
+    let ran = s.run(&[]);
+    // A plain parse error names the file as the folder listing gives it, with
+    // the separator of the system.
+    let file = std::path::Path::new("features").join("sandbox.feature");
+    let refusal = format!("{}:3: the word this on this tag line is not a tag — a line that begins with @ holds only tags, each with its own @; begin a line of prose with another word", file.display());
+    let all = format!("{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.code, Some(101), "{all}");
+    assert_eq!(times(&ran, &refusal), 1, "{all}");
+    assert_eq!(times(&ran, "[skip]"), 0, "{all}");
+    assert_eq!(s.ran(), ["^it adds up$"], "{all}");
+    assert_eq!(s.manifest_text(), OLDER, "{all}");
+}
+
 fn main() {
     suite::child_mode();
     evidence::on_panic();
@@ -1231,6 +1274,8 @@ fn main() {
         a_nextest_process_whose_label_changed_since_the_listing_is_red,
         one_undeclared_need_is_said_for_a_folder,
         all_unmet_is_not_claimed_beside_a_file_that_gave_no_scenarios,
+        a_scenario_behind_a_comment_on_a_tag_line_runs,
+        a_line_of_prose_that_begins_like_a_tag_refuses_the_file,
     ];
     #[cfg(unix)]
     let cases = {

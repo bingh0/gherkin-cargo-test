@@ -149,6 +149,12 @@ fn child_mode() {
                 reg.define_exact("a bound step that still fails", |_, _, _| {});
             })
             .wip_scenarios("mixed", ["pending thing"]),
+        "parked" => Features::new(out.join("features-parked")).feature(
+            "inside",
+            |reg: &mut StepRegistry<World>| {
+                reg.define_exact("a bound step", |_, _, _| {});
+            },
+        ),
         "empty" => Features::new(out.join("empty")),
         "parse-error" => Features::new("tests/fixtures/parse-error"),
         other => panic!("no case {other}"),
@@ -290,21 +296,50 @@ fn main() {
         ),
     );
 
-    // --include-ignored executes the parked @skip body and the unbound
-    // placeholder (which FAILS by design) — the manifest bytes must not
-    // move: statuses come from registration, never from run mode.
-    let m2 = out("mixed-include-ignored.ndjson");
-    let c = run("mixed", &m2, &["--include-ignored"], &[]);
-    let got = fs::read_to_string(&m2).unwrap_or_else(|e| format!("<unreadable: {e}>"));
-    check(
-        &mut failures,
-        "--include-ignored writes identical bytes",
-        got == mixed_expected && c.num_failed > 0,
-        format!(
-            "failed={} (unbound placeholder must fail when executed) got:\n{got}",
-            c.num_failed
-        ),
+    // --include-ignored executes the parked @skip body — the manifest bytes
+    // must not move: statuses come from registration, never from run mode. (A
+    // parked scenario that FAILS there makes a red run with no `failed` row,
+    // which places nothing: tests/supervised-copy.rs.)
+    let parked_dir = Path::new("target")
+        .join("manifest-proof")
+        .join("features-parked");
+    fs::create_dir_all(&parked_dir).expect("create the features' folder");
+    fs::write(
+        parked_dir.join("inside.feature"),
+        "Feature: inside\n  Scenario: runs\n    Given a bound step\n  @skip\n  Scenario: parked\n    \
+         Given a bound step\n",
+    )
+    .expect("write inside.feature");
+    let parked_row = |title: &str, status: &str| {
+        format!("{{\"file\":\"features-parked/inside.feature\",\"title\":\"{title}\",\"status\":\"{status}\"}}\n")
+    };
+    let expected = format!(
+        "{{\"run-manifest\":1}}\n{}{}",
+        parked_row("parked", "skipped"),
+        parked_row("runs", "passed")
     );
+    for (name, args, ran) in [
+        ("parked.ndjson", &[][..], 1),
+        (
+            "parked-include-ignored.ndjson",
+            &["--include-ignored"][..],
+            2,
+        ),
+    ] {
+        let m = out(name);
+        let c = run("parked", &m, args, &[]);
+        let got = fs::read_to_string(&m).unwrap_or_else(|e| format!("<unreadable: {e}>"));
+        check(
+            &mut failures,
+            "--include-ignored writes identical bytes",
+            // The check of the definitions passes beside the scenarios run.
+            c.code == Some(0) && c.num_passed == ran + 2 && got == expected,
+            format!(
+                "{args:?}: code={:?} passed={} got:\n{got}\nexpected:\n{expected}",
+                c.code, c.num_passed
+            ),
+        );
+    }
 
     // The defect that drove 0.8.1: an ABSOLUTE feature-dir argument (the
     // robust idiom in a real adopter's suite) must write the exact same

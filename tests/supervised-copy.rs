@@ -255,8 +255,7 @@ fn an_exit_with_0_before_the_runners_checks_ran() {
     // And its one process for a check: that check is due in it, and no
     // scenario is. The harness is held before it runs a trial. Held there
     // too, a run of benchmarks, which leaves every test out, and a list, which
-    // runs none: nothing was due, and the exit leaves the run green. (That the
-    // list is then cut short is a declared limit: README, "An early end".)
+    // runs none: no scenario was to run, so the exit is red.
     #[cfg(target_os = "linux")]
     {
         let name = "ledger :: step definitions are complete and unambiguous";
@@ -265,16 +264,21 @@ fn an_exit_with_0_before_the_runners_checks_ran() {
         blocked_at_once(&p, nextest).is(101, &[&check]);
         for args in [&["--bench"], &["--list"]] {
             let ran = blocked_at_once(&p, p.command("plain", args));
-            assert_eq!((ran.code, ran.said()), (Some(0), vec![]), "{args:?}");
+            assert_eq!(
+                (ran.code, ran.said()),
+                (Some(101), vec![stopped("ended with code 0", "").as_str()]),
+                "{args:?}"
+            );
         }
-        // Where no scenario can run, a whole list places the manifest (a
-        // declared limit: README, "The manifest"): one cut short owes it.
+        // A list is no full run: cut short it owes no manifest, and no
+        // scenario was to run.
         let parked = Project::new(&[]);
         parked.write(
             "features/counter.feature",
             &p.read("features/ledger.feature"),
         );
-        blocked_at_once(&parked, parked.command("manifest", &["--list"])).is(101, &[UNPLACED]);
+        blocked_at_once(&parked, parked.command("manifest", &["--list"]))
+            .is(101, &[&stopped("ended with code 0", "")]);
     }
     // `--ignored` runs the parked scenarios alone: the check that follows the
     // one that stalls is not due, nor is the scenario of the second file.
@@ -293,13 +297,13 @@ fn an_exit_with_0_before_the_runners_checks_ran() {
     p.write(MANIFEST, OLDER);
     until_the_exit_came_after(&p, "saved", || p.command("manifest", &IN_ORDER))
         .is(101, &[UNPLACED]);
-    // A selection that leaves out a scenario that can run owes no manifest
-    // (D134, its last clause): the exit is judged as if none was asked for.
-    // One that leaves out only the parked scenario and its check owes it.
+    // A run that is not full owes no manifest (D134), also one that leaves
+    // out only the parked scenario and its check: the exit is judged as if
+    // none was asked for.
     for (skipped, code, said) in [
         (&["--skip", "shown"][..], 101, check.as_str()),
         (&["--skip", "shown", "--skip", "ledger"], 0, ""),
-        (&["--skip", "ledger"], 101, UNPLACED),
+        (&["--skip", "ledger"], 0, ""),
     ] {
         let args: Vec<&str> = IN_ORDER.iter().chain(skipped).copied().collect();
         let ran = until_the_exit_came_after(&p, "saved", || p.command("manifest", &args));
@@ -793,14 +797,14 @@ fn a_folder_fault_then_an_exit_with_0() {
     }
     blocked_at_once(&p, p.command("manifest", &[])).is(101, &[UNPLACED]);
     // No manifest asked for: the exit left out the one check that was due
-    // (the amendment of D103). Under `--list` none is due.
+    // (the amendment of D103). Under `--list` none is due, and no scenario
+    // was to run: red all the same, as under `--bench`.
     blocked_at_once(&p, p.command("plain", &[])).is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
-    blocked_at_once(&p, p.command("plain", &["--list"])).is(0, &[]);
-    blocked_at_once(&p, p.command("manifest", &["--list"])).is(0, &[]);
-    // A declared limit (README, "An early end"): benchmarks run no test, and
-    // the line names a manifest that the whole run would not have placed; with
-    // a selection, one that leaves nothing out too, the folder owes none.
-    blocked_at_once(&p, p.command("manifest", &["--bench"])).is(101, &[UNPLACED]);
+    let ended = stopped("ended with code 0", "");
+    blocked_at_once(&p, p.command("plain", &["--list"])).is(101, &[&ended]);
+    blocked_at_once(&p, p.command("manifest", &["--list"])).is(101, &[&ended]);
+    // Neither is a full run: no manifest is owed, whatever was asked for.
+    blocked_at_once(&p, p.command("manifest", &["--bench"])).is(101, &[&ended]);
     blocked_at_once(&p, p.command("manifest", &["--skip", "nothing"]))
         .is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
 
@@ -811,7 +815,8 @@ fn a_folder_fault_then_an_exit_with_0() {
         "Feature: A\n  Scenario: broken\n    Given x\n    \"\"\"\n",
     );
     p.write(MANIFEST, OLDER);
-    blocked_at_once(&p, p.command("manifest", &["--list"])).is(0, &[]);
+    blocked_at_once(&p, p.command("manifest", &["--list"]))
+        .is(101, &[&stopped("ended with code 0", "")]);
     assert_eq!(p.read(MANIFEST), OLDER);
 }
 
@@ -1433,8 +1438,8 @@ fn untimed(text: &str) -> String {
 }
 
 /// Under every selection the supervised run prints and ends as the same
-/// trials do with no supervisor (`run_with`), and places a manifest only when
-/// every scenario ran.
+/// trials do with no supervisor (`run_with`), and places a manifest only in a
+/// full run.
 fn selections() {
     let p = Project::new(&THREE);
     p.write(
@@ -1451,7 +1456,7 @@ fn selections() {
         (&["one"], 0, false),
         (&["no such scenario"], 101, false),
         (&["--skip", "one"], 0, false),
-        (&["--skip", "Parked"], 0, true),
+        (&["--skip", "Parked"], 0, false),
         (&["--exact", "The counter :: one"], 0, false),
         (&["--exact", "[skip] Parked :: held"], 101, false),
         (&["--list"], 0, false),
@@ -1509,6 +1514,395 @@ fn one_process_for_each_trial() {
     one("counter :: step definitions are complete and unambiguous").is(0, &[]);
     let line = early("while the scenario \"The counter :: saved\" was running");
     one("The counter :: saved").is(101, &[&line]);
+}
+
+// --- What a red, partial or empty run leaves on disk (unit M) ---------------------
+
+/// The sentence of a manifest withheld from a red run that no row explains.
+const WITHHELD: &str = "the manifest features/run-manifest.ndjson was withheld: the run is red and no row of it reads failed. A manifest already in that place is not this run's.";
+
+/// The lines of a run that speak of a withheld manifest.
+fn withheld_lines(ran: &Ran) -> Vec<&str> {
+    let mut lines = ran.said();
+    lines.retain(|l| l.contains("was withheld"));
+    lines
+}
+
+/// The notice does not unwind where standard error cannot be written: a
+/// `main` that catches what leaves `run()` would end this red run green.
+#[cfg(target_os = "linux")]
+fn a_notice_that_cannot_be_written_leaves_the_run_red() {
+    let p = Project::new(&[("one", "nothing")]);
+    p.write(MANIFEST, OLDER);
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let mut cmd = p.command("manifest-unused-swallow", &[]);
+    cmd.stderr(full);
+    let ran = Ran::of(cmd.output().expect("start a run"));
+    assert_eq!(ran.code, Some(101), "{}", ran.stdout);
+    assert_eq!(p.read(MANIFEST), OLDER);
+}
+
+/// M1 and M4: a red run places its manifest only if a row of it reads
+/// `failed`; one that withholds it for that says so, once.
+fn a_red_run_places_its_manifest_only_with_a_failed_row() {
+    let one = [("one", "nothing")];
+    let good = "\n  Scenario: good\n    Given it does \"nothing\"\n";
+    let text = |rest: &str| format!("Feature: The counter\n{good}{rest}");
+    let scenario = |title: &str, tag: &str, step: &str| {
+        text(&format!(
+            "\n  {tag}\n  Scenario: {title}\n    Given {step}\n"
+        ))
+    };
+    let does = |action: &str| format!("it does \"{action}\"");
+    let parked: &[&str] = &["--include-ignored"];
+    let plain: &[&str] = &[];
+    // The kind, the mode, the arguments, the counter's feature file, and the
+    // rows of the manifest where one is placed.
+    type Rows<'a> = Option<&'a [(&'a str, &'a str)]>;
+    type Case<'a> = (&'a str, &'a str, &'a [&'a str], String, i32, Rows<'a>);
+    let table: [Case; 11] = [
+        (
+            "@only",
+            "",
+            plain,
+            scenario("solo", "@only", &does("nothing")),
+            101,
+            None,
+        ),
+        (
+            "a duplicate title",
+            "",
+            plain,
+            scenario("good", "", &does("nothing")),
+            101,
+            None,
+        ),
+        (
+            "a definer with no file",
+            "orphan",
+            plain,
+            text(""),
+            101,
+            None,
+        ),
+        ("an unused definition", "unused", plain, text(""), 101, None),
+        (
+            "a sentence with no step code",
+            "",
+            plain,
+            scenario("new", "", "nobody wrote this"),
+            101,
+            None,
+        ),
+        (
+            "a failed scenario",
+            "",
+            plain,
+            scenario("bad", "", &does("fail")),
+            101,
+            Some(&[("bad", "failed"), ("good", "passed")]),
+        ),
+        (
+            "a failed scenario and an unused definition",
+            "unused",
+            plain,
+            scenario("bad", "", &does("fail")),
+            101,
+            Some(&[("bad", "failed"), ("good", "passed")]),
+        ),
+        (
+            "an unmet scenario",
+            "need",
+            parked,
+            scenario("unmet", "@needs:absent", &does("nothing")),
+            101,
+            None,
+        ),
+        (
+            "a @skip scenario that fails",
+            "",
+            parked,
+            scenario("parked", "@skip", &does("fail")),
+            101,
+            None,
+        ),
+        (
+            "a held scenario with no step code",
+            "wip",
+            parked,
+            scenario("held", "", "nobody wrote this"),
+            101,
+            None,
+        ),
+        (
+            "all pass",
+            "",
+            parked,
+            scenario("parked", "@skip", &does("nothing")),
+            0,
+            Some(&[("good", "passed"), ("parked", "skipped")]),
+        ),
+    ];
+    for (kind, mode, args, feature, code, placed) in table {
+        let p = Project::new(&one);
+        p.write("features/counter.feature", &feature);
+        p.write(MANIFEST, OLDER);
+        let ran = p.run(&format!("manifest {mode}"), args);
+        assert_eq!(ran.code, Some(code), "{kind}: {}{}", ran.stdout, ran.stderr);
+        let want = placed.map_or_else(|| OLDER.to_string(), rows);
+        assert_eq!(
+            p.read(MANIFEST),
+            want,
+            "{kind}: {}{}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert!(!p.dir.join(PENDING).exists(), "{kind}");
+        let said: &[&str] = if placed.is_none() { &[WITHHELD] } else { &[] };
+        assert_eq!(withheld_lines(&ran), said, "{kind}");
+        assert_eq!(
+            ran.stderr.matches("was withheld").count(),
+            said.len(),
+            "{kind}: on standard error"
+        );
+        if placed.is_some() {
+            continue;
+        }
+        // A run that is not a full run says nothing of its manifest, and nor
+        // does one whose manifest a named refusal withholds.
+        let selected: Vec<&str> = args.iter().chain(&["--skip", "zzz"]).copied().collect();
+        let ran = p.run(&format!("manifest {mode}"), &selected);
+        assert_eq!(
+            (ran.code, withheld_lines(&ran)),
+            (Some(101), vec![]),
+            "{kind}: --skip"
+        );
+        assert_eq!(p.read(MANIFEST), OLDER, "{kind}: --skip");
+        p.write(
+            "features/zz.feature",
+            &feature_text("Caught", &[("caught", "refusal")]),
+        );
+        let ran = p.run(&format!("manifest {mode}"), args);
+        assert_eq!(
+            (ran.code, withheld_lines(&ran)),
+            (Some(101), vec![]),
+            "{kind}: refusal"
+        );
+        assert_eq!(p.read(MANIFEST), OLDER, "{kind}: refusal");
+    }
+    // Red with no `failed` row, but the writer is off: every scenario is
+    // unmet (D165), or a file does not parse. No line of the manifest.
+    let unmet = scenario("unmet", "@needs:absent", &does("nothing")).replace(good, "");
+    let broken = "Feature: A\n  Scenario: broken\n    Given x\n    \"\"\"\n";
+    for (kind, mode, args, file, text) in [
+        (
+            "every scenario unmet",
+            "need",
+            parked,
+            "counter",
+            unmet.as_str(),
+        ),
+        ("a broken file", "", plain, "broken", broken),
+    ] {
+        let p = Project::new(&one);
+        p.write(&format!("features/{file}.feature"), text);
+        p.write(MANIFEST, OLDER);
+        let ran = p.run(&format!("manifest {mode}"), args);
+        assert_eq!(
+            (ran.code, withheld_lines(&ran)),
+            (Some(101), vec![]),
+            "{kind}: {}{}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(p.read(MANIFEST), OLDER, "{kind}");
+    }
+    // Nothing on record and no red: nothing is said.
+    let p = Project::new(&one);
+    let ran = p.run("manifest", &[]);
+    assert_eq!((ran.code, withheld_lines(&ran)), (Some(0), vec![]));
+}
+
+/// M2: a full run has no name filter, no `--skip`, `--ignored`, `--list` or
+/// `--bench`; no other run places a manifest, over a folder with scenarios and
+/// over one with none that can run.
+fn only_a_full_run_places_a_manifest() {
+    let parked_file =
+        "Feature: Parked\n\n  @skip\n  Scenario: held\n    Given it does \"nothing\"\n";
+    let mixed = Project::new(&[("one", "nothing")]);
+    mixed.write("features/parked.feature", parked_file);
+    let parked = Project::new(&[]);
+    fs::remove_file(parked.dir.join("features/counter.feature")).unwrap();
+    parked.write("features/parked.feature", parked_file);
+    let held = "{\"file\":\"parked.feature\",\"title\":\"held\",\"status\":\"skipped\"}\n";
+    let both = format!("{}{held}", rows(&[("one", "passed")]));
+    let alone = format!("{}{held}", rows(&[]));
+    // The arguments; then the exit code over the folder with a scenario and
+    // over the one without, and whether the run places the manifest.
+    let table: [(&[&str], i32, i32, bool); 13] = [
+        (&[], 0, 0, true),
+        (&["--include-ignored"], 0, 0, true),
+        (&["--format", "terse"], 0, 0, true),
+        (&["--test"], 0, 0, true),
+        (&["--list"], 0, 0, false),
+        (&["--bench"], 0, 0, false),
+        (&["--ignored"], 0, 0, false),
+        (&["--skip", "zzz"], 0, 101, false),
+        (&["--skip", ""], 101, 101, false),
+        (&["--skip", "Parked"], 0, 101, false),
+        (&["::"], 0, 101, false),
+        (&["no such scenario"], 101, 101, false),
+        (&["--exact", "The counter :: one"], 0, 101, false),
+    ];
+    for (args, code, parked_code, places) in table {
+        for (p, code, full) in [(&mixed, code, &both), (&parked, parked_code, &alone)] {
+            p.write(MANIFEST, OLDER);
+            let ran = p.run("manifest", args);
+            assert_eq!(
+                ran.code,
+                Some(code),
+                "{args:?}: {}{}",
+                ran.stdout,
+                ran.stderr
+            );
+            let want = if places { full.as_str() } else { OLDER };
+            assert_eq!(p.read(MANIFEST), want, "{args:?}: {}", ran.stderr);
+            assert!(!p.dir.join(PENDING).exists(), "{args:?}");
+            assert_eq!(withheld_lines(&ran), Vec::<&str>::new(), "{args:?}");
+        }
+    }
+    // cargo-nextest: each process has `--exact`, so none is a full run; it
+    // places nothing and says nothing of a withheld manifest.
+    mixed.write(MANIFEST, OLDER);
+    for name in [
+        "The counter :: one",
+        "run manifest: requires a single-process full run",
+    ] {
+        let mut cmd = mixed.command("manifest", &["--exact", name, "--nocapture"]);
+        let ran = Ran::of(cmd.env("NEXTEST", "1").output().unwrap());
+        assert_eq!(withheld_lines(&ran), Vec::<&str>::new(), "{name}");
+        assert_eq!(mixed.read(MANIFEST), OLDER, "{name}");
+    }
+    // The one definition is `unused-need`'s too: judged in a full run only.
+    let p = Project::new(&[("one", "nothing")]);
+    for (args, code, times) in [
+        (&[][..], 101, 1),
+        (&["--include-ignored"], 101, 1),
+        (&["--bench"], 0, 0),
+        (&["--list"], 0, 0),
+        (&["--ignored"], 0, 0),
+        (&["--skip", "zzz"], 0, 0),
+    ] {
+        let ran = p.run("need", args);
+        let said = ran.stdout.matches("error[unused-need]").count();
+        assert_eq!(
+            (ran.code, said.min(1)),
+            (Some(code), times),
+            "{args:?}: {}",
+            ran.stdout
+        );
+    }
+}
+
+/// M3: a run that had no scenario to run and that something ended with code 0
+/// before the runner said so is red.
+#[cfg(target_os = "linux")]
+fn an_exit_with_0_in_a_run_with_nothing_to_run_is_red() {
+    let p = Project::new(&[("one", "nothing")]);
+    let ended = stopped("ended with code 0", "");
+    for mode in ["plain", "manifest"] {
+        p.write(MANIFEST, OLDER);
+        for args in [&["--list"][..], &["--bench"], &["--ignored"], &["zzz"]] {
+            let ran = blocked_at_once(&p, p.command(mode, args));
+            assert_eq!(
+                (ran.code, ran.said()),
+                (Some(101), vec![ended.as_str()]),
+                "{mode} {args:?}: {}",
+                ran.stderr
+            );
+        }
+        // Where a check of the runner's own was due, that is said (unit X).
+        let ran = blocked_at_once(&p, p.command(mode, &["definitions"]));
+        ran.is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
+        assert_eq!(p.read(MANIFEST), OLDER);
+    }
+    // No scenario in the folder can run.
+    let parked = Project::new(&[]);
+    parked.write(
+        "features/counter.feature",
+        "Feature: The counter\n\n  @skip\n  Scenario: parked\n    Given it does \"nothing\"\n",
+    );
+    for args in [&["--list"][..], &["--bench"]] {
+        blocked_at_once(&parked, parked.command("manifest", args)).is(101, &[&ended]);
+    }
+    assert_eq!(p.left_in_tmp(), Vec::<String>::new());
+}
+
+/// M3: a run that ends by itself keeps its colour, whatever had nothing to
+/// run in it: the supervised run ends and speaks as the same trials do with no
+/// supervisor.
+fn no_run_that_ends_by_itself_is_turned_red_for_having_nothing_to_run() {
+    let parked =
+        "Feature: The counter\n\n  @skip\n  Scenario: parked\n    Given it does \"nothing\"\n";
+    let unmet = "Feature: The counter\n\n  @needs:absent\n  Scenario: unmet\n    Given it does \"nothing\"\n";
+    let held = "Feature: The counter\n\n  Scenario: held\n    Given nobody wrote this\n";
+    let broken = "Feature: A\n  Scenario: broken\n    Given x\n    \"\"\"\n";
+    let one = feature_text("The counter", &[("one", "nothing")]);
+    let none = "Feature: The counter\n";
+    let folders: [(&str, &str, Option<&str>); 7] = [
+        ("one scenario", "", Some(&one)),
+        ("no scenario", "", Some(none)),
+        ("parked", "", Some(parked)),
+        ("unmet", "need", Some(unmet)),
+        ("held", "wip", Some(held)),
+        ("broken", "", Some(broken)),
+        ("no feature file", "", None),
+    ];
+    let selections: [&[&str]; 9] = [
+        &[],
+        &["--include-ignored"],
+        &["--ignored"],
+        &["--list"],
+        &["--bench"],
+        &["zzz"],
+        &["--skip", "zzz"],
+        &["--skip", ""],
+        &["definitions"],
+    ];
+    for (folder, mode, text) in folders {
+        let p = Project::new(&[]);
+        match text {
+            Some(text) => p.write("features/counter.feature", text),
+            None => fs::remove_file(p.dir.join("features/counter.feature")).unwrap(),
+        }
+        for args in selections {
+            let args: Vec<&str> = IN_ORDER.iter().chain(args).copied().collect();
+            let plain = p.run(&format!("seam {mode}"), &args);
+            let ran = p.run(mode, &args);
+            assert_eq!(
+                (ran.code, ran.said()),
+                (plain.code, plain.said()),
+                "{folder} {args:?}: {}{}",
+                ran.stdout,
+                ran.stderr
+            );
+            // The same with a manifest asked for. The line of a withheld one
+            // is the supervised run's alone.
+            let asked = p.run(&format!("manifest {mode}"), &args);
+            let mut said = asked.said();
+            said.retain(|l| !l.contains("was withheld"));
+            assert_eq!(
+                (asked.code, said),
+                (plain.code, plain.said()),
+                "manifest, {folder} {args:?}: {}{}",
+                asked.stdout,
+                asked.stderr
+            );
+        }
+    }
 }
 
 // --- The wait that has a limit -----------------------------------------------------
@@ -1750,6 +2144,18 @@ fn main() {
             the_copy_has_the_standard_input,
         ),
         ("selections", selections),
+        (
+            "a red run places its manifest only with a failed row",
+            a_red_run_places_its_manifest_only_with_a_failed_row,
+        ),
+        (
+            "only a full run places a manifest",
+            only_a_full_run_places_a_manifest,
+        ),
+        (
+            "no run that ends by itself is turned red for having nothing to run",
+            no_run_that_ends_by_itself_is_turned_red_for_having_nothing_to_run,
+        ),
         ("a move by an absolute path", a_move_by_an_absolute_path),
         (
             "a move that depends on the working folder",
@@ -1781,6 +2187,11 @@ fn main() {
             the_helper_gives_up_on_a_pipe_held_after_the_child_has_ended,
         ),
     ];
+    #[cfg(target_os = "linux")]
+    cases.push((
+        "an exit with 0 in a run with nothing to run is red",
+        an_exit_with_0_in_a_run_with_nothing_to_run_is_red,
+    ));
     // Signals and these links are Unix's; on Windows a stopped copy is for the
     // CI round.
     #[cfg(unix)]
@@ -1819,6 +2230,10 @@ fn main() {
         (
             "a working folder that cannot be read",
             a_working_folder_that_cannot_be_read,
+        ),
+        (
+            "a notice that cannot be written leaves the run red",
+            a_notice_that_cannot_be_written_leaves_the_run_red,
         ),
         (
             "a copy that ends with another code than it said",

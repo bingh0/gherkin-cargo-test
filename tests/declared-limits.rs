@@ -142,11 +142,46 @@ fn unknown_flag(reg: &mut StepRegistry<World>) {
     reg.define("(?y)^nothing happens$", |_, _, _| {});
 }
 
+/// A World whose `drop` panics where a step armed it.
+#[derive(Default)]
+struct DropFails(bool);
+
+impl Drop for DropFails {
+    fn drop(&mut self) {
+        assert!(!self.0, "no drop");
+    }
+}
+
+/// A World whose `default` panics the first time it is made.
+struct FirstFails;
+
+impl Default for FirstFails {
+    fn default() -> Self {
+        static MADE: AtomicBool = AtomicBool::new(false);
+        assert!(MADE.swap(true, Ordering::SeqCst), "no world");
+        FirstFails
+    }
+}
+
 fn child(case: &str) -> ! {
     let features = || Features::new("features").feature("limits", steps);
     match case {
         "run" => features().run(),
         "manifest" => features().manifest(MANIFEST).run(),
+        "manifest-bad-world" => Features::new("features")
+            .feature("limits", |reg: &mut StepRegistry<FirstFails>| {
+                reg.define_exact(NOTHING, |_, _, _| {});
+                reg.define_exact(FAILS, |_, _, _| panic!("a step that fails"));
+            })
+            .manifest(MANIFEST)
+            .run(),
+        "manifest-bad-drop" => Features::new("features")
+            .feature("limits", |reg: &mut StepRegistry<DropFails>| {
+                reg.define_exact(NOTHING, |ctx, _, _| ctx.world.0 = true);
+                reg.define_exact(FAILS, |_, _, _| panic!("a step that fails"));
+            })
+            .manifest(MANIFEST)
+            .run(),
         "held" => features().wip_scenarios("limits", ["held one"]).run(),
         "run-with" => {
             let report = features().run_with(&Arguments::from_args());
@@ -270,6 +305,14 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
         format!("Feature: Limits\n{scenarios}"),
     )
     .expect("write the feature");
+    // A second file, which does not parse.
+    if name == "skip-parses" {
+        fs::write(
+            dir.join("features/broken.feature"),
+            "Feature: Broken\n  Scenario: broken\n    Given x\n    \"\"\"\n",
+        )
+        .expect("write the broken feature");
+    }
     // The folder of `a_failing_run_of_its_own`.
     fs::create_dir(dir.join("inner")).expect("make the inner folder");
     fs::write(
@@ -635,6 +678,43 @@ fn a_path_taken_before_an_absolute_move_is_taken_from_the_new_folder() {
     );
 }
 
+/// README, "Known limits", The manifest: the `parses` check of a broken file
+/// left out by `--skip`.
+fn a_broken_file_is_green_when_its_check_is_skipped() {
+    let good = scenario("good", NOTHING);
+    let ran = run("skip-parses", "manifest", &good, &["--skip", "parses"]);
+    ran.ends(0);
+    assert!(!ran.dir.join(MANIFEST).exists(), "{}", ran.all());
+    assert_eq!(ran.said(), Vec::<String>::new());
+}
+
+/// README, "When the manifest is placed": a scenario whose World's `default`
+/// panics has no row, and the manifest is withheld without a line, also where
+/// another scenario has a `failed` row.
+fn a_world_that_panics_withholds_the_manifest_without_a_line() {
+    let both = scenario("no world", NOTHING) + &scenario("fails", FAILS);
+    let ran = run("bad-world", "manifest-bad-world", &both, &[]);
+    ran.ends(101);
+    assert!(ran.stdout.contains("2 failed"), "{}", ran.all());
+    assert!(!ran.dir.join(MANIFEST).exists(), "{}", ran.all());
+    assert!(!ran.all().contains("was withheld"), "{}", ran.all());
+}
+
+/// README, "Known limits": a World whose `drop` panics after the steps passed
+/// fails the test of a scenario whose row already reads `passed`. When this
+/// turns red the limit is closed: remove the sentence from the README.
+fn a_world_whose_drop_panics_leaves_a_passed_row() {
+    let both = scenario("no drop", NOTHING) + &scenario("fails", FAILS);
+    let ran = run("bad-drop", "manifest-bad-drop", &both, &[]);
+    ran.ends(101);
+    assert!(ran.stdout.contains("2 failed"), "{}", ran.all());
+    let manifest = std::fs::read_to_string(ran.dir.join(MANIFEST)).expect("a manifest");
+    assert!(
+        manifest.contains(r#""title":"no drop","status":"passed""#),
+        "{manifest}"
+    );
+}
+
 /// README, "What the JavaScript runner has alone": the regex engine has no
 /// flag that makes a match depend on an earlier one (`stateful-flag` there).
 /// A flag it does not know is an invalid pattern, in the words of 0.12.0, and
@@ -693,7 +773,7 @@ fn main() {
         child(&case);
     }
     evidence::on_panic();
-    let cases: [(&str, fn()); 15] = [
+    let cases: [(&str, fn()); 18] = [
         (
             "a thread still running at the end is not seen",
             a_thread_still_running_at_the_end_is_not_seen,
@@ -745,6 +825,18 @@ fn main() {
         (
             "a path taken before an absolute move is taken from the new folder",
             a_path_taken_before_an_absolute_move_is_taken_from_the_new_folder,
+        ),
+        (
+            "a broken file is green when its check is skipped",
+            a_broken_file_is_green_when_its_check_is_skipped,
+        ),
+        (
+            "a World that panics withholds the manifest without a line",
+            a_world_that_panics_withholds_the_manifest_without_a_line,
+        ),
+        (
+            "a World whose drop panics leaves a passed row",
+            a_world_whose_drop_panics_leaves_a_passed_row,
         ),
         (
             "an unknown flag is an invalid pattern with no name",

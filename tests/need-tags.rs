@@ -66,8 +66,6 @@ const ACCEPTED: &[&str] = &[
     "@needsy",
     "@needless:x",
     "@neeed:x",
-    "@smoke review",
-    "@smoke Needs:sandbox",
 ];
 
 #[test]
@@ -176,6 +174,174 @@ fn the_lint_command_prints_the_refusal_once_and_fails() {
     assert_eq!(all.matches("near-miss-need-tag").count(), 1, "{all}");
     assert_eq!(all.matches("sandbox.feature:3").count(), 1, "{all}");
     assert!(all.contains(&sentence("the tag @needs:Sandbox")), "{all}");
+}
+
+/// Y1 (A-22, ruled 2026-12-29): the tags of a tag line end at the first word
+/// that begins with `#`, and the rest is a comment. The line, and its tags.
+const COMMENTED: &[(&str, &[&str])] = &[
+    ("@smoke # @skip was here once", &["@smoke"]),
+    ("@smoke # a note", &["@smoke"]),
+    ("@smoke @slow # a note", &["@smoke", "@slow"]),
+    ("@smoke #", &["@smoke"]),
+    ("@smoke #@skip", &["@smoke"]),
+    ("@smoke ##", &["@smoke"]),
+    ("@smoke\t#\ta note", &["@smoke"]),
+    ("@skip # @todo @only", &["@skip"]),
+    ("@smoke # @Skip", &["@smoke"]),
+    ("@smoke # @needs needs:sandbox", &["@smoke"]),
+    ("@needs:sandbox # note", &["@needs:sandbox"]),
+    ("@needs:sandbox # @needs:other windows", &["@needs:sandbox"]),
+    // A `#` inside a tag begins no comment: it is part of the tag, as before.
+    ("@a#b", &["@a#b"]),
+    ("@smoke# @slow", &["@smoke#", "@slow"]),
+    ("@smoke  @slow \t # note", &["@smoke", "@slow"]),
+];
+
+#[test]
+fn a_hash_after_a_tag_begins_a_comment() {
+    for (line, tags) in COMMENTED {
+        for ending in ["\n", "\r\n"] {
+            let text = with_tag_line(line).replace('\n', ending);
+            let parsed =
+                parse_feature(&text, "f.feature").unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(parsed.scenarios[0].tags, *tags, "{line}");
+            let seen: Vec<(&str, usize)> = parsed
+                .tag_lines
+                .iter()
+                .map(|t| (t.tag.as_str(), t.line))
+                .collect();
+            let expected: Vec<(&str, usize)> = tags.iter().map(|t| (*t, 3)).collect();
+            assert_eq!(seen, expected, "{line}");
+            assert!(lint_feature(&text, "f.feature").is_empty(), "{line}");
+        }
+    }
+}
+
+/// The sentence of the refusal of a word with no `@` (one text with the
+/// JavaScript runner).
+fn not_a_tag(word: &str) -> String {
+    format!(
+        "the word {word} on this tag line is not a tag — a line that begins with @ holds only tags, each with its own @; begin a line of prose with another word"
+    )
+}
+
+/// Y2: a word with no `@` refuses the file, in every project. The line, and the
+/// word named: the first one.
+const NOT_TAGS: &[(&str, &str)] = &[
+    ("@smoke review", "review"),
+    ("@smoke Needs:sandbox", "Needs:sandbox"),
+    ("@skip this one fails on Mondays", "this"),
+    ("@smoke slow @wide", "slow"),
+    ("@smoke @wide slow", "slow"),
+    ("@smoke a#b # note", "a#b"),
+    ("@smoke slow#", "slow#"),
+    ("@smoke\tslow", "slow"),
+];
+
+#[test]
+fn a_word_with_no_at_sign_on_a_tag_line_refuses_the_file() {
+    for (line, word) in NOT_TAGS {
+        for ending in ["\n", "\r\n"] {
+            let text = with_tag_line(line).replace('\n', ending);
+            let e = parse_feature(&text, "features/sandbox.feature")
+                .expect_err(&format!("{line} is refused"));
+            assert_eq!(
+                e.to_string(),
+                format!("features/sandbox.feature:3: {}", not_a_tag(word)),
+                "{line}"
+            );
+            assert_eq!((e.rule, e.line), ("dialect", 3), "{line}");
+            for findings in [
+                lint_feature(&text, "f.feature"),
+                lint_feature_strict(&text, "f.feature"),
+            ] {
+                assert_eq!(findings.len(), 1, "{line}: {findings:?}");
+                assert_eq!(findings[0].rule.as_str(), "dialect", "{line}");
+                assert_eq!(findings[0].severity.as_str(), "error", "{line}");
+                assert_eq!(findings[0].line, 3, "{line}");
+                assert_eq!(findings[0].message, not_a_tag(word), "{line}");
+            }
+        }
+    }
+}
+
+/// The older refusals of a tag line are said first, wherever the plain word
+/// stands on the line.
+#[test]
+fn a_near_miss_is_said_before_a_word_with_no_at_sign() {
+    let e = parse_feature(&with_tag_line("@smoke word needs:x"), "f.feature").expect_err("refused");
+    assert_eq!(e.rule, "near-miss-need-tag");
+    assert!(e.to_string().contains("the word needs:x"), "{e}");
+    let e = parse_feature(&with_tag_line("@smoke word @Skip"), "f.feature").expect_err("refused");
+    assert!(e.to_string().contains("tag @Skip looks like @skip"), "{e}");
+    let e = parse_feature(&with_tag_line("@smoke word @needs"), "f.feature").expect_err("refused");
+    assert_eq!(e.rule, "near-miss-need-tag");
+    assert!(e.to_string().contains("the tag @needs "), "{e}");
+}
+
+/// Y1, Y2: a tag line below another one is read like the first, and of two
+/// faulty tag lines the earlier one is said.
+#[test]
+fn each_tag_line_of_a_stack_is_judged_as_it_is_read() {
+    let parsed = parse_feature(&with_tag_line("@a\n  @b # @skip"), "f.feature").expect("accepted");
+    assert_eq!(parsed.scenarios[0].tags, ["@a", "@b"]);
+    for (lines, at, word) in [
+        ("@a\n  @skip review", 4, "review"),
+        ("@smoke first\n  @smoke second", 3, "first"),
+        ("@smoke first\n  @needs:Sandbox", 3, "first"),
+    ] {
+        let e = parse_feature(&with_tag_line(lines), "f.feature").expect_err(lines);
+        assert_eq!(
+            e.to_string(),
+            format!("f.feature:{at}: {}", not_a_tag(word))
+        );
+    }
+}
+
+/// Y1, Y2: a tag line is read alike wherever it may stand: above `Feature:`,
+/// above a scenario outline, and after one. Any word with no `@` is refused,
+/// whatever it begins with.
+#[test]
+fn a_tag_line_is_read_alike_wherever_it_stands() {
+    const OUTLINE: &str =
+        "  Scenario Outline: o\n    Then <x>\n    Examples:\n      | x |\n      | 1 |\n";
+    type Text = fn(&str) -> String;
+    let texts: [(usize, Text); 3] = [
+        (1, |l| {
+            format!("{l}\nFeature: F\n  Scenario: s\n    Then b\n")
+        }),
+        (2, |l| format!("Feature: F\n  {l}\n{OUTLINE}")),
+        (7, |l| {
+            format!("Feature: F\n{OUTLINE}  {l}\n  Scenario: s\n    Then b\n")
+        }),
+    ];
+    for (at, text) in texts {
+        let parsed = parse_feature(&text("@smoke # @skip"), "f.feature").expect("accepted");
+        assert_eq!(
+            parsed.scenarios.last().unwrap().tags,
+            ["@smoke"],
+            "line {at}"
+        );
+        for word in ["review", "(slow)", "1", "|", "-"] {
+            let e = parse_feature(&text(&format!("@smoke {word}")), "f.feature").expect_err(word);
+            assert_eq!(
+                e.to_string(),
+                format!("f.feature:{at}: {}", not_a_tag(word))
+            );
+        }
+    }
+}
+
+/// A comment of a million words and a tag line that ends in a million plain
+/// words are each read in one pass.
+#[test]
+fn a_very_long_comment_and_very_many_plain_words_are_read_in_one_pass() {
+    let started = std::time::Instant::now();
+    let comment = format!("@a # {}", "w ".repeat(1_000_000));
+    assert!(parse_feature(&with_tag_line(&comment), "f.feature").is_ok());
+    let words = format!("{}{}", "@a ".repeat(1_000_000), "w ".repeat(1_000_000));
+    assert!(parse_feature(&with_tag_line(&words), "f.feature").is_err());
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
 }
 
 /// A line of a million words is read in one pass (the rule of the build: no

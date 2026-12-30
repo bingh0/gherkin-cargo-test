@@ -19,8 +19,8 @@ does not cover work the step detached.
 
 ## What is new
 
-- **Named refusals.** Each new refusal prints `<place>: error[<name>]:
-  <message>`, with the feature file and line, or the file and line of the code
+- **Named refusals.** Each new refusal, but the one of a tag line below,
+  prints `<place>: error[<name>]: <message>`, with the feature file and line, or the file and line of the code
   that made the definition or declaration. The message says what to do. The
   README has [one table of every name](../README.md#named-refusals).
 - **Whole-sentence patterns.** A pattern given to `define` must start with
@@ -47,11 +47,26 @@ does not cover work the step detached.
   Windows a manifest whose name is not valid Unicode is placed under that very
   name, and two environment variables whose names differ in letter case only no
   longer end a green run red.
+- **Which runs place it.** Only a full run: no name filter, no `--skip`, no
+  `--ignored`, no `--list`, no `--bench`. A red run places it only if a row of
+  it reads `failed`. In 0.12.0 a selection that left no scenario out, and a red
+  run with no failed row, replaced the manifest.
+- **A run with nothing to run, cut short, is red.** When no scenario was to run
+  and something ends the copy with exit code 0 before it has finished, the run
+  is red: `copy-stopped`, or `early-exit` where a check of the runner's own had
+  not run, or `unplaced-manifest` where the run owed a manifest.
 - **Host needs.** A scenario that a host cannot run is tagged
   `@needs:<name>`; the project declares the need once with
   `.need(name, explanation, check)`. The scenario is not run there, keeps its
   step code, and is recorded in the manifest as `unmet`. `.every_need_met()`
   declares a host that must run everything.
+
+- **What a tag line holds.** A tag line holds only tags, each with its own
+  `@`. A word that begins with `#` begins a comment (`@needs:x # note`). A
+  word with no `@` before it refuses the file, in every project: `<file>:<line>:
+  the word <word> on this tag line is not a tag — a line that begins with @
+  holds only tags, each with its own @; begin a line of prose with another
+  word`. It is a plain parse error with no name.
 
 ## The upgrade section
 
@@ -73,7 +88,8 @@ a port that was in use, and passed when they were run again.
   folders of the second project: none is refused.
 - **Need tags.** 140 tag lines in this repository and 2,297 in the 134
   feature files of the first project: no need tag, and no word that looks
-  like one.
+  like one. None of those tag lines holds a word with no `@`, so none is
+  refused or read otherwise for what a tag line holds.
 
 What turns red, and the fix:
 
@@ -94,6 +110,17 @@ What turns red, and the fix:
 - **A tag line with a word that looks like a need tag and is not one**
   (`@need:sandbox`, `@needs`, or `needs:sandbox` with no `@`):
   `near-miss-need-tag`. Fix: write `@needs:` and the name, or rename the tag.
+- **A feature file with a word on a tag line that is not a tag** (`@smoke
+  review`, or a line of prose that begins with `@`) no longer parses, in every
+  project: the check `<file> :: parses` fails and nothing of the file runs. Fix:
+  remove the word, give it its own `@`, or put it at the end of the line behind
+  a `#` (everything from the `#` on is a comment, tags too). Write a line of
+  prose as a `#` comment: one that only begins with another word is dropped
+  between scenarios, and `gct-lint --strict` reports it as `dropped-prose`.
+- **A scenario that was parked, or marked `@todo`, by a tag behind a `#`**
+  (`@smoke # @skip was here once`, `@smoke # @todo`) now runs without it: the
+  words from the `#` on are a comment. It can turn red. Fix: where the tag is
+  still wanted, write it before the `#`.
 - **Code that ends the process with code 0** (`std::process::exit(0)`)
   while a scenario is running, after a scenario failed, before every scenario
   has run, or before every check of the runner's own has run: `early-exit`,
@@ -311,7 +338,8 @@ names that are printed.
   already (a named refusal on record, a check of the runner's own that failed,
   or a copy that was about to end with another code), is printed as
   `copy-stopped` with "ended with code 0". So is an exit with code 0 before the
-  copy knew which scenarios it was to run.
+  copy knew which scenarios it was to run, and one in a run that had no
+  scenario to run.
 - `early-exit`, two forms that the list does not have, both approved by the
   owner on 2026-12-25. Their lines end "The run is red. Remove the exit call.":
   no step is running, so nothing is said of one. "before every scenario had
@@ -320,7 +348,7 @@ names that are printed.
   "before every check of the runner had run": an exit with code 0 when every
   scenario that was to run had passed, before a check of the runner's own that
   the run was to run had ended. Where the run owed a manifest (one was asked
-  for, and the selection left out no scenario that can run), that second case is
+  for, and the run is a full run), that second case is
   printed as `unplaced-manifest` alone.
 - `copy-start-failed`: every reason after "could not start: " that is not a
   system error was worded in the build: the temporary folder inside the
@@ -337,13 +365,19 @@ names that are printed.
   pattern.
 - `duplicate-need`: a check that answers otherwise than it did earlier in the
   same process is refused under this name.
-- Lines with no name: `refused: <name>`, the name of the failing test that
+- Lines with no name: "the manifest `<path>` was withheld: the run is red and
+  no row of it reads failed. A manifest already in that place is not this
+  run's.", for a full run that is red with no `failed` row, where nothing else
+  withholds the manifest; `refused: <name>`, the name of the failing test that
   carries a refusal of a folder; the label `[unmet]` in test names;
   `<file>:<line>: unmet: "<test name>" was not run on this host. It needs
   <need>: <explanation>`; "this scenario was not run: its tag @needs:`<name>`
   names a need that the needs of "`<dir>`" do not declare"; "the supervised
   copy ran, but the system does not say how it ended"; the prefix
-  `gherkin-cargo-test: ` before a refusal that no failing test showed.
+  `gherkin-cargo-test: ` before a refusal that no failing test showed;
+  `<file>:<line>: the word <word> on this tag line is not a tag — a line that
+  begins with @ holds only tags, each with its own @; begin a line of prose
+  with another word` (a draft, one text for both runners).
 - New public names of the library: `Features::need`,
   `Features::every_need_met`, `decode_feature`, `ParsedFeature::tag_lines`,
   `TagLine`, `LintRule::InvisibleCharacter` and `LintRule::NearMissNeedTag`

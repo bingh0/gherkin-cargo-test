@@ -52,9 +52,10 @@ fn is_near_miss(tag: &str) -> bool {
 
 /// The message for the first word of a tag line that is nearly a need tag, or
 /// None: the shapes judged with no declaration known. A word with no `@` is
-/// refused on a line that holds a need tag, and anywhere when it begins
+/// a near miss on a line that holds a need tag, and anywhere when it begins
 /// `need:` or `needs:` (in lowercase only, as D144 is worded and as the
-/// JavaScript runner reads it).
+/// JavaScript runner reads it). The parser refuses any other word with no `@`
+/// after this (A-22).
 pub(crate) fn near_miss_on_line(words: &[&str]) -> Option<String> {
     let holds_need_tag = words.iter().any(|w| need_of_tag(w).is_some());
     words.iter().find_map(|w| {

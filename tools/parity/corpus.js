@@ -636,6 +636,47 @@ R['need-near-miss-word-beside-a-need-tag'] = tagged('@needs:sandbox slow');
 A['need-like-hyphen'] = tagged('@needs-sandbox');
 A['need-like-other-word'] = tagged('@requires:sandbox');
 A['need-like-longer-word'] = tagged('@needsmore');
-A['need-like-word-with-no-at-and-no-need-tag'] = tagged('@smoke Needs:sandbox');
+
+// A-22 (ruled 2026-12-29): a word that begins with `#` on a tag line begins a
+// comment, and a word with no `@` before it refuses the file.
+A['tag-comment-after-one-tag'] = tagged('@smoke # @skip was here once');
+A['tag-comment-after-several-tags'] = tagged('@smoke @slow # a note');
+A['tag-comment-hash-alone'] = tagged('@smoke #');
+A['tag-comment-hash-glued-to-its-text'] = tagged('@smoke #@skip');
+A['tag-comment-after-a-need-tag'] = tagged('@needs:sandbox # note');
+A['tag-comment-holds-a-near-miss'] = tagged('@smoke # @Skip @needs needs:sandbox');
+A['tag-comment-on-feature-tag-line'] = `@smoke # @skip was here once
+Feature: F
+  Scenario: S
+    Given a
+    Then b
+`;
+A['tag-comment-crlf'] = 'Feature: F\r\n  @smoke # @skip\r\n  Scenario: S\r\n    Given a\r\n    Then b\r\n';
+A['tag-hash-inside-a-tag'] = tagged('@a#b @smoke# @slow');
+A['tag-bare-at'] = tagged('@smoke @');
+A['tag-at-hash-is-a-tag'] = tagged('@smoke @#');
+A['tag-comment-after-tabs'] = tagged('@smoke\t#\tnote');
+A['tag-comment-after-many-blanks'] = tagged('@smoke  @slow \t # note');
+A['tag-comment-on-a-second-tag-line'] = tagged('@a\n  @b # @skip');
+R['need-like-word-with-no-at-and-no-need-tag'] = tagged('@smoke Needs:sandbox');
+R['tag-line-word-at-the-end'] = tagged('@smoke review');
+R['tag-line-word-in-the-middle'] = tagged('@smoke slow @wide');
+R['tag-line-prose-that-begins-with-a-tag'] = tagged('@skip this one fails on Mondays');
+R['tag-line-word-before-a-comment'] = tagged('@smoke a#b # note');
+R['tag-line-near-miss-before-a-word'] = tagged('@smoke word needs:sandbox');
+R['tag-line-word-on-feature-tag-line'] = `@smoke review
+Feature: F
+  Scenario: S
+    Given a
+    Then b
+`;
+R['tag-line-word-that-begins-with-no-letter'] = tagged('@skip (see below)');
+R['tag-line-word-after-at-hash'] = tagged('@# note');
+R['tag-line-word-after-a-tab'] = tagged('@smoke\tslow');
+R['tag-line-word-before-a-commented-need'] = tagged('@smoke review # @needs:sandbox');
+R['tag-line-skip-near-miss-after-a-word'] = tagged('@smoke word @Skip');
+R['tag-line-need-near-miss-after-a-word'] = tagged('@smoke word @needs');
+R['tag-line-word-on-a-second-tag-line'] = tagged('@a\n  @skip review');
+R['tag-lines-two-faulty-first-wins'] = tagged('@smoke first\n  @needs:Sandbox');
 
 module.exports = { cases: { ...A, ...R } };

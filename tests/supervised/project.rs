@@ -37,6 +37,9 @@ pub fn steps<W: 'static>(reg: &mut StepRegistry<W>) {
         fs::write(DEFINER_TRACE, "").expect("leave a trace");
     }
     reg.define(r#"^it does "([^"]*)"$"#, |_, args, _| act(&args[0]));
+    if std::env::var(CHILD_VAR).is_ok_and(|mode| mode.contains("unused")) {
+        reg.define_exact("a sentence no scenario says", |_, _, _| {});
+    }
 }
 
 pub fn act(action: &str) {
@@ -261,6 +264,15 @@ pub fn child_mode() {
     if mode.contains("manifest") {
         features = features.manifest(MANIFEST);
     }
+    if mode.contains("orphan") {
+        features = features.feature::<Sound>("nobody", steps);
+    }
+    if mode.contains("need") {
+        features = features.need("absent", "no host has it", || false);
+    }
+    if mode.contains("wip") {
+        features = features.wip_scenarios("counter", ["held"]);
+    }
     if mode.contains("seam") {
         let args = libtest_mimic::Arguments::from_args();
         let report = features.run_with(&args);
@@ -384,6 +396,11 @@ pub fn child_mode() {
     // process.
     if mode.contains("moves-") {
         move_before_the_run(&mode);
+    }
+    // A `main` that catches every panic of the run and ends green.
+    if mode.contains("swallow") {
+        let _: std::thread::Result<()> = catch_unwind(AssertUnwindSafe(move || features.run()));
+        exit(0)
     }
     features.run()
 }

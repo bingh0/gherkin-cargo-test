@@ -410,6 +410,24 @@ fn path_from(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// The line for a manifest withheld from a red run that no row of it explains
+/// (the owner, 2026-12-29). It has no name. The sentence after the program's
+/// name is for both runners; `manifest` is the manifest's place as a message
+/// names it. A line that cannot be written is dropped: `eprintln!` would
+/// panic out of `run()` in a red run that placed and passed until here, and a
+/// `main` that catches it would end green.
+pub(crate) fn say_withheld(manifest: &str) {
+    let _ = writeln!(std::io::stderr(), "{}", withheld_line(manifest));
+}
+
+fn withheld_line(manifest: &str) -> String {
+    format!(
+        "{}the manifest {} was withheld: the run is red and no row of it reads failed. A manifest already in that place is not this run's.",
+        refusal::PREFIX,
+        one_line(manifest)
+    )
+}
+
 /// The line for a manifest that was not written or placed (D166): the
 /// sibling's name and words. Working choice, not a ruling (map question 11):
 /// part A2 gives the name to the sibling only. `manifest` is the manifest's
@@ -757,6 +775,12 @@ fn judge(report: &Report, ended: Ended) -> Verdict {
     // 2026-12-25.
     if report.checks_ended < report.checks {
         return early_exit(BEFORE_EVERY_CHECK.to_string(), REMOVE);
+    }
+    // No scenario was to run, so none that passed makes the run green: an
+    // exit before the runner said it had finished is red (the owner,
+    // 2026-12-29). Asked last, so that the lines above stand where they hold.
+    if report.to_run == Some(0) {
+        return stopped("ended with code 0", "");
     }
     // Green, and no line about the exit.
     Verdict {

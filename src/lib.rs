@@ -52,6 +52,10 @@
 //!                       manifest status is `unmet`.
 //!                       Combining @skip/@todo/@only on one scenario is a loud
 //!                       parse error — runners disagree on which would win.
+//!                       A line that begins with `@` holds only tags, each
+//!                       with its own `@`: from the first word that begins
+//!                       with `#` it is a comment, and a word with no `@`
+//!                       before that is a parse error.
 //!   Comments (# ...) and the Feature narrative are ignored.
 //!
 //! DELIBERATELY NOT SUPPORTED. Structural misuse is REJECTED LOUDLY — each
@@ -94,8 +98,9 @@
 //! (`^...$`), a feature file that holds a character a reader cannot see or
 //! bytes that are not UTF-8, two feature files with one feature name, two
 //! scenarios with one test name, and the faults of a host need. Refusals
-//! older than 0.13.0 keep their words and have no name. The README lists
-//! every name, and every known limit.
+//! older than 0.13.0 keep their words and have no name. So does one that
+//! 0.13.0 adds: a word on a tag line that is not a tag is a plain parse
+//! error. The README lists every name, and every known limit.
 //!
 //! Two boring dependencies — `regex` (step matching) and `libtest-mimic`
 //! (per-scenario Trials under `cargo test`). Zero-dependency is a non-goal here:
@@ -574,6 +579,16 @@ pub fn decode_feature<'a>(bytes: &'a [u8], filename: &str) -> Result<&'a str, Gh
     })
 }
 
+/// The refusal of a word with no `@` on a tag line, after its place (A-22).
+/// One text with the JavaScript runner, the sibling's draft until its final
+/// (on 2026-12-30 the sibling's build did not have it yet). It has no name of
+/// its own: a plain parse error.
+fn not_a_tag(word: &str) -> String {
+    format!(
+        "the word {word} on this tag line is not a tag — a line that begins with @ holds only tags, each with its own @; begin a line of prose with another word"
+    )
+}
+
 /// Parse raw .feature file contents. `filename` is used only to prefix errors.
 ///
 /// The text is scanned first (D16): the first character from the fixed list
@@ -584,6 +599,10 @@ pub fn decode_feature<'a>(bytes: &'a [u8], filename: &str) -> Result<&'a str, Gh
 /// and nothing is read. One byte-order mark as the very first character is
 /// skipped. Lines end at a line feed only; the blanks are the space and the
 /// tab. Text only: bytes that are not UTF-8 are `decode_feature`'s.
+///
+/// A line that begins with `@` holds only tags, each with its own `@`: from the
+/// first word that begins with `#` the line is a comment, and a word with no
+/// `@` before that is an error.
 ///
 /// A word of a tag line that is nearly a need tag (`@need:x`, `@needs`,
 /// `@needs:Upper`, a word with no `@` beside a need tag) is an error with the
@@ -671,7 +690,14 @@ pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, Gherki
             continue;
         }
         if line.starts_with('@') {
-            let tags: Vec<&str> = line.split(is_blank).filter(|t| !t.is_empty()).collect();
+            // The tags end at the first word that begins with `#`; the rest
+            // of the line is a comment (ruled 2026-12-29, A-22). A `#` inside
+            // a tag is part of the tag.
+            let tags: Vec<&str> = line
+                .split(is_blank)
+                .filter(|t| !t.is_empty())
+                .take_while(|t| !t.starts_with('#'))
+                .collect();
             for t in &tags {
                 // A near-miss of a semantic tag (@Skip, @SKIP, @Todo…) would be
                 // silently inert. Reject it loudly.
@@ -696,6 +722,12 @@ pub fn parse_feature(text: &str, filename: &str) -> Result<ParsedFeature, Gherki
                     line_no,
                     refusal::frame_text(refusal::RefusalName::NearMissNeedTag, &place, &message),
                 ));
+            }
+            // A-22: a tag line holds only tags. A word with no `@` that is
+            // not a near miss of a need tag refuses the file, so that a line
+            // of prose never parks a scenario.
+            if let Some(word) = tags.iter().find(|t| !t.starts_with('@')) {
+                return Err(fail(line_no, &not_a_tag(word)));
             }
             for t in tags {
                 tag_lines.push(TagLine {
@@ -1908,15 +1940,13 @@ struct ManifestState {
 ///    body execution: gct's ignored trials have live bodies that
 ///    `--include-ignored` executes, and `@todo` trials run on every
 ///    invocation — statuses must not depend on run mode (a normal run and an
-///    `--include-ignored` run write identical bytes). Only a bound scenario
-///    that is not parked records from execution: passed or failed, and with
-///    `@todo` todo or failed.
+///    `--include-ignored` run that passes write identical bytes). Only a bound
+///    scenario that is not parked records from execution: passed or failed,
+///    and with `@todo` todo or failed.
 ///  - The account is read exactly ONCE, at the end of the supervised copy,
-///    after every scenario and every check trial. A name-filtered, `--list`,
-///    or `--ignored` run leaves `pending > 0` and never writes — a partial
-///    account must not overwrite a full one. NOT SO when every row is known at
-///    registration (all scenarios parked or unbound): there is nothing to
-///    leave pending, and `--list` or an empty selection writes, as 0.12.0 did.
+///    after every scenario and every check trial. Only a full run has a
+///    recorder that is read (`is_full_run`): a partial account must not
+///    overwrite a full one. A red run is read only if a row is `failed`.
 ///  - The copy writes it whole beside its place, under the pending name; the
 ///    supervisor moves it in when the copy ended as it said it would
 ///    (`placing`, `supervise`). A placing that fails has no trial left to
@@ -2125,7 +2155,7 @@ impl ManifestRecorder {
     }
 
     /// The account cannot be complete (a feature failed to read or parse):
-    /// never write. This is the one call that withholds the placing.
+    /// never write.
     fn disable(&self) {
         self.state.lock().unwrap().disabled = true;
     }
@@ -2137,14 +2167,20 @@ impl ManifestRecorder {
     }
 
     /// The manifest's text, when the run owes one: every row source known,
-    /// every wrapped trial's outcome observed, nothing on record. Read once,
+    /// every wrapped trial's outcome observed, nothing on record, and a
+    /// `failed` row to explain it where a test of this run failed. Read once,
     /// after every scenario and every check trial.
-    fn account(&self) -> Option<String> {
+    fn account(&self, failed_tests: u64) -> Account {
         let st = self.state.lock().unwrap();
         // A refusal on record (0.13.0): the run is red and places no
         // manifest; an older one is left exactly as it was (D21, D152).
         if st.disabled || !st.registered || st.pending > 0 || refusal::recorded() > 0 {
-            return None;
+            return Account::None;
+        }
+        // A red run places its manifest only if a row of it reads `failed`
+        // (the owner, 2026-12-29): no other row says that the run was red.
+        if failed_tests > 0 && !st.rows.iter().any(|(_, _, status)| *status == "failed") {
+            return Account::Unexplained;
         }
         let mut rows = st.rows.clone();
         rows.sort();
@@ -2164,8 +2200,26 @@ impl ManifestRecorder {
                 json_string(status)
             ));
         }
-        Some(text)
+        Account::Whole(text)
     }
+}
+
+/// What a run has for its manifest when every trial has ended.
+enum Account {
+    /// The text to place.
+    Whole(String),
+    /// Withheld: the run is red and no row reads `failed`. The run says so.
+    Unexplained,
+    /// Nothing is written, and no line of its own says so.
+    None,
+}
+
+/// A full run: no name filter, no `--skip`, `--ignored`, `--list` or
+/// `--bench` (the owner, 2026-12-29). The one definition: only a full run
+/// places a manifest (D134) and judges `unused-need` (D139).
+/// `--include-ignored` leaves nothing out.
+fn is_full_run(args: &Arguments) -> bool {
+    !args.list && !args.ignored && !args.bench && Selection::of(args).is_none()
 }
 
 /// One trial as the runner built it, and what it is to the run's account.
@@ -3129,8 +3183,8 @@ impl Features {
     /// Red as well: a tag that names a need not declared here
     /// (`undeclared-need`, in every run); a need declared here that no
     /// scenario of the directory is tagged with (`unused-need`, in a full run
-    /// only: no name filter, no `--skip`, `--ignored` or `--list`); a check
-    /// that panics (`undecided-need`).
+    /// only: no name filter, no `--skip`, `--ignored`, `--list` or
+    /// `--bench`); a check that panics (`undecided-need`).
     ///
     /// The check runs once for each run, before any scenario, and not at all
     /// when no scenario of the directory is tagged with the need, unless
@@ -3395,7 +3449,7 @@ impl Features {
         }
         // A declared need no tag names: judged in a full run only (D139), and
         // only when every file could be read, for the tag may be in the other.
-        let full_run = args.is_none_or(|a| !a.list && !a.ignored && Selection::of(a).is_none());
+        let full_run = args.is_none_or(is_full_run);
         if full_run && readable.len() == files.len() {
             if let Some(f) = host.unused(&tags) {
                 trials.push(refused_folder_trial(watch, f.name, &f.place, &f.message));
@@ -3579,11 +3633,11 @@ impl Features {
     ///  - before every scenario that was to run had run: red (`early-exit`);
     ///  - before a check trial of the runner's own that the selection lets run
     ///    had ended: red (`early-exit`, or `unplaced-manifest` where the run
-    ///    owed a manifest: `.manifest()` asked for one, and the selection left
-    ///    out no scenario that can run);
+    ///    owed a manifest: `.manifest()` asked for one, and the run is a full
+    ///    run);
     ///  - when every such scenario had passed and every such check had ended:
     ///    green, unless the run owed a manifest, which is then not placed
-    ///    (`unplaced-manifest`).
+    ///    (`unplaced-manifest`), or no scenario was to run (`copy-stopped`).
     ///
     /// The copy writes the manifest whole under a pending name beside its
     /// place, and the first process moves it in once the copy has ended as it
@@ -3695,9 +3749,17 @@ impl Features {
         // (working assumption 3 of scope/0.13/FIVE-QUESTIONS.md, accepted by
         // the owner and not a ruling).
         if let Some(r) = recorder {
-            if let Some(Err(fault)) = r.account().map(|text| copy.write_pending(&r.path, &text)) {
-                supervise::say_fault(&r.cwd, &r.place, &fault);
-                code = 101;
+            match r.account(report.conclusion.num_failed) {
+                Account::Whole(text) => {
+                    if let Err(fault) = copy.write_pending(&r.path, &text) {
+                        supervise::say_fault(&r.cwd, &r.place, &fault);
+                        code = 101;
+                    }
+                }
+                // Nothing of this run's is beside the manifest's place: no
+                // pending file was written.
+                Account::Unexplained => supervise::say_withheld(&r.place),
+                Account::None => {}
             }
         }
         end_of_copy(copy, code)
@@ -3779,15 +3841,14 @@ impl Features {
         let dir = this.dir.display().to_string();
         let owed = this.manifest.as_deref().map(place_path);
         let (planned, recorder) = this.build(watch, Some(args));
+        // A run that is not full has no recorder: nothing is written, and
+        // nothing is owed (D134).
+        let whole = is_full_run(args);
+        let recorder = recorder.filter(|_| whole);
         let will_run = |t: &Trial| !args.list && !args.is_filtered_out(t) && !args.is_ignored(t);
         if let Some(copy) = watch.copy {
-            // A full run: every scenario whose row comes from its execution is
-            // to run, and nothing withholds the manifest so far.
-            let every_row = recorder.is_some()
-                && planned
-                    .iter()
-                    .all(|p| p.role != Role::Recorded || will_run(&p.trial));
-            let full = every_row && recorder.as_ref().is_some_and(|r| r.enabled());
+            // Nothing withholds the manifest so far.
+            let full = recorder.as_ref().is_some_and(|r| r.enabled());
             let to_run = planned
                 .iter()
                 .filter(|p| p.role != Role::Check && will_run(&p.trial))
@@ -3799,14 +3860,11 @@ impl Features {
                 .iter()
                 .filter(|p| p.role == Role::Check && will_run(&p.trial))
                 .count();
-            // Every scenario runs and the writer is off (a file that does not
-            // parse, say), or the directory itself is at fault and there is no
-            // writer at all: an early end is still no green run (D134). A
-            // `--list` run is no full run, so it has nothing to withhold.
-            let no_writer = recorder.is_none() && !args.ignored && Selection::of(args).is_none();
-            let withheld = !args.list && ((every_row && !full) || no_writer);
+            // A full run whose writer is off (a file that does not parse,
+            // say), or has none because the directory itself is at fault: an
+            // early end is still no green run (D134).
             let asked = owed.as_deref();
-            let (owed, withheld) = (asked.filter(|_| full), asked.filter(|_| withheld));
+            let (owed, withheld) = (asked.filter(|_| full), asked.filter(|_| whole && !full));
             if let Err(e) = copy.plan(to_run, checks, owed, withheld) {
                 panic!("{e}");
             }

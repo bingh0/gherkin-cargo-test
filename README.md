@@ -524,6 +524,7 @@ sees a success. A process cannot judge its own exit. A second process can.
 | with code 0 before it had counted its tests: `main`, a definer or the check of a need ended it | red, 101: `error[copy-stopped]`, "ended with code 0" |
 | with code 0 between two scenarios or before the first, when not every scenario that was to run had run | red, 101: `error[early-exit]`, "before every scenario had run" |
 | with code 0 when every scenario that was to run had passed, and a check of the runner's own that was to run had not ended | red, 101: `error[early-exit]`, "before every check of the runner had run". Where the run owed a manifest: `error[unplaced-manifest]`, and that line alone |
+| with code 0 when no scenario was to run, every check of the runner's own that was to run had ended, and the run owed no manifest | red, 101: `error[copy-stopped]`, "ended with code 0" |
 | with code 0 when every scenario that was to run had passed, and every such check had ended | green, with no line. Red when the run owed a manifest, which is then not placed (`error[unplaced-manifest]`) |
 
 The line comes from the supervising process, after the copy's own output
@@ -541,9 +542,8 @@ scenarios, such as `counter :: step definitions are complete and unambiguous`.
 Only the checks and the scenarios that the run was to run count: under a name
 filter, `--skip`, `--exact` or cargo-nextest, one that the selection leaves
 out is not waited for. A run owes a manifest when `.manifest(...)` asked for
-one and the selection left out no scenario that can run. Where it left one
-out, an early end is judged as if no manifest was asked for. (A folder with no
-scenario that can run is a case of its own: see [Known limits](#known-limits).)
+one and the run is a [full run](#the-run-manifest). In any other run an early
+end is judged as if no manifest was asked for.
 
 What a project must know:
 
@@ -641,8 +641,8 @@ carries the full rules):
 - **Statuses are run-mode-independent.** `passed`/`failed` come from
   execution; `skipped` (@skip), `unbound` and `unmet` (a scenario tagged
   `@needs:<name>` on a host that lacks the need) come from *registration* — a
-  normal run and an `--include-ignored` run write identical bytes, even
-  though the latter executes parked bodies. `todo` comes from execution
+  normal run and an `--include-ignored` run that passes write identical bytes,
+  even though the latter executes parked bodies. `todo` comes from execution
   too, safely: the @todo inversion runs on every mode, so the row is
   deterministic — `todo` means *declared and still failing*, and a stale
   @todo (one that passes) writes `failed`, so a red run's account explains
@@ -652,10 +652,11 @@ carries the full rules):
   names the format, not the tool: the node sibling writes byte-identical
   accounts. The version bumps only on a change that would mislead a
   version-1 reader.
-- **A partial run places nothing.** The manifest is placed once, at the end
-  of a run in which the outcome of every scenario that can run was observed. A
-  name-filtered, `--skip`, `--list` or `--ignored` run that left such a
-  scenario out leaves the previous manifest untouched. An empty feature
+- **Only a full run places it.** A full run has no name filter, no `--skip`,
+  no `--ignored`, no `--list` and no `--bench`; `--include-ignored` is one.
+  Any other run leaves the previous manifest untouched, also where it left no
+  scenario out. The manifest is placed once, at the end of a run in which the
+  outcome of every scenario that can run was observed. An empty feature
   directory is refused outright (one failing trial naming the path — a
   zero-scenario run must be loud, not a green file). A feature that fails to
   read or parse turns the manifest off entirely: an account omitting its rows
@@ -705,17 +706,29 @@ detached.**
 - **When.** After the copy has ended. So code that reads the manifest inside
   the run that writes it (a step, a cleanup) finds no manifest of this run:
   read it after the test process has ended.
-- **A run with failed scenarios still places it.** What counts is that every
-  outcome was observed: the `failed` rows explain the red.
+- **A red run places it only with a `failed` row.** The `failed` rows explain
+  the red. Where a test of a full run failed and no row reads `failed` (a
+  failing check of 0.12.0: `@only`, a duplicate title in one file, a definer
+  with no feature file, an unused definition, a sentence with no step code; or
+  a test of a parked or unmet scenario that `--include-ignored` made fail), the
+  manifest is withheld, an older one stays, and, where nothing else withholds
+  it, the run says so:
+  `gherkin-cargo-test: the manifest <path> was withheld: the run is red and no
+  row of it reads failed. A manifest already in that place is not this run's.`
+  The manifest is withheld with no such line where every scenario of the folder
+  is unmet, beside a feature file that cannot be parsed, and after a named
+  refusal. It is also withheld without one after a World's `default` panicked,
+  or its `drop` panicked after a step or cleanup had failed: that scenario gets
+  no row, and this holds where another row reads `failed`.
+  One red run places a manifest without such a row: the placing itself turns it
+  red, when the run's own pending file cannot be removed.
 - **An early end places nothing.** A copy that something ended before every
   scenario's outcome was recorded places nothing, and the older manifest
   stays. Where every scenario passed and the manifest still could not be
   placed, the run is red: `error[unplaced-manifest]`.
 - **A named refusal withholds it.** After any [named refusal](#named-refusals)
   in the process, no manifest of that process is placed, and an older manifest
-  stays. A failing check of 0.12.0 (`@only`, a duplicate title in one file, a
-  definer with no feature file, a sentence with no step code) does not
-  withhold it: the run is red and the manifest is placed.
+  stays. The run prints no line about the manifest for it.
 - **A failed placing is red.** `error[manifest-placing-failed]`, with the
   reason the file system gave. It is one line and exit status 101, not a
   failing test. The same name is used, with other words, when the manifest is
@@ -771,8 +784,8 @@ gherkin-cargo-test: features/jobs.feature:7: unmet: "Jobs :: a job runs in a san
   fault in a declaration is refused at the line that calls `.need()`. A check
   that panics has not answered (`error[undecided-need]`). A need that no
   scenario of the folder is tagged with is refused in a full run
-  (`error[unused-need]`). A full run is one with no name filter, no `--skip`,
-  no `--ignored` and no `--list`.
+  (`error[unused-need]`). A [full run](#the-run-manifest) is one with no name
+  filter, no `--skip`, no `--ignored`, no `--list` and no `--bench`.
 - **What a check must not do.** The runner guards against none of these:
   - write to standard output, which `--list` reads: run a program with
     `output()`, not `status()`;
@@ -787,7 +800,8 @@ gherkin-cargo-test: features/jobs.feature:7: unmet: "Jobs :: a job runs in a san
   step code, and that step code counts as used.
 - **`--ignored` and `--include-ignored` do not run an unmet scenario.** Its
   test fails there, with the line above, without `gherkin-cargo-test: `, as
-  its message.
+  its message, so the run is red. Under `--ignored` it places no manifest, and
+  under `--include-ignored` only where a row reads `failed`.
 - **`.every_need_met()`** declares that this host has every need (a CI host
   that must run everything): a check that answers `false` there is red
   (`error[host-lacks-need]`), and no scenario runs.
@@ -878,8 +892,8 @@ better feature files.
 | `<placeholder>` | substituted from the Examples columns — in step text **and** step data tables; every `<name>` must match a column |
 | Steps | `Given` `When` `Then` `And` `But` `*`, followed by step text |
 | Step data tables | `\|` rows after a step attach to it; the step closure receives an **`Option<&DataTable>`** as its last argument |
-| Tags | `@skip` → trial ignored (steps must still bind); `@todo` → inverted: runs, expected to fail (failure printed, gates nothing) — a *passing* @todo fails the run naming the stale tag; `@only` → **rejected loudly** (use `cargo test -- '<filter>'`); the three are **mutually exclusive — combining them is a parse error**; `@needs:<name>` → the scenario needs something of the host ([host needs](#host-needs-a-scenario-this-host-cannot-run)), and combines with the other three; tags on `Feature:` apply to all its scenarios; any other tag is carried on `scenario.tags` with no runtime effect |
-| `# comment` | ignored anywhere |
+| Tags | `@skip` → trial ignored (steps must still bind); `@todo` → inverted: runs, expected to fail (failure printed, gates nothing) — a *passing* @todo fails the run naming the stale tag; `@only` → **rejected loudly** (use `cargo test -- '<filter>'`); the three are **mutually exclusive — combining them is a parse error**; `@needs:<name>` → the scenario needs something of the host ([host needs](#host-needs-a-scenario-this-host-cannot-run)), and combines with the other three; tags on `Feature:` apply to all its scenarios; any other tag is carried on `scenario.tags` with no runtime effect. A tag line holds only tags, each with its own `@`: a word with no `@` refuses the file, in every project, and from a word that begins with `#` the line is a comment (`@needs:x # note`) |
+| `# comment` | a line that begins with `#` is ignored; on a tag line, so is everything from the first word that begins with `#`. A `#` inside a tag (`@a#b`) is part of the tag, and after a step or a title it is part of the text |
 | Feature narrative | the `As a… / I want… / So that…` prose block is ignored |
 
 Table cells honor the Gherkin escapes `\|` (literal pipe), `\\` (literal
@@ -985,6 +999,7 @@ these is a `GherkinSyntaxError` with the offending line number:
 | A `Feature:` with no scenarios | a header plus narrative registers nothing and reads as a passing file — the same vacuous pass, one level up. When a construct near miss emptied the file (`scenario: s`), the error names that line |
 | A step *after* its `Examples:` table | malformed ordering; the step would mis-attach |
 | Tags anywhere but immediately before `Feature:` / `Scenario:` / `Scenario Outline:` | a mis-placed `@skip` would silently not skip |
+| A word with no `@` on a tag line, before any `#` (`@smoke review`, or a line of prose that begins `@skip`) | the words of a sentence would be read as tags, and one that begins `@skip` would park a scenario nobody meant to park |
 | A near-miss semantic tag (`@Skip`, `@SKIP`, `@Only`, …) | would be silently inert |
 | Combined semantic tags (`@skip @todo` on one scenario) | every runner resolves the combination differently (this one would let `@skip` win silently); dialect parity with gherkin-node-test, which rejects these identically |
 | `Rule:` (Gherkin 6) | grouping would be silently flattened |
@@ -999,7 +1014,9 @@ it still can't pass vacuously).
 ## Named refusals
 
 Every refusal added in 0.13.0 carries a short fixed name and, where it has
-one, its place:
+one, its place. The one exception is a
+[word on a tag line that is not a tag](#supported-grammar): the parser refuses
+it with a plain parse error.
 
 ```
 <place>: error[<name>]: <message>
@@ -1055,8 +1072,8 @@ How it arrives depends on where the fault is:
   `--skip`, `--exact`, `--ignored`, `--list`) or under `--bench`, which runs
   no test: the refusal is printed once at the end of the run, and the exit
   status is 101. Two refusals depend on the selection. `unused-need` is judged
-  in a full run only (one with no name filter, `--skip`, `--ignored` or
-  `--list`). `all-unmet` is not said under `--list` and `--bench`, which run
+  in a full run only (one with no name filter, `--skip`, `--ignored`, `--list`
+  or `--bench`). `all-unmet` is not said under `--list` and `--bench`, which run
   nothing and end with exit status 0 over it, nor under `--ignored` and
   `--include-ignored`, where the tests of the unmet scenarios fail themselves.
 
@@ -1077,7 +1094,7 @@ How it arrives depends on where the fault is:
 | `host-lacks-need` | `.every_need_met()` was called and a check answered `false` | give the host what it lacks, or remove the call |
 | `all-unmet` | every scenario of the run, or every scenario a selection reached, needs what this host lacks | run on a host that has the need, or choose other scenarios |
 | `early-exit` | the process ended with code 0 while a scenario was running, after one failed, before every scenario had run, or before every check of the runner's own had run | remove the exit call or, where the line names a scenario, let the step panic |
-| `copy-stopped` | the process that runs the scenarios ended before it finished: another exit code, a signal, an exit with 0 in a run that was red already (after a named refusal or a failed check, for example) or before its tests were counted | find in the output above what ended it |
+| `copy-stopped` | the process that runs the scenarios ended before it finished: another exit code, a signal, an exit with 0 in a run that was red already (after a named refusal or a failed check, for example), before its tests were counted or when no scenario was to run | find in the output above what ended it |
 | `copy-start-failed` | the second process could not start: it reached `run()` in another working folder than the first, cannot read its own, or cannot take the run's file; the temporary folder is inside the project or cannot be written, `GCT_SUPERVISED_RUN` was removed, too many runs started at once, or runs started each other more than 8 deep | fix the cause the message names |
 | `unplaced-manifest` | every scenario that was to run passed, the run [owed a manifest](#a-supervised-run), and it ended before the manifest was placed | let the process end by itself after the last scenario |
 | `manifest-placing-failed` | the finished manifest could not be moved into its place, or it is in its place and the run's pending file could not be removed | make the manifest's path a file in a folder that exists and can be written; in the second case remove the file the line names |
@@ -1178,23 +1195,11 @@ adds nothing against deliberate deception.
 
 - Code that ends the process with code 0 after every scenario passed and
   every check of the runner's own had ended still wins: the run is green,
-  unless it owed a manifest. What the runner judges after its last test
-  is then left out: the name-filter guard.
+  unless it owed a manifest or no scenario was to run.
 - On more than one thread a check of the runner's own can still be running
   when the last scenario passes. The same exit with code 0 is then red in one
   run (`early-exit`) and green in the next. With `--test-threads 1` the checks
   of a feature file end before its scenarios start.
-- Code that ends the process with code 0 while `--list` prints the tests cuts
-  the list short, and the run is green: a `--list` run has nothing to run.
-  A tool that lists the tests first, as cargo-nextest does, then never starts
-  the ones that are missing. (Red only where the whole `--list` run would have
-  replaced the manifest: see "The manifest", below.)
-- In a folder with no scenario that can run, `unplaced-manifest` can name a
-  manifest that the whole run would not have placed either: under `--bench`,
-  and with a selection beside a feature file that does not parse or where
-  every scenario is unmet. A folder that is missing or has no feature file
-  owes a manifest only in a run with no name filter, `--skip`, `--ignored` or
-  `--list`.
 - The scenario named in `early-exit` is the one that was running when the
   process ended. It may not be the one that started the work.
 - An early end is seen by `run()` only, not by `run_with`, `build_trials` or
@@ -1327,9 +1332,8 @@ adds nothing against deliberate deception.
   one was not asked, pass.
 - A check has no time limit. A check that creates what it tests for answers
   yes.
-- A run under a name filter or `--skip` in which every scenario that can run
-  did run places a manifest, with the `unmet` rows. It does not judge
-  `unused-need`, and it names no unmet scenario that the selection left out.
+- A run under a name filter or `--skip` does not judge `unused-need`, and it
+  names no unmet scenario that the selection left out.
 - `--ignored` alone on a folder with no ignored scenario runs nothing and is
   green. `--bench` runs no test. It is green unless a refusal is on record,
   and it is green for a folder whose scenarios are all unmet.
@@ -1339,11 +1343,8 @@ adds nothing against deliberate deception.
 **The manifest** (see
 [When the manifest is placed](#when-the-manifest-is-placed-and-when-it-is-withheld)).
 
-- In a folder where no scenario's row depends on running (every scenario is
-  `@skip` or unbound), a `--list` or `--bench` run, an empty selection and a
-  run that the name-filter guard refuses still replace the manifest.
 - A feature file with a syntax error whose `parses` check a `--skip` leaves
-  out: the run is green and places no manifest.
+  out: the run is green.
 - A relative manifest path and a relative feature folder are resolved once,
   when `run()` builds its trials: a definer or a step that changes the working
   folder changes neither the rows nor the manifest's place. A `main` that changes the
@@ -1380,7 +1381,12 @@ adds nothing against deliberate deception.
   have it cleared, and ends red (`manifest-placing-failed`). Run it again:
   nothing is wrong with the manifest's path, although the line speaks of it.
 - When the copy cannot report a passed scenario (a full disk), its test fails
-  and the run is red, but the row in the pending file says `passed`.
+  and the run is red, but its row reads `passed`. Where another row reads
+  `failed`, that manifest is written under the pending name; with no `failed`
+  row it is withheld.
+- A World whose `drop` panics after the steps passed fails the scenario's test,
+  and the scenario's row still reads `passed`. Where another row reads
+  `failed`, the manifest is placed with both rows.
 - A `main` that returns before it calls `run()` is green, with no manifest.
 
 **Not run.** On Windows and on macOS 0.13.0 has run only in this repository's
