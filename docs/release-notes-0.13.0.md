@@ -34,9 +34,16 @@ does not cover work the step detached.
 - **The run is supervised.** `Features::run()` starts the test binary a second
   time and runs the scenarios in that copy. The first process watches how the
   copy ends. A copy that something ends early is red.
+- **What cannot be written does not change the verdict.** A line of the
+  runner that the standard error does not take is lost, and the run ends with
+  the code it had (one line is left out: a `@todo` scenario whose line cannot be
+  written fails). A run whose copy cannot write its report now stops at that
+  moment, red.
 - **One run for each process.** A second `run()` in one process is refused
   (`second-run`), and the two functions that ran scenarios with nothing
-  supervising, `run_with` and `build_trials`, are no longer public.
+  supervising, `run_with` and `build_trials`, are no longer public. In the
+  first process a panic inside `run()` ends the process at once with status
+  101, so code of `main` after a `catch_unwind` around `run()` does not run.
 - **The manifest is placed, never written over.** The copy writes the manifest
   beside its place as `<manifest>.pending`. The first process moves it in when
   the copy has ended as a complete run does. A run that ends early, and a run
@@ -199,9 +206,9 @@ What turns red, and the fix:
   it has ended
   ([A supervised run](../README.md#a-supervised-run)).
 - **A second `run()` in one process** (from a definer, the check of a need, a
-  step, a thread, or after a caught panic of the first call): `second-run`,
-  exit status 101. In 0.12.0 such a run could be green with scenarios unrun.
-  Fix: call `run()` once, as the last act of `main`, and give each feature
+  step, a thread, or, in the copy, after a caught panic of the first call):
+  `second-run`, exit status 101. In 0.12.0 such a run could be green with
+  scenarios unrun. Fix: call `run()` once, as the last act of `main`, and give each feature
   folder a test target of its own. A call that would have come after the first
   run ended is still never made: a loop that calls `run()` for each folder runs
   the first folder only.
@@ -217,8 +224,8 @@ What turns red, and the fix:
   `not-utf8`, and counts as one error.
 - Add `*.ndjson.pending` and `*.ndjson.pending.*` to `.gitignore`. A run that
   was killed, whose manifest could not be placed, whose copy's end the system
-  did not report (`copy-end-unknown`), whose report of the manifest could not
-  be written (`copy-report-failed`), or that a second call of `run()` ended
+  did not report (`copy-end-unknown`), whose last report could not be written
+  (`copy-report-failed`), or that a second call of `run()` ended
   after the manifest was written, leaves `<manifest>.pending`
   beside the manifest; a run killed, or ended that way, while it writes can
   leave `<manifest>.pending.<id>`. The next run that places the manifest

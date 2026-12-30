@@ -356,10 +356,10 @@ fn the_copy_reports_the_checks_that_are_due_and_each_that_ends() {
         what: Default::default(),
         next: AtomicU64::new(1),
     };
-    copy.plan(2, 3, Some("features/m.ndjson"), None).unwrap();
-    copy.check_ended().unwrap();
-    copy.check_failed("a\nb :: parses").unwrap();
-    copy.check_ended().unwrap();
+    copy.plan(2, 3, Some("features/m.ndjson"), None);
+    copy.check_ended();
+    copy.check_failed("a\nb :: parses");
+    copy.check_ended();
     let written = fs::read_to_string(&path).unwrap();
     let _ = fs::remove_file(&path);
     assert_eq!(
@@ -403,7 +403,7 @@ fn the_plan_and_its_checks_are_one_write() {
         next: AtomicU64::new(1),
     };
     let one_write = |owed, withheld| {
-        copy.plan(2, 3, owed, withheld).unwrap();
+        copy.plan(2, 3, owed, withheld);
         let mut first = [0; 200];
         let size = reader.recv(&mut first).unwrap();
         String::from_utf8_lossy(&first[..size]).into_owned()
@@ -419,24 +419,207 @@ fn the_plan_and_its_checks_are_one_write() {
     );
 }
 
-/// A report that cannot be written is an error, never passed over.
-#[test]
-fn a_report_that_cannot_be_written_is_an_error() {
+/// The variable that gives a child of the test below the report to lose.
+const LOSE: &str = "GCT_TEST_LOSE_REPORT";
+
+/// Make this report where the run's file cannot be written. Never returns
+/// when the runner does what it should.
+fn lose(which: &str) -> ! {
     let path = std::env::temp_dir().join(format!("gct-report-{}", placing::new_run_id()));
     fs::write(&path, "").unwrap();
-    let copy = Copy {
-        file: File::open(&path).unwrap(),
+    let file = File::open(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let copy: &'static Copy = Box::leak(Box::new(Copy {
+        file,
         run_id: placing::new_run_id(),
         folder: String::new(),
         what: Default::default(),
         next: AtomicU64::new(1),
+    }));
+    let check = |body: fn() -> Result<(), libtest_mimic::Failed>| {
+        let trial = crate::Watch::new(Some(copy)).check("checked", body).trial;
+        let mut args = libtest_mimic::Arguments::from_iter(["check", "--test-threads", "1"]);
+        args.quiet = true;
+        let _ = libtest_mimic::run(&args, vec![trial]);
     };
-    let start = copy.start("F :: a");
-    let _ = fs::remove_file(&path);
-    for told in [start.map(drop), copy.ended(1, true), copy.finished(0)] {
-        let why = told.unwrap_err();
-        assert!(why.starts_with("error[copy-report-failed]: "), "{why}");
+    match which {
+        "plan" => copy.plan(1, 0, None, None),
+        "check_failed" => copy.check_failed("checked"),
+        "check_ended" => copy.check_ended(),
+        "start" => drop(copy.start("F :: a")),
+        "ended" => copy.ended(1, true),
+        "finished" => copy.finished(0),
+        "a check that passes" => check(|| Ok(())),
+        "a check that fails" => check(|| Err("it fails".into())),
+        #[cfg(unix)]
+        "a report from a destructor" => report_from_a_destructor(copy),
+        other => panic!("which report is {other}?"),
     }
+    exit(7)
+}
+
+/// What is still to be done at the loss leaves a destructor behind, which the
+/// end of the process runs and which reports again.
+#[cfg(unix)]
+fn report_from_a_destructor(copy: &'static Copy) {
+    struct Reports(&'static Copy);
+    impl Drop for Reports {
+        fn drop(&mut self) {
+            self.0.check_ended();
+            refusal::say_line(REPORTED);
+        }
+    }
+    thread_local!(static REPORTS: std::cell::OnceCell<Reports> = const { std::cell::OnceCell::new() });
+    copy.tell_or(b"refused\n", || {
+        REPORTS.with(|reports| {
+            reports.get_or_init(|| Reports(copy));
+        });
+    });
+}
+
+#[cfg(unix)]
+const REPORTED: &str = "the destructor reported and went on";
+
+/// The thread that found the loss reports again from a destructor that its own
+/// end runs: it is not held, and the process ends with 101 as before.
+#[cfg(unix)]
+#[test]
+fn a_report_from_a_destructor_of_the_ending_thread_returns() {
+    if let Ok(which) = std::env::var(LOSE) {
+        lose(&which);
+    }
+    let out = again(
+        "a_report_from_a_destructor_of_the_ending_thread_returns",
+        "a report from a destructor",
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(101), "{said}");
+    assert!(said.contains(REPORTED), "{said}");
+}
+
+/// A report that cannot be written ends the process with 101, after the line,
+/// which is said once. Each report in a process of its own: this test again.
+#[test]
+fn a_report_that_cannot_be_written_ends_the_process() {
+    if let Ok(which) = std::env::var(LOSE) {
+        lose(&which);
+    }
+    for which in [
+        "plan",
+        "check_failed",
+        "check_ended",
+        "start",
+        "ended",
+        "finished",
+        "a check that passes",
+        "a check that fails",
+    ] {
+        let out = again("a_report_that_cannot_be_written_ends_the_process", which);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(101), "{which}: {said}");
+        let line = "gherkin-cargo-test: error[copy-report-failed]: ";
+        assert_eq!(said.matches(line).count(), 1, "{which}: {said}");
+    }
+}
+
+/// This test binary again, running the one test `name` with `LOSE` set.
+fn again(name: &str, which: &str) -> std::process::Output {
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("supervise::tests::{name}"),
+            "--nocapture",
+        ])
+        .env(LOSE, which)
+        .output()
+        .unwrap()
+}
+
+/// After a report that could not be written, no thread writes to the run's
+/// file again: a later line could be read as a part of the one that was cut. A
+/// socket of datagrams refuses a report longer than it can send and takes the
+/// shorter one that follows, as no file does on demand.
+#[cfg(unix)]
+#[test]
+fn nothing_is_written_after_a_report_that_was_lost() {
+    use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+    const HELD: &str = "the other thread wrote nothing and is held";
+    if std::env::var_os(LOSE).is_some() {
+        let (ours, reader) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let copy: &'static Copy = Box::leak(Box::new(Copy {
+            file: File::from(OwnedFd::from(ours)),
+            run_id: placing::new_run_id(),
+            folder: String::new(),
+            what: Default::default(),
+            next: AtomicU64::new(1),
+        }));
+        // More than any datagram of this system holds by default.
+        copy.tell_or(&vec![b'n'; 4 << 20], || {
+            let (started, starts) = std::sync::mpsc::channel();
+            let other = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                copy.check_ended()
+            });
+            starts.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!other.is_finished(), "it went on");
+            let told = reader.recv(&mut [0; 200]).map_err(|e| e.kind());
+            assert_eq!(told, Err(ErrorKind::WouldBlock));
+            refusal::say_line(HELD);
+        });
+        exit(7)
+    }
+    let out = again("nothing_is_written_after_a_report_that_was_lost", "another");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(101), "{said}");
+    assert!(said.contains(HELD), "{said}");
+}
+
+/// A report that was only half written is not read as whole: a manifest of
+/// fewer bytes than its lengths say, and a last line with no line feed.
+#[test]
+fn a_report_that_was_cut_is_not_said() {
+    // Fewer bytes than the lengths say, to the end of the file.
+    let cut = report("manifest 2 30\n/mrow\nrefused\n");
+    assert_eq!((cut.written, cut.refused), (None, false));
+    // Cut, and later lines where the lengths end in the middle of one.
+    let cut = report("manifest 2 9\n/mrowrefused\nfinished 0\n");
+    assert_eq!(
+        (cut.written, cut.refused, cut.finished),
+        (None, false, None)
+    );
+    // Whole but for the line feed that closes it.
+    assert_eq!(report("manifest 2 3\n/mrow").written, None);
+    let before = "plan 1\nstart 1 F :: a\n";
+    for last in [
+        "refused",
+        "passed 1",
+        "failed 1",
+        "check-ended",
+        "finished 0",
+        "manifest 2 3",
+        "second-run the line",
+    ] {
+        assert_eq!(report(&format!("{before}{last}")), report(before), "{last}");
+    }
+}
+
+/// The copy can empty its run's file, as it opens it, on each system: what it
+/// does after a report it lost. It writes after what the file held.
+#[test]
+fn the_copy_can_empty_the_run_file_it_opened() {
+    let path = std::env::temp_dir().join(format!("gct-empty-{}", placing::new_run_id()));
+    fs::write(&path, "head\n").unwrap();
+    let mut file = open_the_run_file(&path).unwrap();
+    file.read_to_end(&mut Vec::new()).unwrap();
+    file.write_all(b"report\n").unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    let emptied = file.set_len(0).map(|()| fs::read(&path).unwrap());
+    drop(file);
+    let _ = fs::remove_file(&path);
+    assert_eq!(written, "head\nreport\n");
+    assert_eq!(emptied.unwrap(), b"");
 }
 
 /// The reason the system gives stands on the line, whatever its own lines.
@@ -544,68 +727,6 @@ fn a_check_trial_reports_its_end_and_its_failure() {
     assert!(failure.contains("it fails"), "{failure}");
     assert!(panic.contains("a check's own panic"), "{panic}");
     assert!(refusal.contains(text), "{refusal}");
-}
-
-/// A check that passed and whose end cannot be reported fails: the supervisor
-/// would count it as one that had not run.
-#[test]
-fn a_check_whose_end_cannot_be_reported_fails() {
-    let dir = std::env::temp_dir().join(format!("gct-check-unsaid-{}", placing::new_run_id()));
-    fs::create_dir(&dir).unwrap();
-    let path = dir.join("run");
-    fs::write(&path, "").unwrap();
-    let copy: &'static Copy = Box::leak(Box::new(Copy {
-        file: File::open(&path).unwrap(),
-        run_id: placing::new_run_id(),
-        folder: String::new(),
-        what: Default::default(),
-        next: AtomicU64::new(1),
-    }));
-    let planned = crate::Watch::new(Some(copy)).check("passes", || Ok(()));
-    let mut args = libtest_mimic::Arguments::from_iter(["check", "--test-threads", "1"]);
-    let log = dir.join("log");
-    args.logfile = Some(log.display().to_string());
-    let conclusion = libtest_mimic::run(&args, vec![planned.trial]);
-    let said = fs::read_to_string(&log).unwrap();
-    let _ = fs::remove_dir_all(&dir);
-    assert_eq!((conclusion.num_passed, conclusion.num_failed), (0, 1));
-    assert!(said.contains("error[copy-report-failed]"), "{said}");
-}
-
-/// A check whose failure cannot be told is not told to have ended either: the
-/// supervisor then counts a check that was due as not ended, and an exit with 0
-/// after it is no green run. A socket of datagrams refuses a report longer
-/// than it can send and takes the shorter one that follows, as no file does on
-/// demand.
-#[cfg(unix)]
-#[test]
-fn a_check_whose_failure_cannot_be_reported_has_not_ended() {
-    use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
-    let (ours, reader) = UnixDatagram::pair().unwrap();
-    reader.set_nonblocking(true).unwrap();
-    let copy: &'static Copy = Box::leak(Box::new(Copy {
-        file: File::from(OwnedFd::from(ours)),
-        run_id: placing::new_run_id(),
-        folder: String::new(),
-        what: Default::default(),
-        next: AtomicU64::new(1),
-    }));
-    // More than any datagram of this system holds by default.
-    let name = "n".repeat(4 << 20);
-    let planned = crate::Watch::new(Some(copy)).check(name, || Err("it fails".into()));
-    let log = std::env::temp_dir().join(format!("gct-check-untold-{}", placing::new_run_id()));
-    // Terse: the other format pads a name, and no padding goes past 65535.
-    let mut args = libtest_mimic::Arguments::from_iter(["check", "--test-threads", "1", "--quiet"]);
-    args.logfile = Some(log.display().to_string());
-    let conclusion = libtest_mimic::run(&args, vec![planned.trial]);
-    let _ = fs::remove_file(&log);
-    assert_eq!(conclusion.num_failed, 1);
-    let mut first = [0; 200];
-    let told = reader
-        .recv(&mut first)
-        .map(|size| String::from_utf8_lossy(&first[..size]).into_owned())
-        .map_err(|e| e.kind());
-    assert_eq!(told, Err(std::io::ErrorKind::WouldBlock));
 }
 
 /// The first line is for this process only when it names it and holds the

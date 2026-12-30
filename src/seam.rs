@@ -4,8 +4,6 @@
 //! docs, and each call says what it is. Ruled by the owner on 2026-12-29: a
 //! project that uses them does so on purpose.
 
-use std::io::Write;
-
 use libtest_mimic::{Arguments, Trial};
 
 use crate::report::RunReport;
@@ -19,11 +17,9 @@ const ONLY_RUN_PLACES: &str = "only run() places a manifest";
 /// error itself, which the harness of a `#[test]` does not capture; a line
 /// that cannot be written is dropped.
 fn say_unsupervised(function: &str) {
-    let _ = writeln!(
-        std::io::stderr(),
-        "{}{function} was called: this part of the run is not supervised. Nothing judges how it ends, and it places no manifest. Only run() gives a verdict.",
-        refusal::PREFIX
-    );
+    refusal::say_own(&format!(
+        "{function} was called: this part of the run is not supervised. Nothing judges how it ends, and it places no manifest. Only run() gives a verdict."
+    ));
 }
 
 impl Features {

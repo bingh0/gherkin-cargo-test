@@ -131,10 +131,6 @@ fn transient_path(real: &Path, run_id: &str) -> PathBuf {
 pub(crate) enum Fault {
     /// The file under the pending name is not the runner's.
     Foreign(PathBuf),
-    /// The copy wrote the pending file and cannot report it to its supervisor:
-    /// what the system said (`copy-report-failed`, not a fault of the
-    /// manifest's place).
-    Report(String),
     /// What the file system said, naming the file.
     Io(String),
     /// The manifest IS in its place; the run's own pending file could not be
@@ -392,7 +388,7 @@ pub(crate) fn place(real: &Path, manifest: &str, run_id: &str) -> Result<(), Fau
 /// The pending file is shared by every run of one manifest, so this call waits
 /// for a file in use, as the others on a shared file do (D173, which amends
 /// D171).
-fn remove_own_pending(real: &Path, run_id: &str) -> Result<(), Fault> {
+pub(crate) fn remove_own_pending(real: &Path, run_id: &str) -> Result<(), Fault> {
     let pending = pending_path(real);
     let own = Pending::Ours(run_id.to_string());
     // What the last try was doing, for the reason of the fault.

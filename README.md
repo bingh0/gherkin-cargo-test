@@ -670,7 +670,9 @@ What supervision does not see is listed under [Known limits](#known-limits).
 (`second-run`). A call that would have come after the first run ended is never
 made, and nothing says so: a loop that calls `run()` for each folder runs the
 first folder only. Call `run()` once, as the last act of `main`, and give each
-feature folder a test target of its own.
+feature folder a test target of its own. In the first process a panic inside
+`run()` ends the process at once with status 101, so code of `main` after a
+`catch_unwind` around `run()` does not run.
 
 ### The feature `unsupervised-test-seam`
 
@@ -787,7 +789,7 @@ detached.**
 - **Ignore two patterns in git**: `*.ndjson.pending` and `*.ndjson.pending.*`.
   A killed run, a failed placing, a second call of `run()` that comes after
   the copy wrote it, an end of the copy that the system does not report
-  (`copy-end-unknown`), or a report of the manifest that cannot be written
+  (`copy-end-unknown`), or a last report that cannot be written
   (`copy-report-failed`) leaves `<manifest>.pending`. A run that is killed, or ended
   by a second call of `run()`, while it writes one of its files can leave
   `<manifest>.pending.<id>`, where
@@ -1171,10 +1173,14 @@ How it arrives depends on where the fault is:
   process; `copy-stopped` lines follow it when the copy cannot take the run's
   file, or when each copy started another. `copy-end-unknown` comes at the end,
   from the supervising process. `copy-report-failed` comes from the copy, when it
-  cannot write to the run's file (a full disk, for one): as the text of a failing
-  test, as a line of the runner's own, or, where the first report of all cannot
-  be written, as a panic before any test, which only the panic hook prints.
-  `copy-stopped` follows it where the copy could not say that it finished.
+  cannot write to the run's file (a full disk, for one): a line of the runner's
+  own, said once, with which the copy ends at that moment, and then
+  `copy-stopped`. The run is red also where another thread was already ending
+  the copy with code 0. Where something holds the copy back for 5 seconds (a
+  thread that keeps the lock of standard error, a destructor that waits for a
+  thread or that takes that long), the copy is aborted: `copy-stopped` names
+  that end (on Windows the exit status is then the abort's code), and the line
+  of `copy-report-failed` may be missing.
 - **Under a selection that leaves the failing test out** (a name filter,
   `--skip`, `--exact`, `--ignored`, `--list`) or under `--bench`, which runs
   no test: the refusal is printed once at the end of the run, and the exit
@@ -1341,6 +1347,9 @@ adds nothing against deliberate deception.
   line of the early end names a failed check. The run is red.
 - The lines about scenarios this host cannot run are printed at the end of the
   run. A run that ends early prints none.
+- A run whose copy cannot write its report ends at that moment: the clean-up of
+  the scenarios still running does not run, and a process that one of them
+  started is left running.
 - An interrupt or a kill that reaches both processes ends them with no line
   from the runner. The run is not green: the system records how the test
   process ended. A signal sent to the supervising process alone leaves the
@@ -1421,12 +1430,12 @@ adds nothing against deliberate deception.
   refusal at a declaration (`.need`), which `main` raises before `run()`: the
   run ends with exit status 101 and no text. A refusal that a step raises and
   does not catch is printed twice, or once under such a hook, and once more
-  where its scenario is `@todo`.
-- A project hook that prints nothing also hides a first report that cannot be
-  written (`copy-report-failed`, raised as a panic before any test). The run is
-  red, and only the `copy-stopped` line stands, which does not name the cause.
-  Where a fault of a feature file or of the folder is on record too, that
-  fault and `copy-report-failed` are printed before it.
+  where its scenario is `@todo`. In the first process, a panic inside `run()`
+  (for one, an argument that is not Unicode) ends the run with exit status 101
+  and, under such a hook, no text.
+- The line that says that a `@todo` scenario failed as declared is printed
+  inside its test. With a standard error that cannot be written, that scenario
+  fails and the run is red.
 - A refusal that a step raises and catches (a registry built inside a step)
   ends `run()` with exit status 101. When no trial of that run failed, the
   runner says the refusal at the end, after "test result: ok", once. When a
@@ -1538,10 +1547,6 @@ adds nothing against deliberate deception.
   or the clock of a shared folder's server is that far from this host's) can
   have it cleared, and ends red (`manifest-placing-failed`). Run it again:
   nothing is wrong with the manifest's path, although the line speaks of it.
-- When the copy cannot report a passed scenario (a full disk), its test fails
-  and the run is red, but its row reads `passed`. Where another row reads
-  `failed`, that manifest is written under the pending name; with no `failed`
-  row it is withheld.
 - A World whose `drop` panics after the steps passed fails the scenario's test,
   and the scenario's row still reads `passed`. Where another row reads
   `failed`, the manifest is placed with both rows.

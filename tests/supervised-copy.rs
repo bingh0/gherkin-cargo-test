@@ -1201,9 +1201,9 @@ fn a_last_report_that_cannot_be_written() {
     );
 }
 
-/// The same fault in the two other places it is seen: a scenario's report
-/// makes its test fail with the text, and no prefix; the report that carries
-/// the manifest is said under the same name, not as a fault of its placing.
+/// The same fault in the two other places it is seen, a scenario's report and
+/// the report that carries the manifest: the copy says the line once and ends
+/// there, and no pending file of this run is left.
 #[cfg(target_os = "linux")]
 fn a_scenario_or_manifest_report_that_cannot_be_written() {
     let p = Project::new(&THREE);
@@ -1228,35 +1228,140 @@ fn a_scenario_or_manifest_report_that_cannot_be_written() {
         }
         green
     };
-    // The first limit, going down, under which a test's own report fails.
+    // The first limit, going down, under which a trial's own report fails.
     let in_a_test = (0..smallest_green("plain"))
         .rev()
         .map(|limit| run("plain", limit))
-        .find(|ran| ran.stdout.contains("FAILED"))
-        .expect("a limit that fails a test");
-    assert_eq!(in_a_test.code, Some(101), "{}", in_a_test.stderr);
+        .find(|ran| !ran.stdout.contains("test result: "))
+        .expect("a limit that ends the run at a trial");
     assert!(
-        in_a_test.stdout.lines().any(|l| l == NO_REPORT),
+        in_a_test.stdout.contains("test The counter ::"),
         "{}",
         in_a_test.stdout
+    );
+    in_a_test.is(
+        101,
+        &[NO_REPORT, &stopped("ended with code 101", " with code 101")],
     );
     // Room for every report but the last byte of the manifest's: the last
     // report, `finished 0` and its line feed, is 11 bytes.
     p.write(MANIFEST, OLDER);
     let limit = smallest_green("manifest") - 12;
     p.write(MANIFEST, OLDER);
+    // A probe of the search whose last report was cut left its pending file.
+    // Which probe came last depends on the length of the project's path.
+    let _ = fs::remove_file(p.dir.join(PENDING));
+    let before = p.files();
     let ran = run("manifest", limit);
     assert!(ran.stdout.contains("test result: ok."), "{}", ran.stdout);
     ran.is(
         101,
-        &[
-            NO_REPORT,
-            NO_REPORT,
-            &stopped("ended with code 101", " with code 101"),
-        ],
+        &[NO_REPORT, &stopped("ended with code 101", " with code 101")],
     );
-    assert_eq!(p.read(MANIFEST), OLDER);
-    assert!(p.dir.join(format!("{MANIFEST}.pending")).exists());
+    assert_eq!(p.files(), before, "the older manifest, and no pending file");
+}
+
+/// Unit E, E4: a report that cannot be written ends the copy red at once, also
+/// where nothing would have said so later. A refusal whose report is lost,
+/// then an exit with 0 after the last scenario; and a first report under a
+/// panic hook that prints nothing.
+#[cfg(target_os = "linux")]
+fn a_report_that_is_lost_ends_the_copy_at_once() {
+    let ignored = |p: &Project, mode: &str| {
+        let mut cmd = p.command_of(std::path::Path::new("env"), mode, &[]);
+        cmd.arg("--ignore-signal=XFSZ")
+            .arg(std::env::current_exe().unwrap())
+            .args(IN_ORDER);
+        p.unread(&mut cmd)
+    };
+    let lines = [NO_REPORT, &stopped("ended with code 101", " with code 101")];
+    let p = Project::new(&[("first", "unreported-refusal"), ("saved", "stall 0")]);
+    let ran = ignored(&p, "plain");
+    ran.is(101, &lines);
+    assert!(
+        !ran.stdout.contains("The counter :: saved ..."),
+        "{}",
+        ran.stdout
+    );
+    let p = Project::new(&THREE);
+    let ran = ignored(&p, "no-first-report quiet-hook");
+    ran.is(101, &lines);
+    assert!(!ran.stdout.contains("test The counter"), "{}", ran.stdout);
+}
+
+/// A thread that is held for good does not keep the copy from its end: one
+/// that holds the lock of standard error, so that the line cannot be said, and
+/// one that a destructor of the copy's exit waits for. The copy is aborted
+/// after a bound.
+#[cfg(target_os = "linux")]
+fn a_lost_report_ends_the_copy_also_where_a_thread_is_held() {
+    let aborted = stopped("was stopped by signal 6", "");
+    for (action, lines) in [
+        ("locked-refusal", vec![aborted.as_str()]),
+        ("joined-refusal", vec![NO_REPORT, aborted.as_str()]),
+    ] {
+        let p = Project::new(&[("first", action)]);
+        let mut cmd = p.command_of(std::path::Path::new("env"), "plain", &[]);
+        cmd.arg("--ignore-signal=XFSZ")
+            .arg(std::env::current_exe().unwrap())
+            .args(IN_ORDER);
+        let ran = within_a_minute(&mut cmd);
+        let mut said = ran.stderr.lines().collect::<Vec<_>>();
+        said.retain(|l| l.starts_with(PREFIX));
+        let lines: Vec<_> = lines.iter().map(|l| format!("{PREFIX}{l}")).collect();
+        assert_eq!(
+            (ran.code, said),
+            (Some(101), lines.iter().map(String::as_str).collect()),
+            "{action}: {}{}",
+            ran.stdout,
+            ran.stderr
+        );
+    }
+}
+
+/// A report that fails while the process is already ending with its own code
+/// (a destructor of the main thread stands for a project's `exit`): the run is
+/// red all the same, and its older manifest stays.
+#[cfg(target_os = "linux")]
+fn a_report_lost_while_the_copy_is_ending_leaves_the_run_red() {
+    let green = stopped("ended with code 0", "");
+    let red = stopped("ended with code 101", " with code 101");
+    for (step, mode, end) in [
+        ("nothing", "late-report", &green),
+        ("nothing", "late-report manifest", &green),
+        ("fail", "late-report manifest", &red),
+    ] {
+        let p = Project::new(&[("one", step)]);
+        p.write(MANIFEST, OLDER);
+        let mut cmd = p.command_of(std::path::Path::new("env"), mode, &[]);
+        cmd.arg("--ignore-signal=XFSZ")
+            .arg(std::env::current_exe().unwrap())
+            .args(IN_ORDER);
+        Ran::of(cmd.output().expect("run env")).is(101, &[NO_REPORT, end]);
+        assert_eq!(p.read(MANIFEST), OLDER, "{step} {mode}");
+    }
+}
+
+/// README, "Known limits": the line of a `@todo` scenario is printed inside
+/// its trial, so a standard error that cannot be written fails the scenario.
+/// This case passes while the limit exists.
+#[cfg(target_os = "linux")]
+fn a_todo_line_that_cannot_be_written_fails_its_scenario() {
+    let p = Project::new(&[("one", "nothing")]);
+    p.write(
+        "features/owed.feature",
+        "Feature: Owed\n\n  @todo\n  Scenario: owed\n    Given it does \"fail\"\n",
+    );
+    p.run("plain", &[]).is(0, &[]);
+    let mut cmd = p.command("plain", &[]);
+    cmd.stderr(full_device());
+    let ran = Ran::of(cmd.output().expect("start a run"));
+    assert_eq!(ran.code, Some(101), "{}", ran.stdout);
+    assert!(
+        ran.stdout.contains("failed printing to stderr"),
+        "{}",
+        ran.stdout
+    );
 }
 
 /// The copy cannot write the manifest whole (the same limit on a file's size):
@@ -2280,6 +2385,107 @@ fn a_notice_that_cannot_be_written_leaves_the_run_red() {
     assert_eq!(p.read(MANIFEST), OLDER);
 }
 
+/// Unit E, E1: the code a run ends with does not depend on whether its
+/// standard error can be written. One row for each road of `run()` that says a
+/// line, each run four times: with the standard error read and with it on a
+/// full device, under a `main` that catches what leaves `run()` and ends
+/// green, and under a plain one.
+#[cfg(target_os = "linux")]
+fn no_line_that_cannot_be_written_changes_the_code() {
+    let full = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full")
+    };
+    let green = || Project::new(&[("one", "nothing")]);
+    let red = || Project::new(&[("one", "fail")]);
+    let tagged = |first: &str| {
+        let p = Project::new(&[("one", first)]);
+        p.write(
+            "features/tagged.feature",
+            "Feature: Tagged\n\n  @needs:absent\n  Scenario: tagged\n    Given it does \"nothing\"\n",
+        );
+        p
+    };
+    let folder_at_the_manifest = || {
+        let p = green();
+        fs::create_dir(p.dir.join(MANIFEST)).unwrap();
+        p.write(&format!("{MANIFEST}/inside"), "x");
+        p
+    };
+    // Its place is a link into a folder that does not exist: not written.
+    let link_to_nowhere = || {
+        let p = green();
+        std::os::unix::fs::symlink("no-such/m.ndjson", p.dir.join(MANIFEST)).unwrap();
+        p
+    };
+    let refused_file = || {
+        let p = green();
+        p.write("features/Aa.feature", "Feature: A\u{200B}\n");
+        p
+    };
+    type Env = fn(&Project) -> Vec<(&'static str, String)>;
+    type Row = (
+        &'static str,
+        Project,
+        &'static str,
+        &'static [&'static str],
+        Env,
+        i32,
+    );
+    let none: Env = |_| Vec::new();
+    let in_project: Env = |p| {
+        fs::create_dir_all(p.dir.join("tmp")).unwrap();
+        vec![("TMPDIR", p.dir.join("tmp").display().to_string())]
+    };
+    // The road, the project, the mode, the arguments, the variables and the
+    // code.
+    #[rustfmt::skip]
+    let rows: Vec<Row> = vec![
+        ("a second filter", green(), "plain", &["a", "b"], none, 2),
+        ("a settings error", green(), "plain", &[],
+            |_| vec![("ABDD_TIME_SCALE", "none".into())], 2),
+        ("the header of a green run", green(), "plain", &[],
+            |_| vec![("ABDD_TIME_SCALE", "2".into())], 0),
+        ("the header of a red run", red(), "plain", &[],
+            |_| vec![("ABDD_TIME_SCALE", "2".into())], 101),
+        ("the note of an unmet scenario", tagged("nothing"), "need manifest", &[], none, 0),
+        ("the note of an empty listing", green(), "plain", &["--list", "no such"], none, 0),
+        ("the filter guard", green(), "plain", &["no such"], none, 101),
+        ("a refusal a step caught", Project::new(&[("one", "refusal")]), "plain", &[], none, 101),
+        ("a refused file left out", refused_file(), "plain", &["counter"], none, 101),
+        ("a manifest that cannot be placed", folder_at_the_manifest(), "manifest", &[], none, 101),
+        ("a manifest that cannot be written", link_to_nowhere(), "manifest", &[], none, 101),
+        ("a temporary folder in the project", green(), "plain", &[], in_project, 101),
+        ("a run's file that cannot be taken", green(), "no-run-file", &[], none, 101),
+        ("an early exit", Project::new(&[("one", "exit 0")]), "plain", &[], none, 101),
+    ];
+    let mut wrong = Vec::new();
+    for (road, p, mode, args, env, code) in rows {
+        for caught in ["", " swallow"] {
+            for written in [true, false] {
+                let mut cmd = p.command(&format!("{mode}{caught}"), args);
+                for (name, value) in env(&p) {
+                    cmd.env(name, value);
+                }
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                if !written {
+                    cmd.stderr(full());
+                }
+                let ran = Ran::of(cmd.output().expect("start a run"));
+                if ran.code != Some(code) {
+                    wrong.push(format!(
+                        "{road}{caught}, written {written}: {:?}, not {code}\n{}",
+                        ran.code, ran.stderr
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// M1 and M4: a red run places its manifest only if a row of it reads
 /// `failed`; one that withholds it for that says so, once.
 fn a_red_run_places_its_manifest_only_with_a_failed_row() {
@@ -2931,36 +3137,125 @@ fn a_second_run_in_the_first_process_only() {
     );
 }
 
-/// A first call that came to its end by a panic in the first process has no
-/// copy that could end the process: the second call says the line itself.
+/// An argument that is not valid UTF-8: `std::env::args()` panics on it, in the
+/// first process, which runs none of the user's code.
 #[cfg(unix)]
-fn a_second_run_after_the_first_call_unwound_in_the_first_process() {
-    use std::os::unix::ffi::OsStrExt;
-    let p = asked(&THREE, "fail", true);
-    let mut cmd = p.command("again-caught", &[]);
-    cmd.arg(std::ffi::OsStr::from_bytes(b"not\xffutf8"));
-    // With a limit: a second call that waits for a copy would never end.
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = cmd.spawn().expect("start a run");
-    let out = child.wait_then_read_within(Duration::from_secs(60));
-    let ran = Ran::of(out.expect("read the run"));
-    refused_once(&ran, &second_run(Some(AGAIN_LINE)));
+fn not_utf8() -> &'static std::ffi::OsStr {
+    std::os::unix::ffi::OsStrExt::from_bytes(b"not\xffutf8")
 }
 
-/// A second call that waits already is woken by the first call's unwinding.
+#[cfg(target_os = "linux")]
+fn full_device() -> fs::File {
+    fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full")
+}
+
+/// The run of a command, with a limit: a process that waits for something that
+/// cannot come would never end.
 #[cfg(unix)]
-fn a_second_run_that_waits_while_the_first_call_unwinds() {
-    use std::os::unix::ffi::OsStrExt;
-    let p = asked(&THREE, "fail", true);
-    let mut cmd = p.command("again-while-unwinding", &[]);
-    cmd.arg(std::ffi::OsStr::from_bytes(b"not\xffutf8"));
+fn within_a_minute(cmd: &mut evidence::Command) -> Ran {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = cmd.spawn().expect("start a run");
     let out = child.wait_then_read_within(Duration::from_secs(60));
-    let ran = Ran::of(out.expect("read the run"));
-    assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+    Ran::of(out.expect("read the run"))
+}
+
+/// An unwinding in the first process ends the process there: a `main` that
+/// catches it and returns cannot turn the run green (no scenario has run).
+#[cfg(unix)]
+fn an_unwinding_in_the_first_process_ends_it() {
+    let p = Project::new(&THREE);
+    for mode in ["swallow", "plain"] {
+        let _ = fs::remove_file(p.dir.join("starts.log"));
+        let mut cmd = p.command(mode, &[]);
+        cmd.arg(not_utf8());
+        let ran = within_a_minute(&mut cmd);
+        assert_eq!(ran.code, Some(101), "{mode}: {}{}", ran.stdout, ran.stderr);
+        // The panic's own message, as the hook prints it, and no line of the
+        // runner.
+        assert!(ran.stderr.contains("panicked at"), "{mode}: {}", ran.stderr);
+        assert!(!ran.stderr.contains("error["), "{mode}: {}", ran.stderr);
+        // No copy was started and no scenario.
+        assert_eq!(ran.stdout, "", "{mode}");
+        assert_eq!(p.read("starts.log"), "start\n", "{mode}");
+        #[cfg(target_os = "linux")]
+        {
+            let mut cmd = p.command(mode, &[]);
+            cmd.arg(not_utf8()).stderr(full_device());
+            let ran = Ran::of(cmd.output().expect("start a run"));
+            assert_eq!(ran.code, Some(101), "{mode}, full: {}", ran.stdout);
+        }
+    }
+    // Under a project hook that prints nothing, nothing at all is said (README,
+    // "Known limits").
+    let _ = fs::remove_file(p.dir.join("starts.log"));
+    let mut cmd = p.command("quiet-hook swallow", &[]);
+    cmd.arg(not_utf8());
+    let ran = within_a_minute(&mut cmd);
+    assert_eq!((ran.code, ran.stderr.as_str()), (Some(101), ""));
+    // With an argument that is text, the same `main` runs as before.
+    let _ = fs::remove_file(p.dir.join("starts.log"));
+    p.run("swallow", &[]).is(0, &[]);
+    assert_eq!(p.read("starts.log"), "start\nstart\n");
+    let red = Project::new(&[("one", "fail")]);
+    red.run("swallow", &[]).is(101, &[]);
+}
+
+/// A first call that unwinds in the first process ends the process: the `main`
+/// that caught it and would call `run()` again is never reached.
+#[cfg(unix)]
+fn a_first_call_that_unwinds_in_the_first_process_makes_no_second() {
+    let p = asked(&THREE, "fail", true);
+    let mut cmd = p.command("again-caught", &[]);
+    cmd.arg(not_utf8());
+    let ran = within_a_minute(&mut cmd);
+    assert_eq!(ran.code, Some(101), "{}{}", ran.stdout, ran.stderr);
+    assert!(ran.stderr.contains("panicked at"), "{}", ran.stderr);
+    assert!(!ran.stderr.contains("error["), "{}", ran.stderr);
+    assert_eq!(ran.stdout, "");
+    assert_eq!(p.read("starts.log"), "start\n");
+}
+
+/// A second call that waits already when the first call unwinds: its line is
+/// said before the process ends.
+#[cfg(unix)]
+fn a_second_run_that_waits_while_the_first_call_unwinds() {
+    let p = asked(&THREE, "fail", true);
     let line = second_run(Some(AGAIN_LINE));
-    assert_eq!(ran.stderr.lines().last(), Some(&*line), "{}", ran.stderr);
+    // The second call is made by a thread that the first call's panic hook
+    // starts and then gives half a second. A loaded machine can let the first
+    // call unwind before the second is on record: that try shows no line, and
+    // the next is made. Each try ends red with the line at most once.
+    for attempt in 1.. {
+        let mut cmd = p.command("again-while-unwinding", &[]);
+        cmd.arg(not_utf8());
+        let ran = within_a_minute(&mut cmd);
+        assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+        let said = ran.stderr.matches("error[second-run]").count();
+        if said == 1 {
+            assert_eq!(ran.stderr.lines().last(), Some(&*line), "{}", ran.stderr);
+            break;
+        }
+        assert_eq!(said, 0, "{}", ran.stderr);
+        assert!(attempt < 5, "the line was never said: {}", ran.stderr);
+    }
+    // The waiting call holds the lock of standard error for good: the line
+    // cannot be said, and the process ends all the same. A try in which the
+    // first call did not have to wait for the lock is taken again.
+    for attempt in 1.. {
+        let mut cmd = p.command("again-while-unwinding locked", &[]);
+        cmd.arg(not_utf8());
+        let started = std::time::Instant::now();
+        let ran = within_a_minute(&mut cmd);
+        assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+        if started.elapsed() >= Duration::from_secs(4) {
+            assert!(!ran.stderr.contains("error[second-run]"), "{}", ran.stderr);
+            break;
+        }
+        assert!(attempt < 5, "the lock was never held: {}", ran.stderr);
+    }
 }
 
 /// Standard error cannot be written where the second call is to be said: the
@@ -2968,25 +3263,26 @@ fn a_second_run_that_waits_while_the_first_call_unwinds() {
 /// it cannot turn the run green.
 #[cfg(target_os = "linux")]
 fn a_second_run_that_cannot_be_said_leaves_the_run_red() {
-    use std::os::unix::ffi::OsStrExt;
-    let full = || {
-        fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/full")
-            .expect("open /dev/full")
-    };
     let p = asked(&[("one", "again")], "fail", true);
     // Said by the supervising process.
     let mut cmd = p.command("swallow", &[]);
-    cmd.stderr(full());
+    cmd.stderr(full_device());
     let ran = Ran::of(cmd.output().expect("start a run"));
     assert_eq!(ran.code, Some(101), "from a step: {}", ran.stdout);
-    // Said by the second call itself, the first call having unwound.
-    let mut cmd = p.command("again-caught swallow", &[]);
-    cmd.arg(std::ffi::OsStr::from_bytes(b"not\xffutf8"));
-    cmd.stdout(Stdio::piped()).stderr(full());
-    let ran = Ran::of(cmd.output().expect("start a run"));
-    assert_eq!(ran.code, Some(101), "after an unwound call: {}", ran.stdout);
+    // A first call that unwinds: the process ends there, and the `main` that
+    // would catch it and call again is not reached. Then the line of a call
+    // that waits, said as the first call unwinds. Each with a limit: a call
+    // that waits for what cannot come would never end.
+    for mode in ["again-caught swallow", "again-while-unwinding"] {
+        // The shell makes the argument of `not_utf8`: `timeout` refuses it.
+        let with_argument = r#"exec "$0" "$(printf 'not\377utf8')""#;
+        let limit = ["60", "sh", "-c", with_argument];
+        let mut cmd = p.command_of(std::path::Path::new("timeout"), mode, &limit);
+        cmd.arg(std::env::current_exe().unwrap());
+        cmd.stderr(full_device());
+        let ran = Ran::of(cmd.output().expect("run timeout"));
+        assert_eq!(ran.code, Some(101), "{mode}: {}", ran.stdout);
+    }
 }
 
 /// The copy cannot report its second call (the system's limit on a file's size
@@ -3420,8 +3716,12 @@ fn main() {
             a_temporary_folder_that_is_a_link,
         ),
         (
-            "a second run after the first call unwound in the first process",
-            a_second_run_after_the_first_call_unwound_in_the_first_process,
+            "a first call that unwinds in the first process makes no second",
+            a_first_call_that_unwinds_in_the_first_process_makes_no_second,
+        ),
+        (
+            "an unwinding in the first process ends it",
+            an_unwinding_in_the_first_process_ends_it,
         ),
         (
             "a second run that waits while the first call unwinds",
@@ -3457,6 +3757,10 @@ fn main() {
             a_notice_that_cannot_be_written_leaves_the_run_red,
         ),
         (
+            "no line that cannot be written changes the code",
+            no_line_that_cannot_be_written_changes_the_code,
+        ),
+        (
             "a copy that ends with another code than it said",
             a_copy_that_ends_with_another_code_than_it_said,
         ),
@@ -3467,6 +3771,22 @@ fn main() {
         (
             "a scenario's or the manifest's report that cannot be written",
             a_scenario_or_manifest_report_that_cannot_be_written,
+        ),
+        (
+            "a report that is lost ends the copy at once",
+            a_report_that_is_lost_ends_the_copy_at_once,
+        ),
+        (
+            "a lost report ends the copy also where a thread is held",
+            a_lost_report_ends_the_copy_also_where_a_thread_is_held,
+        ),
+        (
+            "a report lost while the copy is ending leaves the run red",
+            a_report_lost_while_the_copy_is_ending_leaves_the_run_red,
+        ),
+        (
+            "a todo line that cannot be written fails its scenario",
+            a_todo_line_that_cannot_be_written_fails_its_scenario,
         ),
         (
             "a manifest that cannot be written whole",

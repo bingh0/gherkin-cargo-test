@@ -77,7 +77,8 @@ use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::thread::ThreadId;
 use std::time::{Duration, SystemTime};
 
 use crate::placing::{self, Fault};
@@ -114,20 +115,9 @@ fn one_line(text: &str) -> String {
     text.replace("\r\n", "\\n").replace('\n', "\\n")
 }
 
-/// Print a line of the runner's own on a road of `run()` where nothing may
-/// unwind (a second call; the verdict): a line that cannot be written is
-/// dropped, as in `say_withheld`, and the run ends with the code it had.
-fn say_last(line: &str) {
-    let _ = writeln!(std::io::stderr(), "{}{line}", refusal::PREFIX);
-}
-
 /// Print a line of the runner's own, named and framed.
 fn say(name: RefusalName, place: &Place, message: &str) {
-    eprintln!(
-        "{}{}",
-        refusal::PREFIX,
-        refusal::frame_text(name, place, message)
-    );
+    refusal::say_own(&refusal::frame_text(name, place, message));
 }
 
 // --- One run for each process -----------------------------------------------
@@ -135,18 +125,14 @@ fn say(name: RefusalName, place: &Place, message: &str) {
 /// The calls of `run()` in this process.
 struct Runs {
     called: bool,
-    /// The first call came to its end by a panic: it waits for no copy.
-    unwound: bool,
     /// The line of a later call in a process that is not a copy.
     second: Option<String>,
 }
 
 static RUNS: Mutex<Runs> = Mutex::new(Runs {
     called: false,
-    unwound: false,
     second: None,
 });
-static UNWOUND: Condvar = Condvar::new();
 
 fn runs() -> MutexGuard<'static, Runs> {
     RUNS.lock().unwrap_or_else(|e| e.into_inner())
@@ -155,10 +141,33 @@ fn runs() -> MutexGuard<'static, Runs> {
 /// Held by the first call of `run()`, which leaves it only by a panic.
 pub(crate) struct FirstRun(());
 
+/// An unwinding that would leave `run()` in the first process ends the process
+/// here, red: none of the user's code runs in that `run()`, and a `main` that
+/// caught the panic would end green with no scenario run. In the copy the
+/// unwinding goes on, and the first process judges how the copy ends. The panic
+/// itself was printed by the hook. Decided at the gate on 2026-12-30, under the
+/// rule of the release candidate; not the owner's words.
 impl Drop for FirstRun {
     fn drop(&mut self) {
-        runs().unwound = true;
-        UNWOUND.notify_all();
+        // Not yet asked whether this is the copy: the only step before that
+        // question reads the arguments, which panics on a word that is not
+        // Unicode. That is the first process, or a copy whose own path is not
+        // Unicode; 101 either way.
+        if COPY.get().is_some_and(Option::is_some) {
+            return;
+        }
+        // A second call that waits has its line said, as it cannot say it.
+        let line = runs().second.clone();
+        if let Some(line) = line {
+            // The call that waits may hold the lock of standard error for
+            // good: the line is then lost and the process ends all the same.
+            let _ = std::thread::Builder::new().spawn(|| {
+                std::thread::sleep(LAST_BOUND);
+                exit(RED)
+            });
+            refusal::say_own(&line);
+        }
+        exit(RED)
     }
 }
 
@@ -167,9 +176,8 @@ const SECOND_RUN: &str = "run() was called a second time in this process. One pr
 /// The door of `run()`: the first call of this process gets its hold, and a
 /// later one (`second-run`) never returns. In the copy it reports the line and
 /// ends the copy; the supervising process says it. In the first process it
-/// keeps the line and waits, for the first call ends the process and must not
-/// leave its copy behind. Where the first call has unwound instead, no copy of
-/// it is waited for, and the line is said here.
+/// keeps the line and waits, for the first call ends the process (also when it
+/// unwinds, see `FirstRun`) and must not leave its copy behind.
 pub(crate) fn only_run(at: &Location<'_>) -> FirstRun {
     if !std::mem::replace(&mut runs().called, true) {
         return FirstRun(());
@@ -181,19 +189,17 @@ pub(crate) fn only_run(at: &Location<'_>) -> FirstRun {
         SECOND_RUN,
     ));
     if let Some(copy) = this_copy() {
-        if let Err(e) = copy.tell(format!("second-run {line}\n").as_bytes()) {
-            say_last(&line);
-            say_last(&e);
-        }
+        // Where the report cannot be written, this process says the line
+        // itself, and then why.
+        copy.tell_or(format!("second-run {line}\n").as_bytes(), || {
+            refusal::say_own(&line)
+        });
         exit(RED)
     }
-    let mut runs = runs();
-    runs.second.get_or_insert_with(|| line.clone());
-    while !runs.unwound {
-        runs = UNWOUND.wait(runs).unwrap_or_else(|e| e.into_inner());
+    runs().second.get_or_insert(line);
+    loop {
+        std::thread::park();
     }
-    say_last(&line);
-    exit(RED)
 }
 
 // --- The copy's side ----------------------------------------------------------
@@ -242,7 +248,7 @@ fn take_the_file() -> Result<Option<Copy>, String> {
     if fs::metadata(&path).is_ok_and(|meta| !meta.is_file()) {
         return Err(fault(ErrorKind::InvalidInput.into()));
     }
-    let mut file = match OpenOptions::new().read(true).append(true).open(&path) {
+    let mut file = match open_the_run_file(&path) {
         Ok(file) => file,
         // Taken already: this process was started by the copy.
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -264,6 +270,14 @@ fn take_the_file() -> Result<Option<Copy>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(fault(e)),
     }
+}
+
+/// The copy's way to open the run's file: to read its first line, to write its
+/// reports after it (the reading leaves the cursor at the end, and only the
+/// copy writes once it runs) and to empty it (`tell_or`). Not to append:
+/// Windows lets no file that is open to append be emptied.
+fn open_the_run_file(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(path)
 }
 
 /// The run id, the folder's digest and the three of `PARTS` in the first line,
@@ -389,17 +403,58 @@ impl Copy {
         false
     }
 
-    /// One report, written with a single call. The error is a failing
-    /// trial's message or a line at the end: a run whose supervisor cannot be
-    /// told what happened is never green.
-    fn tell(&self, report: &[u8]) -> Result<(), String> {
-        (&self.file).write_all(report).map_err(|e| {
-            refusal::frame_text(
-                RefusalName::CopyReportFailed,
-                &Place::Unplaced,
-                &report_failed(&e.to_string()),
-            )
-        })
+    /// One report, written with a single call. Every report of the copy comes
+    /// through here (`tell_or`): a report that cannot be written ends this
+    /// process at once, so a run whose supervisor cannot be told what happened
+    /// is never green.
+    fn tell(&self, report: &[u8]) {
+        self.tell_or(report, || {});
+    }
+
+    /// `tell`, with what is still to be done where the report cannot be
+    /// written, before the line of it is said.
+    fn tell_or(&self, report: &[u8], before_the_end: impl FnOnce()) {
+        let me = std::thread::current().id();
+        // Held over the write: after a write that failed, no thread writes, so
+        // nothing is read as a part of a report that was cut.
+        let mut lost = LOST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(first) = *lost {
+            drop(lost);
+            // The thread that found it ends the process. It comes here again
+            // only from a destructor that its own end runs.
+            if first == me {
+                return;
+            }
+            loop {
+                std::thread::park();
+            }
+        }
+        let Err(e) = (&self.file).write_all(report) else {
+            return;
+        };
+        *lost = Some(me);
+        drop(lost);
+        // What the file holds is no account of the run now: emptied, it is
+        // judged as a copy that reported nothing, which is red and places no
+        // manifest, however this process comes to end. Another thread may be
+        // ending it with 0 already, so this comes first. Builder's choice, for
+        // review. A file that cannot be emptied stays as it was cut.
+        let _ = self.file.set_len(0);
+        // A thread that is held for good may hold the lock of standard error,
+        // which the line below waits for, or be waited for by a destructor
+        // that the exit runs: neither would end. Only an abort ends the
+        // process then. Builder's choice, for review.
+        let _ = std::thread::Builder::new().spawn(|| {
+            std::thread::sleep(LAST_BOUND);
+            std::process::abort();
+        });
+        before_the_end();
+        refusal::say_own(&refusal::frame_text(
+            RefusalName::CopyReportFailed,
+            &Place::Unplaced,
+            &report_failed(&e.to_string()),
+        ));
+        exit(RED)
     }
 
     /// Before the first trial: how many scenarios this run is to run, the
@@ -415,52 +470,62 @@ impl Copy {
         checks: usize,
         owed: Option<&str>,
         withheld: Option<&str>,
-    ) -> Result<(), String> {
+    ) {
         let owed = owed.map_or_else(String::new, |path| format!(" {}", one_line(path)));
         let withheld =
             withheld.map_or_else(String::new, |path| format!("withheld {}\n", one_line(path)));
-        self.tell(format!("plan {to_run}{owed}\nchecks {checks}\n{withheld}").as_bytes())
+        self.tell(format!("plan {to_run}{owed}\nchecks {checks}\n{withheld}").as_bytes());
     }
 
     /// A check of the runner's own failed: the run is not green, however it
     /// comes to its end (D17). Its name is for the line of an early end.
-    pub(crate) fn check_failed(&self, name: &str) -> Result<(), String> {
-        self.tell(format!("failed-check {}\n", one_line(name)).as_bytes())
+    pub(crate) fn check_failed(&self, name: &str) {
+        self.tell(format!("failed-check {}\n", one_line(name)).as_bytes());
     }
 
     /// A check of the runner's own has ended, however it ended: a run in
     /// which one that was due has not ended is not over (the amendment of
     /// D103).
-    pub(crate) fn check_ended(&self) -> Result<(), String> {
-        self.tell(b"check-ended\n")
+    pub(crate) fn check_ended(&self) {
+        self.tell(b"check-ended\n");
     }
 
     /// A scenario starts; its number names it at its end.
-    pub(crate) fn start(&self, name: &str) -> Result<u64, String> {
+    pub(crate) fn start(&self, name: &str) -> u64 {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
-        self.tell(format!("start {number} {}\n", one_line(name)).as_bytes())?;
-        Ok(number)
+        self.tell(format!("start {number} {}\n", one_line(name)).as_bytes());
+        number
     }
 
-    pub(crate) fn ended(&self, number: u64, passed: bool) -> Result<(), String> {
+    pub(crate) fn ended(&self, number: u64, passed: bool) {
         let how = if passed { "passed" } else { "failed" };
-        self.tell(format!("{how} {number}\n").as_bytes())
+        self.tell(format!("{how} {number}\n").as_bytes());
     }
 
     /// Write the pending file and hand its bytes to the supervisor.
     pub(crate) fn write_pending(&self, manifest: &Path, text: &str) -> Result<(), Fault> {
         let real = placing::real_place(manifest)?;
         placing::write_pending(&real, text, &self.run_id)?;
-        (&self.file)
-            .write_all(&manifest_report(&real, text))
-            .map_err(|e| Fault::Report(e.to_string()))
+        // A run whose report is lost leaves no pending file of its own. A
+        // failure to remove it is not said: the run is red with its line.
+        self.tell_or(&manifest_report(&real, text), || {
+            let _ = placing::remove_own_pending(&real, &self.run_id);
+        });
+        Ok(())
     }
 
     /// The last report: the code this process is about to end with.
-    pub(crate) fn finished(&self, code: i32) -> Result<(), String> {
-        self.tell(format!("finished {code}\n").as_bytes())
+    pub(crate) fn finished(&self, code: i32) {
+        self.tell(format!("finished {code}\n").as_bytes());
     }
 }
+
+/// How long the thread that found the loss has to say its line and to end the
+/// process.
+const LAST_BOUND: Duration = Duration::from_secs(5);
+
+/// The thread of the copy that found that the run's file cannot be written.
+static LOST: Mutex<Option<ThreadId>> = Mutex::new(None);
 
 /// The words of `copy-report-failed` (the owner's accepted draft of
 /// 2026-12-29, open until the final): here and nowhere else.
@@ -483,9 +548,7 @@ fn end_unknown(reason: &str) -> String {
 /// even if something ends the copy before `Features::run` reads the record.
 pub(crate) fn note_refusal() {
     if let Some(Some(copy)) = COPY.get() {
-        // A report that cannot be written leaves the record itself, which
-        // makes a run that reaches its end red.
-        let _ = copy.tell(b"refused\n");
+        copy.tell(b"refused\n");
     }
 }
 
@@ -546,11 +609,9 @@ fn path_from(bytes: &[u8]) -> PathBuf {
 /// The line for a manifest withheld from a red run that no row of it explains
 /// (the owner, 2026-12-29). It has no name. The sentence after the program's
 /// name is for both runners; `manifest` is the manifest's place as a message
-/// names it. A line that cannot be written is dropped: `eprintln!` would
-/// panic out of `run()` in a red run that placed and passed until here, and a
-/// `main` that catches it would end green.
+/// names it.
 pub(crate) fn say_withheld(manifest: &str) {
-    let _ = writeln!(std::io::stderr(), "{}", withheld_line(manifest));
+    refusal::say_line(&withheld_line(manifest));
 }
 
 fn withheld_line(manifest: &str) -> String {
@@ -579,13 +640,6 @@ fn fault_line(cwd: &Path, manifest: &str, fault: &Fault) -> (RefusalName, Place,
                 RefusalName::ForeignPendingFile,
                 Place::File(crate::place_path_from(cwd, path)),
                 FOREIGN_PENDING.to_string(),
-            )
-        }
-        Fault::Report(reason) => {
-            return (
-                RefusalName::CopyReportFailed,
-                Place::Unplaced,
-                report_failed(reason),
             )
         }
         Fault::Io(reason) => (
@@ -1141,7 +1195,7 @@ pub(crate) fn supervise(what: &[String; 3]) -> ! {
     let status = status.unwrap_or_else(|e| start_failed(&e.to_string()));
     // It started, so "no scenario ran" would be untrue.
     let status = status.unwrap_or_else(|e| {
-        say_last(&refusal::frame_text(
+        refusal::say_own(&refusal::frame_text(
             RefusalName::CopyEndUnknown,
             &Place::Unplaced,
             &end_unknown(&e.to_string()),
@@ -1169,7 +1223,7 @@ pub(crate) fn supervise(what: &[String; 3]) -> ! {
         }
     }
     if let Some(line) = &verdict.line {
-        say_last(line);
+        refusal::say_own(line);
     }
     exit(verdict.code)
 }

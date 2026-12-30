@@ -2342,20 +2342,13 @@ impl Watch {
             // A panic is the harness's to report, as it was; the check has
             // failed and ended all the same.
             let outcome = catch_unwind(AssertUnwindSafe(body));
-            let failure_told = if matches!(outcome, Ok(Ok(()))) {
-                Ok(())
-            } else {
-                copy.check_failed(&reported_as)
-            };
-            // A check whose failure could not be told is not told to have
-            // ended: the supervisor then has a check that was due, and an exit
-            // with 0 after it is no green run. An error of a failed check's
-            // report is dropped: the trial fails already.
-            let reported = failure_told.and_then(|()| copy.check_ended());
-            match outcome {
-                Ok(result) => result.and(reported.map_err(Failed::from)),
-                Err(panic) => std::panic::resume_unwind(panic),
+            // A report that cannot be written ends the process: a check whose
+            // failure could not be told is never told to have ended.
+            if !matches!(outcome, Ok(Ok(()))) {
+                copy.check_failed(&reported_as);
             }
+            copy.check_ended();
+            outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         });
         Planned {
             trial,
@@ -2389,15 +2382,12 @@ impl Watch {
         let Some(copy) = self.copy else {
             return body();
         };
-        let number = copy.start(name).map_err(Failed::from)?;
+        let number = copy.start(name);
         // A panic outside the steps (a World's `default`) is the harness's to
         // report, as it was; the scenario has ended all the same.
         let outcome = catch_unwind(AssertUnwindSafe(body));
-        let reported = copy.ended(number, matches!(outcome, Ok(Ok(()))));
-        match outcome {
-            Ok(result) => result.and(reported.map_err(Failed::from)),
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
+        copy.ended(number, matches!(outcome, Ok(Ok(()))));
+        outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 }
 
@@ -3765,7 +3755,10 @@ impl Features {
     ///
     /// ONE RUN FOR EACH PROCESS. A second call of `run()` in one process is
     /// refused (`second-run`, exit status 101). A call that would have come
-    /// after the first run ended is never made, and nothing says so.
+    /// after the first run ended is never made, and nothing says so. In the
+    /// first process a panic inside `run()` ends the process at once with
+    /// status 101, so code of `main` after a `catch_unwind` around `run()`
+    /// does not run.
     ///
     /// The copy writes the manifest whole under a pending name beside its
     /// place, and the first process moves it in once the copy has ended as it
@@ -3781,17 +3774,17 @@ impl Features {
             self.run_as_copy(copy)
         }
         if let Some(refusal) = second_filter_refusal(&argv) {
-            eprintln!("{refusal}");
+            refusal::say_line(&refusal);
             std::process::exit(2);
         }
         // Read here for its own refusals and `--help`, which end the process.
         let _ = Arguments::from_args();
         match harness::run_header() {
             Err(e) => {
-                eprintln!("gherkin-cargo-test: settings error, no trial ran: {e}");
+                refusal::say_own(&format!("settings error, no trial ran: {e}"));
                 std::process::exit(2);
             }
-            Ok(Some(header)) => eprintln!("{header}"),
+            Ok(Some(header)) => refusal::say_line(&header),
             Ok(None) => {}
         }
         // A refusal on record already (raised by the code before the run, and
@@ -3838,14 +3831,14 @@ impl Features {
                 }
                 // A definer's own panic, printed by the hook: the process ends
                 // with 101 when nothing catches it.
-                let _ = copy.finished(101);
+                copy.finished(101);
                 std::panic::resume_unwind(panic)
             }
         };
         // The scenarios this host did not run are named whatever else the run
         // says (D41): no other line of the run does.
         if let (Some(note), false) = (&report.note, args.list) {
-            eprintln!("{note}");
+            refusal::say_line(note);
         }
         if refusal::recorded() > 0 {
             // Raised during the trials (step code that defined a pattern and
@@ -3863,7 +3856,7 @@ impl Features {
         // The note about an empty selection stays after the record: with a
         // refusal on record the selection is not the cause (second read, 1.3).
         if let (Some(note), true) = (&report.note, args.list) {
-            eprintln!("{note}");
+            refusal::say_line(note);
         }
         // libtest's own exit code for a failed run.
         let mut code = if report.conclusion.has_failed() {
@@ -3872,7 +3865,7 @@ impl Features {
             0
         };
         if let Some(refusal) = &report.refusal {
-            eprintln!("{refusal}");
+            refusal::say_line(refusal);
             code = 101;
         }
         // Every scenario and every check trial has ended: the manifest, if
@@ -3930,9 +3923,7 @@ impl Features {
             // file is on record, the record alone makes it red.
             let asked = owed.as_deref();
             let (owed, withheld) = (asked.filter(|_| full), asked.filter(|_| whole && !full));
-            if let Err(e) = copy.plan(to_run, checks, owed, withheld) {
-                panic!("{e}");
-            }
+            copy.plan(to_run, checks, owed, withheld);
         }
         let host = HostReport::of(args, &planned, &dir);
         let trials: Vec<Trial> = planned.into_iter().map(|p| p.trial).collect();
@@ -3943,10 +3934,7 @@ impl Features {
 
 /// End the supervised copy with this code, said to its supervisor first.
 fn end_of_copy(copy: &supervise::Copy, code: i32) -> ! {
-    if let Err(e) = copy.finished(code) {
-        eprintln!("{}{e}", refusal::PREFIX);
-        std::process::exit(101);
-    }
+    copy.finished(code);
     std::process::exit(code)
 }
 

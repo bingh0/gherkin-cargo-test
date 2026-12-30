@@ -1293,27 +1293,35 @@ fn prove_d71_rows() {
     prove_the_other_messages();
 }
 
-/// The `@D175` outline's Rust row, run alone as this binary's own trial. The
-/// register holds the outline by its title, for the sibling's rows, so it
-/// would excuse this row too: a step of it that stopped matching would leave
-/// one more ignored placeholder and a green target. Skipped as
+/// The Rust rows of the outlines of D21 (two), D134 and D175 that are bound
+/// here, each run alone as this binary's own trial. The register holds each
+/// outline by its title, for the sibling's rows, so it would excuse these rows
+/// too: a row whose step lost its definition would leave one more ignored
+/// placeholder and a green target. A child run rather than a check that each
+/// step matches a definition: it also shows that the row passed. Skipped as
 /// `prove_d71_rows` is.
-fn prove_the_d175_rust_row() {
+fn prove_the_rust_rows() {
     let args = libtest_mimic::Arguments::from_args();
     if args.list || args.exact || args.filter.is_some() || !args.skip.is_empty() {
         return;
     }
-    let row = "Runs that end early :: A success exit after one scenario has passed and before the others have run is red: in the Rust runner [3]";
-    let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
-    clean(&mut cmd);
-    let out = cmd.args(["--exact", row]).output().expect("run the row");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if !stdout.contains("test result: ok. 1 passed;") {
-        eprintln!(
-            "features-0.13: the Rust row of the D175 outline did not run and pass:\n{stdout}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        exit(1)
+    for (outline, row) in [
+        ("D21", "The manifest's integrity :: An older manifest survives a run in which something ends the process with a success code while \"the counter is saved\" is running [12]"),
+        ("D21", "The manifest's integrity :: An older manifest survives a run in which the process is killed while \"the counter is saved\" is running [15]"),
+        ("D134", "The manifest's integrity :: A full run that ends with no manifest of its own in place is red when the project asked for one: the Rust runner [2]"),
+        ("D175", "Runs that end early :: A success exit after one scenario has passed and before the others have run is red: in the Rust runner [3]"),
+    ] {
+        let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+        clean(&mut cmd);
+        let out = cmd.args(["--exact", row]).output().expect("run the row");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.contains("test result: ok. 1 passed;") {
+            eprintln!(
+                "features-0.13: the Rust row of the {outline} outline did not run and pass: {row}\n{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            exit(1)
+        }
     }
 }
 
@@ -1444,7 +1452,7 @@ fn main() {
     suite::child_mode();
     evidence::on_panic();
     prove_d71_rows();
-    prove_the_d175_rust_row();
+    prove_the_rust_rows();
     prove_name_cases();
     Features::new("scope/0.13/features")
         .feature("whole-sentence-patterns", whole_sentence_steps)
@@ -1553,8 +1561,9 @@ fn main() {
         // a refused character, one feature name twice and a need are proved by
         // tests/refusal-frame.rs, tests/invisible-characters.rs,
         // `prove_name_cases` and tests/host-needs.rs, and not bound), and of
-        // the D134 outline the Rust runner's row. The JavaScript runner's rows
-        // are the sibling's.
+        // the D134 outline the Rust runner's row. `prove_the_rust_rows` sees
+        // that these three run. The JavaScript runner's rows are the
+        // sibling's.
         .wip_scenarios(
             "manifest-integrity",
             [
@@ -1563,7 +1572,7 @@ fn main() {
             ],
         )
         // The same for D175: the Rust runner's row is bound and run
-        // (`prove_the_d175_rust_row` sees that it does), the rows on Node and
+        // (`prove_the_rust_rows` sees that it does), the rows on Node and
         // on Bun are the sibling's.
         .wip_scenarios(
             "runs-that-end-early",

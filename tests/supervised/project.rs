@@ -133,6 +133,38 @@ pub fn act(action: &str) {
             assert_eq!(text, rest);
         }
         "foreign" => fs::write(PENDING, "my own notes").expect("write"),
+        // The same while the run's file cannot grow: the report of the
+        // refusal cannot be written.
+        #[cfg(target_os = "linux")]
+        "unreported-refusal" => {
+            limit_file_size("0:");
+            act("refusal");
+            limit_file_size("unlimited:");
+        }
+        // The same while another thread holds the lock of standard error for
+        // good: the line cannot be said.
+        #[cfg(target_os = "linux")]
+        "locked-refusal" => {
+            limit_file_size("0:");
+            let (held, holds) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _lock = std::io::stderr().lock();
+                held.send(()).expect("say that it is held");
+                loop {
+                    std::thread::park();
+                }
+            });
+            holds.recv().expect("the lock is held");
+            act("refusal");
+        }
+        // The same where a destructor that the end of the process runs waits
+        // for a thread that comes to report.
+        #[cfg(target_os = "linux")]
+        "joined-refusal" => {
+            limit_file_size("0:");
+            JOINS.with(|joins| joins.replace(Some(Joins)));
+            act("refusal");
+        }
         // A refusal the step catches: on record all the same.
         "refusal" => {
             let caught = catch_unwind(AssertUnwindSafe(|| {
@@ -143,6 +175,19 @@ pub fn act(action: &str) {
         }
         _ => panic!("no action {action}"),
     }
+}
+
+/// The soft limit on the size of a file this process writes, which stands for
+/// a full disk (the signal that would end the process is ignored by whoever
+/// starts it).
+#[cfg(target_os = "linux")]
+fn limit_file_size(soft: &str) {
+    let set = std::process::Command::new("prlimit")
+        .arg(format!("--pid={}", std::process::id()))
+        .arg(format!("--fsize={soft}"))
+        .status()
+        .expect("run prlimit");
+    assert!(set.success(), "set the limit");
 }
 
 /// Fill the pipe of the standard output, whatever it holds on this system: a
@@ -224,6 +269,62 @@ impl Drop for LastWord {
         let e = std::process::Command::new("sh").args(["-c", &code]).exec();
         eprintln!("the last word was not said: {e}");
     }
+}
+
+#[cfg(target_os = "linux")]
+struct Joins;
+
+#[cfg(target_os = "linux")]
+impl Drop for Joins {
+    fn drop(&mut self) {
+        // Started here, after the loss was found: it comes second, always.
+        let _ = std::thread::spawn(|| act("refusal")).join();
+    }
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static JOINS: std::cell::RefCell<Option<Joins>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Dropped by the main thread's exit (the mode `late-report`).
+#[cfg(target_os = "linux")]
+struct TooLate;
+
+#[cfg(target_os = "linux")]
+impl Drop for TooLate {
+    fn drop(&mut self) {
+        limit_file_size("0:");
+        std::thread::spawn(|| act("refusal"));
+        // Until the run's file is empty, which that thread makes it before it
+        // says its line, and then a moment for the line. Bounded, for a runner
+        // that empties nothing.
+        let started = std::time::Instant::now();
+        while !the_run_file_is_empty() && started.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Whether the run's file, which this copy holds open and whose name is gone,
+/// has no bytes.
+#[cfg(target_os = "linux")]
+fn the_run_file_is_empty() -> bool {
+    let open = fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten();
+    open.map(|entry| entry.path()).any(|path| {
+        fs::read_link(&path).is_ok_and(|to| to.to_string_lossy().contains(".run (deleted)"))
+            && fs::metadata(&path).is_ok_and(|meta| meta.len() == 0)
+    })
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static TOO_LATE: std::cell::RefCell<Option<TooLate>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(target_os = "linux")]
@@ -316,9 +417,14 @@ pub fn child_mode() {
         // The first call panics. The panic's hook starts a thread that calls
         // `run()` and gives it time to wait, before the first call unwinds.
         let once = std::sync::Once::new();
+        let locked = mode.contains("locked");
         std::panic::set_hook(Box::new(move |_| {
             once.call_once(|| {
-                std::thread::spawn(|| again());
+                std::thread::spawn(move || {
+                    // The waiting call may hold the lock of standard error.
+                    let _lock = locked.then(|| std::io::stderr().lock());
+                    again()
+                });
                 std::thread::sleep(Duration::from_millis(500));
             })
         }));
@@ -484,6 +590,20 @@ pub fn child_mode() {
     // process.
     if mode.contains("moves-") {
         move_before_the_run(&mode);
+    }
+    // In the copy only: see `TooLate`.
+    #[cfg(target_os = "linux")]
+    if mode.contains("late-report") && std::env::var_os("GCT_SUPERVISED_RUN").is_some() {
+        TOO_LATE.with(|late| late.replace(Some(TooLate)));
+    }
+    // A project hook that prints nothing.
+    if mode.contains("quiet-hook") {
+        std::panic::set_hook(Box::new(|_| {}));
+    }
+    // In the copy only, no file may grow: its first report cannot be written.
+    #[cfg(target_os = "linux")]
+    if mode.contains("no-first-report") && std::env::var_os("GCT_SUPERVISED_RUN").is_some() {
+        limit_file_size("0:");
     }
     // A `main` that catches every panic of the run and ends green.
     if mode.contains("swallow") {
@@ -912,19 +1032,23 @@ pub fn kill(signal: &str, target: &str) {
 /// One trial at a time, in the order of the file.
 pub const IN_ORDER: [&str; 2] = ["--test-threads", "1"];
 
-/// Run until the thread's exit came while the last check trial ran: a loaded
-/// machine can let the copy finish first, and such a try shows nothing.
+/// Run until the thread's exit came while the last check trial ran. Taken
+/// again: a try in which a loaded machine let the copy finish first, which
+/// shows nothing; and one in which the exit came while the exiting scenario
+/// still ran (the thread's sleep is 40 ms, and a loaded machine can hold the
+/// scenario's thread for longer), which shows the case of "an exit with 0
+/// while scenarios run".
 pub fn until_the_exit_came_first(p: &Project, mode: &str, manifest: Option<&str>) -> Ran {
     for _ in 0..10 {
         if let Some(text) = manifest {
             p.write(MANIFEST, text);
         }
         let ran = p.run(mode, &IN_ORDER);
-        if !ran.stdout.contains("test result: ") {
+        if !ran.stdout.contains("test result: ") && !came_while_running(&ran) {
             return ran;
         }
     }
-    panic!("in ten tries the copy always finished before the exit");
+    panic!("in ten tries the exit never came after the last scenario and before the copy's end");
 }
 
 /// Run until the exit of the action `stall` came where the stage wants it:
@@ -950,10 +1074,14 @@ pub fn until_the_exit_came_after(p: &Project, title: &str, cmd: impl Fn() -> Com
         // with its outcome: held at the first one, it has printed none.
         let none = !ran.stdout.lines().any(|line| line.starts_with("test "));
         let held = none || ran.stdout.lines().last().and_then(open) == Some(true);
-        let during = ran.said().iter().any(|l| l.contains(" was running. "));
-        if held && !during {
+        if held && !came_while_running(&ran) {
             return ran;
         }
     }
     panic!("in ten tries the exit never came at the outcome of \"{title}\"");
+}
+
+/// The exit came while a scenario ran: the line says so.
+fn came_while_running(ran: &Ran) -> bool {
+    ran.said().iter().any(|l| l.contains(" was running. "))
 }

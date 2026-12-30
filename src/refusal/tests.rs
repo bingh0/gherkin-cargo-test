@@ -624,3 +624,58 @@ fn a_body_beginning_with_not_a_word_boundary_after_a_flag_group_says_so() {
     // A flag group that is followed by something else says nothing of it.
     assert!(!msg(r"(?i)foo").contains(r"begins with \B"));
 }
+
+/// No line of the runner unwinds: `eprintln!` panics when the write fails, the
+/// panic can leave `run()`, and a `main` that catches it then ends green. Every
+/// line goes through `say_line`. The macro stands only on the lines listed
+/// here, each left on purpose. `src/bin/` is another program; a `tests.rs` is
+/// no part of a run.
+#[test]
+fn no_line_of_the_runner_unwinds() {
+    const LEFT: [(&str, &str); 3] = [
+        // Printed inside a trial: a panic there fails the trial, which is red.
+        (
+            "lib.rs",
+            r#"eprintln!("@todo \"{trial_title}\" fails as declared — gating nothing until it passes: {first}");"#,
+        ),
+        // In a unit test of `lib.rs`.
+        ("lib.rs", "std::io::stderr(),"),
+        // `say_line`, which drops the error.
+        (
+            "refusal.rs",
+            r#"let _ = writeln!(std::io::stderr(), "{line}");"#,
+        ),
+    ];
+    fn walk(dir: &std::path::Path, from: &str, found: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).expect("list the sources") {
+            let path = entry.expect("an entry").path();
+            let name = format!("{from}{}", path.file_name().unwrap().to_string_lossy());
+            if path.is_dir() {
+                if name != "bin" {
+                    walk(&path, &format!("{name}/"), found);
+                }
+            } else if name.ends_with(".rs") && path.file_name() != Some("tests.rs".as_ref()) {
+                let source = std::fs::read_to_string(&path).expect("read a source");
+                for line in source.lines().map(str::trim) {
+                    // `print!` is in `eprint!` too, and `println!` in
+                    // `eprintln!`: every printing macro and every handle of
+                    // the standard error.
+                    let printed = ["print!", "println!", "dbg!", "io::stderr", "io::stdout"]
+                        .iter()
+                        .any(|way| line.contains(way));
+                    if printed && !line.starts_with("//") {
+                        found.push((name.clone(), line.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    walk(&sources, "", &mut found);
+    let mut left = LEFT.map(|(file, line)| (file.to_string(), line.to_string()));
+    // A folder is listed in no fixed order.
+    found.sort();
+    left.sort();
+    assert_eq!(found, left);
+}

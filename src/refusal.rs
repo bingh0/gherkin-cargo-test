@@ -284,16 +284,24 @@ pub(crate) fn unshown_lines() -> Option<String> {
 /// files, D119 names a place). Called before the run exits red.
 pub(crate) fn print_unshown() {
     for text in unshown().drain(..) {
-        say_line(&text);
+        say_own(&text);
     }
 }
 
-/// One of the two functions below says a refusal on a road of `run()`, where
-/// nothing may unwind: a line that cannot be written is dropped, as in
-/// `say_withheld`. `eprintln!` would panic out of `run()` there, and before a
-/// copy is started a `main` that catches it would end green.
-fn say_line(text: &str) {
-    let _ = writeln!(std::io::stderr(), "{PREFIX}{text}");
+/// THE write of a line of the runner to the standard error, whole, as given.
+/// Every line said on a road of `run()` comes through here, in the first
+/// process, in the supervising part and in the copy outside the trials. It
+/// never unwinds: a line that cannot be written is lost, and the run ends with
+/// the code it had. `eprintln!` would panic out of `run()`, and a `main` that
+/// catches that could end green. `no_line_of_the_runner_unwinds` holds the few
+/// places that may use the macro.
+pub(crate) fn say_line(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// `say_line` of a line of the runner's own, which gets the runner's prefix.
+pub(crate) fn say_own(text: &str) {
+    say_line(&format!("{PREFIX}{text}"));
 }
 
 /// What `run()` says before it ends red for the record. With no failed trial of
@@ -313,7 +321,7 @@ pub(crate) fn say_at_the_end(trial_failed: bool) {
     let shown = shown().clone();
     let mut said: HashSet<&str> = shown.iter().map(String::as_str).collect();
     for text in texts.iter().filter(|t| said.insert(t.as_str())) {
-        say_line(text);
+        say_own(text);
     }
 }
 
