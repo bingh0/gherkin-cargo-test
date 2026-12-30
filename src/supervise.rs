@@ -7,8 +7,8 @@
 //! how it ended. The second process is the COPY: it runs the trials as an
 //! unsupervised run did and reports each scenario's start and end, and its
 //! own end, in the run's file. No switch turns this off. Only `run()` is
-//! supervised: `run_with` and `build_trials` leave the trials to the caller's
-//! process.
+//! supervised: the two unsupervised functions (`seam.rs`) leave the trials to
+//! the caller's process.
 //!
 //! The run's file (working assumption 5 of scope/0.13/FIVE-QUESTIONS.md,
 //! accepted by the owner and not a ruling): one for each run, in the system's
@@ -62,6 +62,7 @@
 //! failed-check
 //! check-ended
 //! refused
+//! second-run <the line>
 //! manifest <length of the path> <length of the text>
 //! <the real path><the manifest's text>
 //! finished <exit code>
@@ -70,10 +71,11 @@
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use crate::placing::{self, Fault};
@@ -110,6 +112,13 @@ fn one_line(text: &str) -> String {
     text.replace("\r\n", "\\n").replace('\n', "\\n")
 }
 
+/// Print a line of the runner's own on a road of `run()` where nothing may
+/// unwind (a second call; the verdict): a line that cannot be written is
+/// dropped, as in `say_withheld`, and the run ends with the code it had.
+fn say_last(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{}{line}", refusal::PREFIX);
+}
+
 /// Print a line of the runner's own, named and framed.
 fn say(name: RefusalName, place: &Place, message: &str) {
     eprintln!(
@@ -117,6 +126,72 @@ fn say(name: RefusalName, place: &Place, message: &str) {
         refusal::PREFIX,
         refusal::frame_text(name, place, message)
     );
+}
+
+// --- One run for each process -----------------------------------------------
+
+/// The calls of `run()` in this process.
+struct Runs {
+    called: bool,
+    /// The first call came to its end by a panic: it waits for no copy.
+    unwound: bool,
+    /// The line of a later call in a process that is not a copy.
+    second: Option<String>,
+}
+
+static RUNS: Mutex<Runs> = Mutex::new(Runs {
+    called: false,
+    unwound: false,
+    second: None,
+});
+static UNWOUND: Condvar = Condvar::new();
+
+fn runs() -> MutexGuard<'static, Runs> {
+    RUNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by the first call of `run()`, which leaves it only by a panic.
+pub(crate) struct FirstRun(());
+
+impl Drop for FirstRun {
+    fn drop(&mut self) {
+        runs().unwound = true;
+        UNWOUND.notify_all();
+    }
+}
+
+const SECOND_RUN: &str = "run() was called a second time in this process. One process gives one verdict, so the run is red. Call run() once, as the last act of main, and give each feature folder a test target of its own.";
+
+/// The door of `run()`: the first call of this process gets its hold, and a
+/// later one (`second-run`) never returns. In the copy it reports the line and
+/// ends the copy; the supervising process says it. In the first process it
+/// keeps the line and waits, for the first call ends the process and must not
+/// leave its copy behind. Where the first call has unwound instead, no copy of
+/// it is waited for, and the line is said here.
+pub(crate) fn only_run(at: &Location<'_>) -> FirstRun {
+    if !std::mem::replace(&mut runs().called, true) {
+        return FirstRun(());
+    }
+    let place = refusal::caller_place(at, "call");
+    let line = one_line(&refusal::frame_text(
+        RefusalName::SecondRun,
+        &place,
+        SECOND_RUN,
+    ));
+    if let Some(copy) = this_copy() {
+        if let Err(e) = copy.tell(format!("second-run {line}\n").as_bytes()) {
+            say_last(&line);
+            say_last(&e);
+        }
+        exit(RED)
+    }
+    let mut runs = runs();
+    runs.second.get_or_insert_with(|| line.clone());
+    while !runs.unwound {
+        runs = UNWOUND.wait(runs).unwrap_or_else(|e| e.into_inner());
+    }
+    say_last(&line);
+    exit(RED)
 }
 
 // --- The copy's side ----------------------------------------------------------
@@ -506,6 +581,8 @@ struct Report {
     /// The scenario that failed last.
     failed_last: Option<String>,
     refused: bool,
+    /// The line of a second call of `run()`.
+    second_run: Option<String>,
     failed_check: bool,
     /// How many check trials of the runner's own the run was to run, and how
     /// many of them have ended. A report that does not say (one written
@@ -528,13 +605,11 @@ fn read_report(bytes: &[u8]) -> Report {
         let (word, tail) = line.split_once(' ').unwrap_or((&line, ""));
         match word {
             "plan" => {
-                // More than one only when a `main` calls the runner again
-                // after it caught the first call's panic.
                 let (count, owed) = tail
                     .split_once(' ')
                     .map_or((tail, None), |(count, path)| (count, Some(path)));
                 let count: usize = count.parse().unwrap_or(0);
-                report.to_run = Some(report.to_run.unwrap_or(0) + count);
+                report.to_run = Some(count);
                 report.owed = owed.map(str::to_string);
             }
             "start" => {
@@ -555,10 +630,12 @@ fn read_report(bytes: &[u8]) -> Report {
                     }
                 }
             }
-            // As the plans of two calls add up, so do their checks.
-            "checks" => report.checks += tail.parse().unwrap_or(0),
+            "checks" => report.checks = tail.parse().unwrap_or(0),
             "check-ended" => report.checks_ended += 1,
             "refused" => report.refused = true,
+            "second-run" => {
+                report.second_run.get_or_insert_with(|| tail.to_string());
+            }
             "failed-check" => report.failed_check = true,
             "withheld" => report.withheld = Some(tail.to_string()),
             "manifest" => {
@@ -669,6 +746,15 @@ fn stopped(how: &str, with_code: &str) -> Verdict {
 
 /// The verdict of a run, from what the copy reported and how it ended.
 fn judge(report: &Report, ended: Ended) -> Verdict {
+    // Before everything else: however the copy went on to end, a second call
+    // of `run()` is the one line of the run.
+    if let Some(line) = &report.second_run {
+        return Verdict {
+            code: RED,
+            line: Some(line.clone()),
+            place: false,
+        };
+    }
     let code = match ended {
         Ended::Code(code) => code,
         // D20: red on every operating system alike.
@@ -991,7 +1077,9 @@ pub(crate) fn supervise() -> ! {
         .and_then(|_| file.read_to_end(&mut bytes));
     // A file that cannot be read says nothing, and a run that said nothing is
     // red.
-    let report = read.map_or_else(|_| Report::default(), |_| read_report(&bytes));
+    let mut report = read.map_or_else(|_| Report::default(), |_| read_report(&bytes));
+    // A second call that only this process saw.
+    report.second_run = report.second_run.or_else(|| runs().second.clone());
     let mut verdict = judge(&report, Ended::of(status));
     if verdict.place {
         if let Some(written) = &report.written {
@@ -1003,7 +1091,7 @@ pub(crate) fn supervise() -> ! {
         }
     }
     if let Some(line) = &verdict.line {
-        eprintln!("{}{line}", refusal::PREFIX);
+        say_last(line);
     }
     exit(verdict.code)
 }

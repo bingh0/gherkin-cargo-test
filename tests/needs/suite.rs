@@ -138,20 +138,20 @@ pub fn child_mode() {
     // One process that runs its directory a second time.
     if has("two") {
         for _ in 0..2 {
-            let report = build().run_with(&libtest_mimic::Arguments::from_args());
+            let report = build().__unsupervised_run_with(&libtest_mimic::Arguments::from_args());
             println!("failed: {}", report.conclusion.has_failed());
         }
         exit(0)
     }
     let features = build();
     if has("seam") {
-        let report = features.run_with(&libtest_mimic::Arguments::from_args());
+        let report = features.__unsupervised_run_with(&libtest_mimic::Arguments::from_args());
         println!("refusal: {:?}", report.refusal);
         println!("note: {:?}", report.note);
         exit(0)
     }
     if has("trials") {
-        for t in features.build_trials() {
+        for t in features.__unsupervised_build_trials() {
             println!("trial [{}] {} {}", t.kind(), t.name(), t.has_ignored_flag());
         }
         exit(0)
@@ -195,6 +195,13 @@ impl Suite {
             project,
             spec: String::new(),
         }
+    }
+
+    /// Have the child use an unsupervised function (`seam`, `trials` or
+    /// `two`), and ask for no manifest: only `run()` places one.
+    pub fn unsupervised(mut self, mode: &str) -> Suite {
+        self.spec = self.spec.replace("manifest\n", "");
+        self.say(&[mode])
     }
 
     pub fn say(mut self, line: &[&str]) -> Suite {

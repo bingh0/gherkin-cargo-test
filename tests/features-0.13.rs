@@ -1283,7 +1283,7 @@ fn prove_the_other_messages() {
             .need(name, suite::SANDBOX, "yes")
             .run(&[])
     };
-    let runs: [(&str, String); 6] = [
+    let runs: [(&str, String); 7] = [
         ("not-utf8", {
             let p = project();
             fs::write(p.dir.join("features/ledger.feature"), b"Feature: C\xff\n").expect("write");
@@ -1307,6 +1307,14 @@ fn prove_the_other_messages() {
                 ran.stderr
             );
             all_of(ran)
+        }),
+        ("second-run", {
+            // A step that calls `run()`. The file of the call stands in the
+            // project, so that the message has no sentence about its place.
+            let p = project::Project::new(&[("saved", "again")]);
+            fs::create_dir_all(p.dir.join("tests/supervised")).expect("make the folder");
+            p.write("tests/supervised/project.rs", "");
+            all_of(p.run("plain", &[]))
         }),
         ("manifest-placing-failed", {
             let p = project();

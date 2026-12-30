@@ -82,21 +82,6 @@ fn the_verdict_of_every_way_a_copy_can_end() {
         ("a check due had not run, manifest withheld", format!("{checked}withheld features/m.ndjson\n"), code(0), 101, UNPLACED.into(), false),
         // The copy that ends as it said it would has run every check.
         ("finished green, its checks ended", format!("{checked}check-ended\nfinished 0\n"), code(0), 0, String::new(), false),
-        // A DECLARED LIMIT (README, "An early end"), older than unit X: two
-        // runs at once in one process, and the one that ends first ends the
-        // other. Its word that it finished is taken although the plans were
-        // not carried out, a scenario of the other had failed, or the other
-        // owed a manifest. When these rows turn red the limit is closed: remove
-        // the sentence from the README.
-        ("finished green, another run in the process cut short",
-            "plan 3\nchecks 1\nplan 1\nchecks 1\ncheck-ended\nstart 1 F :: a\npassed 1\nfinished 0\n".into(),
-            code(0), 0, String::new(), false),
-        ("finished green, a scenario of another run had failed",
-            "plan 1\nplan 1\nstart 1 F :: a\nfailed 1\nstart 2 G :: b\npassed 2\nfinished 0\n".into(),
-            code(0), 0, String::new(), false),
-        ("finished green, another run owed a manifest",
-            "plan 1 features/m.ndjson\nplan 1\nstart 1 F :: a\npassed 1\nstart 2 G :: b\npassed 2\nfinished 0\n".into(),
-            code(0), 0, String::new(), false),
         // Between two scenarios: nothing running, none failed, some not run.
         ("some had not run", "plan 3\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, before_scenarios.clone(), false),
         ("some had not run, manifest owed", "plan 3 features/m.ndjson\nstart 1 F :: a\npassed 1\n".into(), code(0), 101, before_scenarios.clone(), false),
@@ -161,6 +146,7 @@ fn the_runs_file_is_read_as_it_was_written() {
             failed_last: None,
             refused: false,
             failed_check: false,
+            second_run: None,
             checks: 0,
             checks_ended: 0,
             written: None,
@@ -277,14 +263,23 @@ fn a_failed_check_and_a_withheld_manifest_are_judged() {
     assert_eq!(judge(&report(&own), code(0)).code, 0);
 }
 
-/// Two calls of the runner in one process (a `main` that caught the first
-/// call's panic): their plans add up.
+/// A second call of `run()` is the one line of the run, however the copy
+/// went on to end and whatever else it reported.
 #[test]
-fn the_plans_of_two_calls_add_up() {
-    let read =
-        report("plan 2\nchecks 4\ncheck-ended\nplan 3\nchecks 1\ncheck-ended\ncheck-ended\n");
-    assert_eq!(read.to_run, Some(5));
-    assert_eq!((read.checks, read.checks_ended), (5, 3));
+fn a_second_run_is_judged_before_everything_else() {
+    let read = report(
+        "plan 1\nrefused\nstart 1 F :: a\nsecond-run the line\nsecond-run a later one\nfinished 0\n",
+    );
+    for ended in [Ended::Code(0), Ended::Code(101), Ended::Signal(Some(9))] {
+        assert_eq!(
+            judge(&read, ended),
+            Verdict {
+                code: 101,
+                line: Some("the line".to_string()),
+                place: false
+            }
+        );
+    }
 }
 
 /// The two forms of `early-exit` about what had not run yet, whole: the text

@@ -59,13 +59,16 @@ pub(crate) enum RefusalName {
     // 11): the sibling's name and words (its D166), which the proposal gives
     // to the sibling only. A placing that fails has no trial left to fail in.
     ManifestPlacingFailed,
+    // Admitted by the owner on 2026-12-29 (unit O): a second call of `run()`
+    // in one process. No row of part A2; this runner's own.
+    SecondRun,
 }
 
 impl RefusalName {
-    /// Every name, in the order of part A2, then the two that are no row of it
+    /// Every name, in the order of part A2, then those that are no row of it
     /// for this runner.
     #[cfg(test)]
-    pub(crate) const ALL: [RefusalName; 20] = [
+    pub(crate) const ALL: [RefusalName; 21] = [
         RefusalName::WholeSentence,
         RefusalName::InvisibleCharacter,
         RefusalName::UndeclaredNeed,
@@ -86,6 +89,7 @@ impl RefusalName {
         RefusalName::DuplicateTestName,
         RefusalName::NotUtf8,
         RefusalName::ManifestPlacingFailed,
+        RefusalName::SecondRun,
     ];
 
     /// The name as users read it, between the brackets of `error[...]`.
@@ -111,6 +115,7 @@ impl RefusalName {
             RefusalName::DuplicateTestName => "duplicate-test-name",
             RefusalName::NotUtf8 => "not-utf8",
             RefusalName::ManifestPlacingFailed => "manifest-placing-failed",
+            RefusalName::SecondRun => "second-run",
         }
     }
 }
@@ -241,6 +246,9 @@ pub(crate) fn mark_shown(text: &str) {
 /// The texts no trial has shown yet, each with the runner's prefix, one per
 /// line, in the order they were put on record; None when there are none. The
 /// texts stay unshown: `run` prints them once at its end (`print_unshown`).
+// For the unsupervised run alone, and for the unit tests of the crate, which
+// the packaged crate runs without the feature too.
+#[cfg(any(test, feature = "unsupervised-test-seam"))]
 pub(crate) fn unshown_lines() -> Option<String> {
     let texts = unshown();
     if texts.is_empty() {
@@ -270,7 +278,7 @@ pub(crate) fn print_unshown() {
 /// printed, once each text, in the order they were put on record (once each
 /// text is the builder's choice, for review); a raised refusal that the code
 /// caught is among them. A text that a check trial showed, one of an earlier
-/// `run_with` too, is left out. Where a trial of this run failed, the run ends
+/// unsupervised run too, is left out. Where a trial of this run failed, the run ends
 /// with a reason already, and only the texts that no trial showed are printed
 /// (`print_unshown`): a refusal that step code caught then stands only where
 /// the panic hook printed it.

@@ -162,7 +162,7 @@ fn child_mode() {
             }));
             exit(0)
         }
-        // A lower-level caller of `build_trials` catches the stop: the
+        // A lower-level caller of `__unsupervised_build_trials` catches the stop: the
         // payload is the refusal's text, and a later run in the process
         // stops again.
         "build-trials" => {
@@ -171,7 +171,7 @@ fn child_mode() {
                     .feature("counter", |reg: &mut StepRegistry<World>| {
                         reg.define(LOOSE, |_, _, _| {});
                     })
-                    .build_trials()
+                    .__unsupervised_build_trials()
             }));
             let payload = match caught {
                 Ok(_) => "built".to_string(),
@@ -184,7 +184,7 @@ fn child_mode() {
             let again = catch_unwind(AssertUnwindSafe(|| {
                 Features::new(&dir)
                     .feature("counter", good_steps)
-                    .build_trials()
+                    .__unsupervised_build_trials()
             }));
             println!(
                 "again: {}",

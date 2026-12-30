@@ -101,7 +101,7 @@ fn steps(reg: &mut StepRegistry<World>) {
     }
 }
 
-/// A `run_with` over a folder of its own whose one scenario fails, on purpose,
+/// A `__unsupervised_run_with` over a folder of its own whose one scenario fails, on purpose,
 /// as a proof of a helper does.
 fn a_failing_run_of_its_own() {
     let args = Arguments::from_iter(["t", "--test-threads=1"]);
@@ -109,7 +109,7 @@ fn a_failing_run_of_its_own() {
         .feature("inner", |r: &mut StepRegistry<World>| {
             r.define_exact("it is wrong", |_, _, _| panic!("wrong on purpose"));
         })
-        .run_with(&args);
+        .__unsupervised_run_with(&args);
     assert!(report.conclusion.has_failed(), "the inner scenario fails");
 }
 
@@ -184,7 +184,7 @@ fn child(case: &str) -> ! {
             .run(),
         "held" => features().wip_scenarios("limits", ["held one"]).run(),
         "run-with" => {
-            let report = features().run_with(&Arguments::from_args());
+            let report = features().__unsupervised_run_with(&Arguments::from_args());
             println!(
                 "run_with: failed={} refusal={}",
                 report.conclusion.num_failed,
@@ -194,13 +194,12 @@ fn child(case: &str) -> ! {
         }
         // The tests run by the caller itself, all of them.
         "own-run" => {
-            let trials = features().build_trials();
+            let trials = features().__unsupervised_build_trials();
             libtest_mimic::run(&Arguments::from_args(), trials).exit()
         }
         "leave-out" => {
             let trials: Vec<Trial> = features()
-                .manifest(MANIFEST)
-                .build_trials()
+                .__unsupervised_build_trials()
                 .into_iter()
                 .filter(|t| !t.name().contains("left out"))
                 .collect();
@@ -227,6 +226,19 @@ fn child(case: &str) -> ! {
             features().run()
         }
         "takes-paths-then-moves" => takes_paths_then_moves(),
+        // A `main` that runs one folder after another.
+        "loop-over-folders" => {
+            #[allow(clippy::never_loop, unreachable_code)]
+            for dir in ["features", "other"] {
+                Features::new(dir).feature("limits", steps).run();
+            }
+            exit(0)
+        }
+        // The seam over a failed scenario, and the report is not read.
+        "unread-report" => {
+            features().__unsupervised_run_with(&Arguments::from_args());
+            exit(0)
+        }
         "main-catches" => {
             let caught = catch_unwind(|| {
                 Features::new("features").feature("limits", loose).run();
@@ -312,6 +324,15 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
             "Feature: Broken\n  Scenario: broken\n    Given x\n    \"\"\"\n",
         )
         .expect("write the broken feature");
+    }
+    // The second folder of `loop-over-folders`, with a broken scenario.
+    if name == "loop" {
+        fs::create_dir(dir.join("other")).expect("make the second folder");
+        fs::write(
+            dir.join("other/limits.feature"),
+            format!("Feature: Other\n{}", scenario("never run", FAILS)),
+        )
+        .expect("write the second folder");
     }
     // The folder of `a_failing_run_of_its_own`.
     fs::create_dir(dir.join("inner")).expect("make the inner folder");
@@ -435,8 +456,8 @@ fn a_panic_on_a_thread_nobody_joined_is_not_seen() {
 }
 
 /// README, "What the JavaScript runner has alone": a scenario that the test
-/// file skips itself (`untagged-skip` there). The run asked for a manifest,
-/// and none is placed.
+/// file skips itself (`untagged-skip` there). This pins the unsupervised seam,
+/// not a public limit: no manifest is placed there.
 fn a_test_file_that_leaves_tests_out_is_not_judged() {
     let scenarios = format!(
         "{}{}",
@@ -454,6 +475,29 @@ fn a_test_file_that_leaves_tests_out_is_not_judged() {
         .map(|e| e.expect("an entry").file_name())
         .collect();
     assert_eq!(left, ["limits.feature"], "no manifest, no pending file");
+}
+
+/// README, "Known limits": a call of `run()` that would have come after the
+/// first run ended is never made, so a loop over folders runs the first one.
+fn a_loop_over_folders_runs_the_first_folder_only() {
+    let ran = run("loop", "loop-over-folders", &scenario("one", NOTHING), &[]);
+    ran.ends(0);
+    ran.names_no_refusal();
+    assert!(ran.stdout.contains("Limits :: one"), "{}", ran.stdout);
+    assert!(!ran.all().contains("never run"), "{}", ran.all());
+}
+
+/// This pins the unsupervised seam, not a public limit: it is why the two
+/// functions are hidden and behind a feature. A failed scenario under
+/// `__unsupervised_run_with` whose report nobody reads ends with 0.
+fn the_seam_is_green_over_a_failed_scenario_when_the_report_is_not_read() {
+    let ran = run("unread", "unread-report", &scenario("one", FAILS), &[]);
+    ran.ends(0);
+    assert!(
+        ran.stdout.contains("test result: FAILED. "),
+        "{}",
+        ran.stdout
+    );
 }
 
 /// README, "What the JavaScript runner has alone": a step defined after
@@ -497,7 +541,8 @@ fn a_refusal_at_a_definition_ends_the_target_also_when_main_catches_it() {
     );
 }
 
-/// README, "Known limits", Refusals: under `run_with` a refusal that a step
+/// This pins the unsupervised seam, not a public limit: under
+/// `__unsupervised_run_with` a refusal that a step
 /// raises and catches leaves the report green.
 fn run_with_is_green_over_a_refusal_that_a_step_caught() {
     let ran = run(
@@ -522,8 +567,9 @@ fn run_with_is_green_over_a_refusal_that_a_step_caught() {
     );
 }
 
-/// README, "What the JavaScript runner has alone": the tests of
-/// `build_trials`, run by the caller, are green over the same refusal.
+/// This pins the unsupervised seam, not a public limit: the tests of
+/// `__unsupervised_build_trials`, run by the caller, are green over the same
+/// refusal.
 fn tests_the_caller_runs_are_green_over_a_refusal_that_a_step_caught() {
     let ran = run(
         "own-run",
@@ -773,7 +819,7 @@ fn main() {
         child(&case);
     }
     evidence::on_panic();
-    let cases: [(&str, fn()); 18] = [
+    let cases: [(&str, fn()); 20] = [
         (
             "a thread still running at the end is not seen",
             a_thread_still_running_at_the_end_is_not_seen,
@@ -785,6 +831,14 @@ fn main() {
         (
             "a test file that leaves tests out is not judged",
             a_test_file_that_leaves_tests_out_is_not_judged,
+        ),
+        (
+            "a loop over folders runs the first folder only",
+            a_loop_over_folders_runs_the_first_folder_only,
+        ),
+        (
+            "the seam is green over a failed scenario when the report is not read",
+            the_seam_is_green_over_a_failed_scenario_when_the_report_is_not_read,
         ),
         (
             "a registry used alone accepts a definition after a lookup",

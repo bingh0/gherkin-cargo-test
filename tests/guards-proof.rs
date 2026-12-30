@@ -41,7 +41,7 @@ fn run(f: Features) -> Conclusion {
         test_threads: Some(1),
         ..Default::default()
     };
-    libtest_mimic::run(&args, f.build_trials())
+    libtest_mimic::run(&args, f.__unsupervised_build_trials())
 }
 
 /// Like `run`, but with `--include-ignored`: parked (ignored) trials execute.
@@ -51,7 +51,7 @@ fn run_include_ignored(f: Features) -> Conclusion {
         include_ignored: true,
         ..Default::default()
     };
-    libtest_mimic::run(&args, f.build_trials())
+    libtest_mimic::run(&args, f.__unsupervised_build_trials())
 }
 
 static DEFER_RAN: AtomicBool = AtomicBool::new(false);
@@ -83,9 +83,9 @@ fn filtered(filter: &str) -> Arguments {
     }
 }
 
-/// Run through `Features::run_with`, which applies the filter guard.
+/// Run through `Features::__unsupervised_run_with`, which applies the filter guard.
 fn guarded(f: Features, args: &Arguments) -> RunReport {
-    f.run_with(args)
+    f.__unsupervised_run_with(args)
 }
 
 /// One printed line per case; every failed expectation is collected.

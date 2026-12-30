@@ -113,7 +113,9 @@ fn an_exit_with_0_after_the_last_scenario() {
     // Every scenario passed and no manifest asked for, and the exit left out
     // a check trial of the runner's own: red (the amendment of D103).
     let p = Project::new(&[("shown", "nothing"), ("saved", "later 0")]).with_a_long_last_check();
-    until_the_exit_came_first(&p, "plain", Some(OLDER))
+    // Come after the long check, the exit is green (D103): such a try, in
+    // which the next trial had started, shows that case and is taken again.
+    until_the_exit_came_before(&p, "plain", "The ledger :: parked")
         .is(101, &[&early_unrun(BEFORE_EVERY_CHECK)]);
     // The same with a manifest asked for: red, that line alone (D134).
     until_the_exit_came_first(&p, "manifest", Some(OLDER)).is(101, &[UNPLACED]);
@@ -1059,8 +1061,9 @@ fn a_pending_name_that_is_not_the_runners() {
     for args in [&["one"][..], &["--list"]] {
         p.run("manifest", args).is(101, &[FOREIGN]);
     }
-    // `run_with` writes nothing and so does not look.
-    p.run("seam manifest", &[]).is(0, &[]);
+    // The unsupervised seam writes nothing and so does not look.
+    p.run("seam", &[])
+        .is(0, &[&unsupervised("__unsupervised_run_with")]);
     assert_eq!(p.files(), before);
 
     // A file that takes the name while the run goes on.
@@ -1438,7 +1441,7 @@ fn untimed(text: &str) -> String {
 }
 
 /// Under every selection the supervised run prints and ends as the same
-/// trials do with no supervisor (`run_with`), and places a manifest only in a
+/// trials do with no supervisor (`__unsupervised_run_with`), and places a manifest only in a
 /// full run.
 fn selections() {
     let p = Project::new(&THREE);
@@ -1468,12 +1471,8 @@ fn selections() {
     for (args, code, places) in table {
         p.write(MANIFEST, OLDER);
         let args: Vec<&str> = IN_ORDER.iter().chain(args).copied().collect();
-        let plain = p.run("seam manifest", &args);
-        assert_eq!(
-            p.read(MANIFEST),
-            OLDER,
-            "{args:?}: `run_with` places nothing"
-        );
+        let plain = p.run("seam", &args).without_the_seams_line();
+        assert_eq!(p.read(MANIFEST), OLDER, "{args:?}: the seam places nothing");
         assert!(
             !p.dir.join(PENDING).exists(),
             "{args:?}: nor a pending file"
@@ -1880,7 +1879,9 @@ fn no_run_that_ends_by_itself_is_turned_red_for_having_nothing_to_run() {
         }
         for args in selections {
             let args: Vec<&str> = IN_ORDER.iter().chain(args).copied().collect();
-            let plain = p.run(&format!("seam {mode}"), &args);
+            let plain = p
+                .run(&format!("seam {mode}"), &args)
+                .without_the_seams_line();
             let ran = p.run(mode, &args);
             assert_eq!(
                 (ran.code, ran.said()),
@@ -2059,6 +2060,272 @@ fn the_helper_gives_up_on_a_pipe_held_after_the_child_has_ended() {
     });
 }
 
+// --- A second `run()` in one process ------------------------------------------
+
+/// The line of `second-run`, word for word, with the place of the call or
+/// without one.
+fn second_run(place: Option<u32>) -> String {
+    let message = "run() was called a second time in this process. One process gives one verdict, so the run is red. Call run() once, as the last act of main, and give each feature folder a test target of its own.";
+    match place {
+        Some(line) => {
+            format!("{PREFIX}tests/supervised/project.rs:{line}: error[second-run]: {message}")
+        }
+        None => format!(
+            "{PREFIX}error[second-run]: {message} The place of this call could not be found."
+        ),
+    }
+}
+
+/// A project whose folder `again`, which the second call asks for, holds a
+/// scenario with this action. `place`: whether the file of the call can be
+/// found from the project's folder.
+fn asked(first: &[Sc], action: &str, place: bool) -> Project {
+    let p = Project::new(first);
+    fs::create_dir_all(p.dir.join("again")).expect("make the folder");
+    p.write(
+        "again/asked.feature",
+        &feature_text("Asked for", &[("asked", action)]),
+    );
+    if place {
+        fs::create_dir_all(p.dir.join("tests/supervised")).expect("make the folder");
+        p.write("tests/supervised/project.rs", "");
+    }
+    p
+}
+
+/// The run is red with that line alone, said once and last, and nothing of
+/// the folder asked for ran.
+#[track_caller]
+fn refused_once(ran: &Ran, line: &str) {
+    assert_eq!(ran.code, Some(101), "{}{}", ran.stdout, ran.stderr);
+    let all = format!("{}{}", ran.stdout, ran.stderr);
+    assert_eq!(all.matches("error[second-run]").count(), 1, "{all}");
+    assert_eq!(ran.stderr.lines().last(), Some(line), "{all}");
+    assert_eq!(all.matches("error[").count(), 1, "no other line: {all}");
+    assert!(!all.contains("Asked for"), "the second run ran: {all}");
+}
+
+/// The selections a second call is made under.
+const SELECTIONS: [&[&str]; 6] = [
+    &[],
+    &["--list"],
+    &["no such scenario"],
+    &["--skip", "one"],
+    &["--exact", "The counter :: one"],
+    &["--ignored"],
+];
+
+fn a_second_run_from_the_code_that_builds_the_trials() {
+    for place in [true, false] {
+        let p = asked(&THREE, "fail", place);
+        p.write("features/zz-late.feature", &feature_text("Late", &THREE));
+        let line = second_run(place.then_some(AGAIN_LINE));
+        for mode in ["again-load", "definer again-caught", "again-check"] {
+            // A need's check runs only where a scenario carries its tag.
+            if mode == "again-check" {
+                p.write(
+                    "features/tagged.feature",
+                    "Feature: Tagged\n\n  @needs:thing\n  Scenario: tagged\n    Given it does \"nothing\"\n",
+                );
+            }
+            for args in SELECTIONS {
+                let ran = p.run(mode, args);
+                refused_once(&ran, &line);
+                assert_eq!(ran.stdout, "", "no trial ran: {mode} {args:?}");
+            }
+            // As cargo-nextest starts a process for a trial.
+            let mut cmd = p.command(mode, &["--exact", "The counter :: one"]);
+            cmd.env("NEXTEST", "1");
+            refused_once(&Ran::of(cmd.output().expect("start a run")), &line);
+        }
+        assert_eq!(p.left_in_tmp(), Vec::<String>::new());
+    }
+}
+
+/// A step that calls `run()` prints `second-run`, not `early-exit`; it takes
+/// a selection that runs the step.
+fn a_second_run_from_a_step() {
+    let p = asked(&[("one", "again")], "fail", true);
+    let line = second_run(Some(AGAIN_LINE));
+    refused_once(&p.run("plain", &[]), &line);
+    refused_once(&p.run("plain", &["--exact", "The counter :: one"]), &line);
+    let mut cmd = p.command("plain", &["--exact", "The counter :: one"]);
+    cmd.env("NEXTEST", "1");
+    refused_once(&Ran::of(cmd.output().expect("start a run")), &line);
+    // Under `--list` no step runs, and no second call is made.
+    p.run("plain", &["--list"]).is(0, &[]);
+}
+
+/// A thread of `main` that calls `run()` while the first run has not ended:
+/// red at each delay, with one line.
+fn a_second_run_from_a_thread() {
+    for after in ["0", "20", "200", "600"] {
+        // Both folders take long: the thread's call can come first, and the
+        // process must still be there when `main` comes to its own.
+        let p = asked(&[("one", "doze 30000")], "doze 30000", true);
+        let began = Instant::now();
+        let mut cmd = p.command("again-thread", &[]);
+        cmd.env("GCT_AGAIN_AFTER", after);
+        let ran = Ran::of(cmd.output().expect("start a run"));
+        // At a short delay the thread can be the first to call, and then
+        // `main`'s call is the second one: either way one line and no green.
+        assert_eq!(ran.code, Some(101), "{after}: {}{}", ran.stdout, ran.stderr);
+        assert_eq!(
+            ran.stderr.matches("error[second-run]").count(),
+            1,
+            "{after}: {}",
+            ran.stderr
+        );
+        assert!(began.elapsed() < Duration::from_secs(20), "{after}");
+    }
+}
+
+/// A second call that only the first process makes: it keeps the line, waits
+/// for its copy, and says it at the end.
+fn a_second_run_in_the_first_process_only() {
+    let p = asked(&[("one", "doze 1500")], "fail", true);
+    let mut cmd = p.command("again-first-process", &[]);
+    cmd.env("GCT_AGAIN_AFTER", "300");
+    let ran = Ran::of(cmd.output().expect("start a run"));
+    refused_once(&ran, &second_run(Some(AGAIN_LINE)));
+    assert!(
+        ran.stdout.contains("test result: ok. "),
+        "the copy was left behind: {}",
+        ran.stdout
+    );
+}
+
+/// A first call that came to its end by a panic in the first process has no
+/// copy that could end the process: the second call says the line itself.
+#[cfg(unix)]
+fn a_second_run_after_the_first_call_unwound_in_the_first_process() {
+    use std::os::unix::ffi::OsStrExt;
+    let p = asked(&THREE, "fail", true);
+    let mut cmd = p.command("again-caught", &[]);
+    cmd.arg(std::ffi::OsStr::from_bytes(b"not\xffutf8"));
+    // With a limit: a second call that waits for a copy would never end.
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = cmd.spawn().expect("start a run");
+    let out = child.wait_then_read_within(Duration::from_secs(60));
+    let ran = Ran::of(out.expect("read the run"));
+    refused_once(&ran, &second_run(Some(AGAIN_LINE)));
+}
+
+/// A second call that waits already is woken by the first call's unwinding.
+#[cfg(unix)]
+fn a_second_run_that_waits_while_the_first_call_unwinds() {
+    use std::os::unix::ffi::OsStrExt;
+    let p = asked(&THREE, "fail", true);
+    let mut cmd = p.command("again-while-unwinding", &[]);
+    cmd.arg(std::ffi::OsStr::from_bytes(b"not\xffutf8"));
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = cmd.spawn().expect("start a run");
+    let out = child.wait_then_read_within(Duration::from_secs(60));
+    let ran = Ran::of(out.expect("read the run"));
+    assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+    let line = second_run(Some(AGAIN_LINE));
+    assert_eq!(ran.stderr.lines().last(), Some(&*line), "{}", ran.stderr);
+}
+
+/// Standard error cannot be written where the second call is to be said: the
+/// line does not unwind out of `run()`, so a `main` that catches what leaves
+/// it cannot turn the run green.
+#[cfg(target_os = "linux")]
+fn a_second_run_that_cannot_be_said_leaves_the_run_red() {
+    use std::os::unix::ffi::OsStrExt;
+    let full = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full")
+    };
+    let p = asked(&[("one", "again")], "fail", true);
+    // Said by the supervising process.
+    let mut cmd = p.command("swallow", &[]);
+    cmd.stderr(full());
+    let ran = Ran::of(cmd.output().expect("start a run"));
+    assert_eq!(ran.code, Some(101), "from a step: {}", ran.stdout);
+    // Said by the second call itself, the first call having unwound.
+    let mut cmd = p.command("again-caught swallow", &[]);
+    cmd.arg(std::ffi::OsStr::from_bytes(b"not\xffutf8"));
+    cmd.stdout(Stdio::piped()).stderr(full());
+    let ran = Ran::of(cmd.output().expect("start a run"));
+    assert_eq!(ran.code, Some(101), "after an unwound call: {}", ran.stdout);
+}
+
+/// The copy cannot report its second call (the system's limit on a file's size
+/// stands for a full disk): it says the line and why, and ends red.
+#[cfg(target_os = "linux")]
+fn a_second_run_that_cannot_be_reported() {
+    let p = asked(&[("one", "again")], "fail", true);
+    let line = second_run(Some(AGAIN_LINE));
+    let run = |limit: usize| {
+        let mut cmd = p.command_of(std::path::Path::new("env"), "plain", &[]);
+        cmd.args(["--ignore-signal=XFSZ", "prlimit"])
+            .arg(format!("--fsize={limit}"))
+            .arg(std::env::current_exe().unwrap())
+            .args(IN_ORDER);
+        let _ = fs::remove_file(p.dir.join("starts.log"));
+        Ran::of(cmd.output().expect("run env"))
+    };
+    // The smallest limit under which the copy's report of the call fits.
+    let cannot = "cannot report to its supervisor";
+    let (mut cut, mut whole) = (0, 4096);
+    refused_once(&run(whole), &line);
+    while whole - cut > 1 {
+        let limit = (cut + whole) / 2;
+        let ran = run(limit);
+        if ran.stderr.contains("error[second-run]") && !ran.stderr.contains(cannot) {
+            whole = limit;
+        } else {
+            cut = limit;
+        }
+    }
+    // One byte less: that report alone is cut short.
+    let ran = run(cut);
+    let why = format!(
+        "{PREFIX}the runner cannot report to its supervisor, so this run cannot be judged: File too large (os error 27)"
+    );
+    assert_eq!(ran.code, Some(101), "{}{}", ran.stdout, ran.stderr);
+    let lines: Vec<&str> = ran.stderr.lines().collect();
+    assert!(
+        lines.windows(2).any(|w| w == [&*line, &*why]),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        lines
+            .last()
+            .is_some_and(|l| l.contains("error[copy-stopped]") && l.contains("with code 101")),
+        "{}",
+        ran.stderr
+    );
+}
+
+/// A second run beside a manifest places none: the older one stays, and the
+/// pending file of the run that the copy finished is left.
+fn a_second_run_beside_a_manifest() {
+    let p = asked(&[("one", "doze 1500")], "fail", true);
+    p.write(MANIFEST, OLDER);
+    let mut cmd = p.command("again-first-process manifest", &[]);
+    cmd.env("GCT_AGAIN_AFTER", "300");
+    let ran = Ran::of(cmd.output().expect("start a run"));
+    refused_once(&ran, &second_run(Some(AGAIN_LINE)));
+    assert_eq!(p.read(MANIFEST), OLDER);
+    let pending = p.read(&format!("{MANIFEST}.pending"));
+    assert!(pending.contains("\"status\":\"passed\""), "{pending}");
+}
+
+fn one_run_is_not_refused() {
+    // On a thread that is joined.
+    let p = asked(&THREE, "nothing", true);
+    p.run("on-a-thread", &[]).is(0, &[]);
+    // After the unsupervised seam has run in the same process. The line
+    // appears twice: `main` runs in both processes.
+    let line = unsupervised("__unsupervised_run_with");
+    p.run("seam-then-run", &[]).is(0, &[&line, &line]);
+}
+
 fn main() {
     stuck_mode();
     child_mode();
@@ -2175,6 +2442,21 @@ fn main() {
         ),
         ("one process for each trial", one_process_for_each_trial),
         (
+            "a second run from the code that builds the trials",
+            a_second_run_from_the_code_that_builds_the_trials,
+        ),
+        ("a second run from a step", a_second_run_from_a_step),
+        ("a second run from a thread", a_second_run_from_a_thread),
+        (
+            "a second run in the first process only",
+            a_second_run_in_the_first_process_only,
+        ),
+        (
+            "a second run beside a manifest",
+            a_second_run_beside_a_manifest,
+        ),
+        ("one run is not refused", one_run_is_not_refused),
+        (
             "the helper gives up on a run that does not end",
             the_helper_gives_up_on_a_run_that_does_not_end,
         ),
@@ -2219,6 +2501,14 @@ fn main() {
             a_temporary_folder_that_is_a_link,
         ),
         (
+            "a second run after the first call unwound in the first process",
+            a_second_run_after_the_first_call_unwound_in_the_first_process,
+        ),
+        (
+            "a second run that waits while the first call unwinds",
+            a_second_run_that_waits_while_the_first_call_unwinds,
+        ),
+        (
             "a placing fault of several lines",
             a_placing_fault_of_several_lines,
         ),
@@ -2226,6 +2516,14 @@ fn main() {
     #[cfg(target_os = "linux")]
     cases.extend([
         ("a wait that fails", a_wait_that_fails as fn()),
+        (
+            "a second run that cannot be said",
+            a_second_run_that_cannot_be_said_leaves_the_run_red,
+        ),
+        (
+            "a second run that cannot be reported",
+            a_second_run_that_cannot_be_reported,
+        ),
         ("a variable given twice", a_variable_given_twice),
         (
             "a working folder that cannot be read",

@@ -805,7 +805,7 @@ fn a_nextest_process_whose_scenario_is_unmet_after_all_is_red() {
 
 /// D50: one need has one answer in one process.
 fn a_need_that_answers_twice_differently_in_one_process_is_refused() {
-    let s = two("turn").say(&["two"]);
+    let s = two("turn").unsupervised("two");
     let ran = s.run(&[]);
     let said = format!("{LINE_8}: error[duplicate-need]: the need \"sandbox\" is declared a second time; the first declaration is at {LINE_8}. A need has one declaration: keep one.");
     assert_eq!(
@@ -823,7 +823,7 @@ fn a_need_that_answers_twice_differently_in_one_process_is_refused() {
         .collect();
     assert_eq!(failed, ["failed: false", "failed: true"], "{}", ran.stdout);
     // The same answer twice is one declaration.
-    let ran = two("yes").say(&["two"]).run(&[]);
+    let ran = two("yes").unsupervised("two").run(&[]);
     assert_eq!(times(&ran, "failed: false"), 2, "{}", ran.stdout);
 }
 
@@ -1144,7 +1144,7 @@ fn all_unmet_is_not_claimed_beside_a_file_that_gave_no_scenarios() {
 // --- The entry points below run() -----------------------------------------------------------
 
 fn run_with_reports_what_run_prints() {
-    let s = two("no").say(&["seam"]);
+    let s = two("no").unsupervised("seam");
     let ran = s.run(&["confined"]);
     let line = all_unmet(
         " under the name filter \"confined\"",
@@ -1175,7 +1175,7 @@ fn run_with_reports_what_run_prints() {
 fn build_trials_gives_the_trials_of_a_full_run() {
     let ran = two("no")
         .need("administrator", "Only an administrator may.", "no")
-        .say(&["trials"])
+        .unsupervised("trials")
         .run(&[]);
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);
     for line in [

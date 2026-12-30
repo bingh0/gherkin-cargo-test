@@ -125,7 +125,7 @@ fn every_name_is_defined_once_in_the_grammar_tools_are_given() {
         );
     }
     // A2's rows whose runner is both or gct (1, 5-10, 12, 13, 17-20, 22-24,
-    // 32, 34), not-utf8, and the sibling's manifest-placing-failed.
+    // 32, 34), not-utf8, the sibling's manifest-placing-failed, and second-run.
     let expected = [
         "whole-sentence",
         "invisible-character",
@@ -147,6 +147,7 @@ fn every_name_is_defined_once_in_the_grammar_tools_are_given() {
         "duplicate-test-name",
         "not-utf8",
         "manifest-placing-failed",
+        "second-run",
     ];
     assert_eq!(names, expected);
 }

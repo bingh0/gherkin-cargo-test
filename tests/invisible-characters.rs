@@ -441,7 +441,13 @@ fn child_mode() {
         .filter_map(|n| n.strip_suffix(".feature").map(str::to_string))
         .collect();
     stems.sort();
-    let mut features = gherkin_cargo_test::Features::new(".").manifest("../manifest.ndjson");
+    let mut features = gherkin_cargo_test::Features::new(".");
+    // Only `run()` places a manifest: the unsupervised seam asks for none.
+    if std::env::var_os("GCT_INVISIBLE_CHARACTERS_TWO").is_none()
+        && std::env::var_os("GCT_INVISIBLE_CHARACTERS_REPORT").is_none()
+    {
+        features = features.manifest("../manifest.ndjson");
+    }
     for stem in stems {
         let name = stem.clone();
         features = features.feature(
@@ -467,7 +473,7 @@ fn child_mode() {
             filter: if ran { None } else { Some("Other one".into()) },
             ..libtest_mimic::Arguments::default()
         };
-        let _ = features.run_with(&args);
+        let _ = features.__unsupervised_run_with(&args);
         gherkin_cargo_test::Features::new("../g")
             .feature("clean", |reg: &mut gherkin_cargo_test::StepRegistry<()>| {
                 reg.define(r"^(.*)$", |_, _, _| {});
@@ -475,12 +481,12 @@ fn child_mode() {
             .run()
     }
     if std::env::var_os("GCT_INVISIBLE_CHARACTERS_REPORT").is_some() {
-        // `run_with` called directly: print what the report says and end
+        // `__unsupervised_run_with` called directly: print what the report says and end
         // with exit 0 whatever it holds, so the parent reads the report and
         // not an exit code (a refusal on record must not stay in a process
         // that other tests share, so this runs in a child).
         let args = libtest_mimic::Arguments::from_iter(std::env::args());
-        let report = features.run_with(&args);
+        let report = features.__unsupervised_run_with(&args);
         println!(
             "REPORT\t{}\t{}",
             report.conclusion.num_failed,
@@ -1010,7 +1016,7 @@ fn the_refusal_is_said_once_under_every_selection() -> Result<String, String> {
     ))
 }
 
-/// `Features::run_with` called directly carries the refusal in its report,
+/// `Features::__unsupervised_run_with` called directly carries the refusal in its report,
 /// the check trial of the file not having run in that call.
 fn run_with_carries_the_refusal() -> Result<String, String> {
     // (folder, selection, num_failed, the texts the report holds in order)
@@ -1067,11 +1073,13 @@ fn run_with_carries_the_refusal() -> Result<String, String> {
                 "{label}: the report holds {held:?}, wanted {wanted:?}"
             ));
         }
-        // The report carries it; nothing is printed by the call itself
-        // beyond libtest's own text (a prefixed line would say it twice).
-        if c.stderr.contains(PREFIX) {
+        // The report carries it; the call prints nothing of its own beyond
+        // the one line of every unsupervised call and libtest's own text (a
+        // prefixed line with the refusal would say it twice).
+        let line = format!("{PREFIX}__unsupervised_run_with was called: this part of the run is not supervised. Nothing judges how it ends, and it places no manifest. Only run() gives a verdict.\n");
+        if c.stderr.matches(&line).count() != 1 || c.stderr.replace(&line, "").contains(PREFIX) {
             return Err(format!(
-                "{label}: the call printed a prefixed line:\n{}",
+                "{label}: the call printed other lines than its own one:\n{}",
                 c.stderr
             ));
         }

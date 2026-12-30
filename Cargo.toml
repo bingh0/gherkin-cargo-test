@@ -29,6 +29,18 @@ categories = ["development-tools::testing"]
 regex = "1"
 libtest-mimic = "0.8"
 
+# For this crate's own proofs, not for a project: the two functions that run
+# scenarios with nothing supervising are in the build only with it. The name is
+# a DRAFT for the owner; it cannot change once published.
+[features]
+unsupervised-test-seam = []
+
+# The crate on itself, so that `cargo test` here needs no flag. `cargo package`
+# drops this from the packaged manifest (it has no version), so each target
+# that calls one of the two functions names the feature as required.
+[dev-dependencies]
+gherkin-cargo-test = { path = ".", features = ["unsupervised-test-seam"] }
+
 # The crate's own acceptance layer: real .feature files run through the runner.
 [[test]]
 name = "features"
@@ -39,6 +51,7 @@ harness = false
 [[test]]
 name = "guards-proof"
 harness = false
+required-features = ["unsupervised-test-seam"]
 
 # Executed proof of the run manifest: byte-exact accounts, the
 # write-on-complete rule, and the nextest refusal, each a run in a child
@@ -55,6 +68,7 @@ harness = false
 [[test]]
 name = "refusal-frame"
 harness = false
+required-features = ["unsupervised-test-seam"]
 
 # The 0.13.0 contract: scope/0.13/features run with the runner itself, the
 # scenarios not built here held in its debt register. A crate name cannot
@@ -63,6 +77,7 @@ harness = false
 name = "features-0-13"
 path = "tests/features-0.13.rs"
 harness = false
+required-features = ["unsupervised-test-seam"]
 
 # The tables of characters a reader cannot see, files that are not UTF-8 and
 # the byte-order mark (0.13.0): every row of the four tables vendored from the
@@ -72,6 +87,7 @@ harness = false
 [[test]]
 name = "invisible-characters"
 harness = false
+required-features = ["unsupervised-test-seam"]
 
 # Executed proof of the supervised copy and of the manifest's placing (0.13.0):
 # every way a run can end early, what a run leaves on disk, processes started
@@ -79,6 +95,7 @@ harness = false
 [[test]]
 name = "supervised-copy"
 harness = false
+required-features = ["unsupervised-test-seam"]
 
 # Executed proof of host needs (0.13.0): a declared need and its check, the
 # scenarios a host cannot run, and every red about a need, under every
@@ -86,6 +103,7 @@ harness = false
 [[test]]
 name = "host-needs"
 harness = false
+required-features = ["unsupervised-test-seam"]
 
 # What the README declares that the runner does not see or check, and what it
 # does in place of a refusal that only the JavaScript runner prints (0.13.0).
@@ -95,6 +113,7 @@ harness = false
 [[test]]
 name = "declared-limits"
 harness = false
+required-features = ["unsupervised-test-seam"]
 
 # What Windows and macOS were never asked (0.13.0): the items the hand-overs
 # list as not run there, each as a real run that CI makes on those systems.
@@ -103,3 +122,4 @@ harness = false
 [[test]]
 name = "platform-proofs"
 harness = false
+required-features = ["unsupervised-test-seam"]

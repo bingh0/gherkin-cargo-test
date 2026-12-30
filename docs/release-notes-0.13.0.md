@@ -21,7 +21,7 @@ does not cover work the step detached.
 
 - **Named refusals.** Each new refusal, but the one of a tag line below,
   prints `<place>: error[<name>]: <message>`, with the feature file and line, or the file and line of the code
-  that made the definition or declaration. The message says what to do. The
+  that made the definition, the declaration or the second call of `run()`. The message says what to do. The
   README has [one table of every name](../README.md#named-refusals).
 - **Whole-sentence patterns.** A pattern given to `define` must start with
   `^` and end with `$`, so that it matches a whole sentence and never a part
@@ -34,6 +34,9 @@ does not cover work the step detached.
 - **The run is supervised.** `Features::run()` starts the test binary a second
   time and runs the scenarios in that copy. The first process watches how the
   copy ends. A copy that something ends early is red.
+- **One run for each process.** A second `run()` in one process is refused
+  (`second-run`), and the two functions that ran scenarios with nothing
+  supervising, `run_with` and `build_trials`, are no longer public.
 - **The manifest is placed, never written over.** The copy writes the manifest
   beside its place as `<manifest>.pending`. The first process moves it in when
   the copy has ended as a complete run does. A run that ends early, and a run
@@ -174,8 +177,18 @@ What turns red, and the fix:
 - **Code that reads the manifest inside the run that writes it** (a step, a
   cleanup) finds no manifest of this run: it is placed after the copy has
   ended. Fix: read it after the test process has ended.
-- **A project that calls `Features::run_with` or `Features::build_trials`
-  with `.manifest(...)`** gets no manifest from them. Only `run()` places one.
+- **Code that calls `run_with` or `build_trials`, or names `RunReport`**, no
+  longer compiles. Call `run()`, once in each test target. To clean up after
+  the run, start the test binary from a process of your own and clean up when
+  it has ended
+  ([A supervised run](../README.md#a-supervised-run)).
+- **A second `run()` in one process** (from a definer, the check of a need, a
+  step, a thread, or after a caught panic of the first call): `second-run`,
+  exit status 101. In 0.12.0 such a run could be green with scenarios unrun.
+  Fix: call `run()` once, as the last act of `main`, and give each feature
+  folder a test target of its own. A call that would have come after the first
+  run ended is still never made: a loop that calls `run()` for each folder runs
+  the first folder only.
 - **A file of your own named `<manifest>.pending`**: `foreign-pending-file`,
   and no scenario runs. Fix: move or remove it.
 - **Code that builds a `ParsedFeature` field by field, or takes one apart
@@ -187,8 +200,9 @@ What turns red, and the fix:
   UTF-8**: the line is now a finding on standard output, with the name
   `not-utf8`, and counts as one error.
 - Add `*.ndjson.pending` and `*.ndjson.pending.*` to `.gitignore`. A run that
-  was killed, or whose manifest could not be placed, leaves
-  `<manifest>.pending` beside the manifest; a run killed while it writes can
+  was killed, whose manifest could not be placed, or that a second call of
+  `run()` ended after the manifest was written, leaves `<manifest>.pending`
+  beside the manifest; a run killed, or ended that way, while it writes can
   leave `<manifest>.pending.<id>`. The next run that places the manifest
   clears both, the second once it is more than 60 seconds old; on Windows it
   also stays while another program has it open.
@@ -223,6 +237,7 @@ fills in. The message says what to do, in its last sentences.
 | `unplaced-manifest` | the run ended before its manifest `<path>` was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario. |
 | `manifest-placing-failed` | the manifest could not be placed when the process ended: `<reason>`. The run is red. Make the manifest's path one this process can write, a file in a folder that exists, and run again. |
 | `foreign-pending-file` | this file has the name of the manifest's pending file and does not carry the runner's mark, so the runner does not touch it and writes no manifest. Move or remove it. |
+| `second-run` | run() was called a second time in this process. One process gives one verdict, so the run is red. Call run() once, as the last act of main, and give each feature folder a test target of its own. |
 
 `manifest-placing-failed` has a second message, for a manifest that is in its
 place while the run's own pending file could not be removed: "the manifest was
@@ -309,7 +324,7 @@ print, why it is absent or what this runner does in its place.
    process a step starts inherits it; nothing but the runner should set it.
 3. Keep code that must run once out of `main` before `run()`: it runs in both
    processes.
-4. Call `run()` for a manifest. `run_with` and `build_trials` place none.
+4. Call `run()` once in each test target, as the last act of `main`.
 5. Add `..` where code builds or takes apart a `ParsedFeature`, and a `_` arm
    where it matches `LintRule`.
 6. Upgrade gherkin-trace to 0.4.0 before the first need tag.
@@ -333,6 +348,7 @@ names that are printed.
   of its own for the case.
 - `GCT_SUPERVISED_RUN`: the name of the variable that tells a copy it is
   supervised. Chosen in the build.
+- `second-run`: a name of this runner only, admitted on 2026-12-29.
 - `copy-stopped`: the signal is printed as its number. An exit with code 0
   while no scenario is running and none has failed, in a run that was red
   already (a named refusal on record, a check of the runner's own that failed,
@@ -395,7 +411,8 @@ The README states every limit in one place:
   result, not against code written to deceive it.
 - A panic on a thread that no step joined, and a thread still running when the
   last scenario ends, are not seen.
-- An early end is seen by `run()` only, not by `run_with` or `build_trials`.
+- An early end is seen by `run()` only. A call of `run()` that would have come
+  after the first run ended is never made.
 - `--list` of a test target with a refusal other than `all-unmet` ends with
   exit status 101, so cargo-nextest cannot list such a target.
 - Under cargo-nextest a manifest is refused (as in 0.12.0), `unused-need` is

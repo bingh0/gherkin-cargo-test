@@ -80,8 +80,7 @@
 //! See README.md for the full grammar and rationale.
 //!
 //! HONEST RUNS. A name filter or `--skip` under which no scenario ran fails
-//! the run, exit status 101 (`Features::run_with` returns the verdict as a
-//! `RunReport`); the runner's own check trials do not count as a scenario
+//! the run, exit status 101; the runner's own check trials do not count as a scenario
 //! run. A failing step's failure names its role (Given, When or Then, with
 //! And, But and `*` resolved) on a `role:` line and, when the failure came
 //! from the `harness` module, its `cause:`; both are information only and
@@ -91,8 +90,8 @@
 //! 0.13.0. `Features::run()` is supervised: the process cargo started runs
 //! no scenario; it starts this binary again and that copy runs the trials, so
 //! the code before `run()` in `main` runs twice. A copy that something ends
-//! early is red (`early-exit`, `copy-stopped`). `run_with` and `build_trials`
-//! are not supervised and place no manifest. A refusal that 0.13.0 adds
+//! early is red (`early-exit`, `copy-stopped`). One process gives one verdict:
+//! a second call of `run()` is refused (`second-run`). A refusal that 0.13.0 adds
 //! prints `<place>: error[<name>]: <message>` and the name does not change: a
 //! pattern given to `define` that is not written in the whole-sentence form
 //! (`^...$`), a feature file that holds a character a reader cannot see or
@@ -115,7 +114,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use libtest_mimic::{Arguments, Conclusion, Failed, Trial};
+use libtest_mimic::{Arguments, Failed, Trial};
 use regex::Regex;
 
 mod characters;
@@ -124,8 +123,14 @@ mod names;
 mod needs;
 mod placing;
 mod refusal;
+#[cfg(feature = "unsupervised-test-seam")]
+mod seam;
 mod sha256;
 mod supervise;
+
+#[cfg(feature = "unsupervised-test-seam")]
+#[doc(hidden)]
+pub use report::RunReport;
 
 // --- Error --------------------------------------------------------------------
 
@@ -1913,7 +1918,7 @@ struct ManifestState {
     rows: Vec<(String, String, &'static str)>,
     /// Wrapped scenario trials whose outcome has not been recorded yet.
     pending: usize,
-    /// Set by `done()` once every row source is known (end of build_trials).
+    /// Set by `done()` once every row source is known (end of `build`).
     registered: bool,
     /// A feature failed to read or parse: the account cannot be complete, so
     /// nothing is ever written — the node sibling reaches the same end by
@@ -1956,7 +1961,7 @@ struct ManifestState {
 /// code here: libtest-mimic invokes each trial closure at most once, so the
 /// hazard is structurally unreachable in-process. Its cross-process cousin —
 /// nextest's one-test-per-process model — is refused at build time instead
-/// (see `Features::build_trials`).
+/// (see `Features::build`).
 struct ManifestRecorder {
     /// The manifest's path, made absolute when the recorder was made: a step
     /// can change the working folder.
@@ -3037,8 +3042,7 @@ impl Features {
     /// determinism rules (the parity contract with the node sibling's
     /// `runFeatures(..., { manifest })`).
     ///
-    /// Only `run()` writes it: `run_with` and `build_trials` are seams for
-    /// testing and place nothing. It is written whole under a pending name
+    /// Only `run()` writes it. It is written whole under a pending name
     /// beside its place (`<file name>.pending`) and moved in at the end of the
     /// run, so a reader finds the whole older file or the whole new one. A full
     /// run that asked for a manifest and that something ends before it is
@@ -3048,7 +3052,7 @@ impl Features {
     /// directory must exist (the writer never creates directories — a write
     /// failure is loud). Under cargo-nextest the manifest is refused loudly
     /// at build time: nextest runs one test per process, so no process ever
-    /// observes the full run (see `build_trials`).
+    /// observes the full run.
     ///
     /// Panics on an empty path — `""` must not silently mean "no manifest"
     /// (mirrors the node sibling's load-time TypeError).
@@ -3238,19 +3242,6 @@ impl Features {
         self
     }
 
-    /// Build every trial (guards + scenarios) without running them. Public so
-    /// the guard behavior itself is testable; normal callers use `run()`.
-    ///
-    /// A seam for testing the runner: no supervisor watches these trials, so
-    /// they write neither the run manifest nor its pending file, whatever
-    /// `.manifest()` asked for. Only `run()` places a manifest.
-    pub fn build_trials(self) -> Vec<Trial> {
-        // Working assumption 3 of scope/0.13/FIVE-QUESTIONS.md, accepted by
-        // the owner and not a ruling: only a supervised copy writes.
-        let (planned, _) = self.off_the_drives().build(&Watch::new(None), None);
-        planned.into_iter().map(|p| p.trial).collect()
-    }
-
     /// Both paths of the call `off_the_drive`: done once, by each of the two
     /// callers of `build`, before anything reads them. DECIDED BY THE BUILDER
     /// OF UNIT S, for review: messages then show such a folder, its feature
@@ -3262,12 +3253,12 @@ impl Features {
         self
     }
 
-    /// `build_trials`, with what watches each SCENARIO trial when its body
+    /// The trials, with what watches each SCENARIO trial when its body
     /// runs (a counter, and the supervised copy's reports), and the manifest's
     /// recorder when this process is a supervised copy that was asked for one.
     /// The runner's own check trials (the orphan guard, the binding
     /// guard, the @only / duplicate-title / unused-definition refusals, the
-    /// manifest's) never touch it — which is how `run_with` tells "a scenario
+    /// manifest's) never touch it — which is how the run tells "a scenario
     /// ran" from "only the runner's checks ran" without parsing a trial name.
     ///
     /// `args` are the run's arguments, None for a caller that has none (it
@@ -3382,7 +3373,7 @@ impl Features {
                 None
             }
             // Outside a supervised copy nothing is written (see
-            // `build_trials`), so nothing is recorded.
+            // the unsupervised seam), so nothing is recorded.
             Some(path) if watch.copy.is_some() => Some(ManifestRecorder::new(path.clone())),
             _ => None,
         };
@@ -3576,7 +3567,7 @@ impl Features {
     ///    error that reads as a broken command;
     ///  - a selection (a name filter, a `--skip`, or both) under which NO
     ///    SCENARIO ran fails the run with exit status 101, naming what was
-    ///    given (see `run_with`). libtest's own answer to a mistyped filter is
+    ///    given (the filter guard). libtest's own answer to a mistyped filter is
     ///    `ok. 0 passed` and exit 0 — green, having observed nothing.
     ///
     /// Each scenario this host could not run (`need`) is named at the end, one
@@ -3622,6 +3613,8 @@ impl Features {
     ///  - a copy that ended early with another code than 0 keeps that code, and
     ///    one that a signal stopped is red (`copy-stopped`).
     ///
+    /// A second call of `run()` comes before all of this (see below).
+    ///
     /// Of a copy that something ended with code 0, the first that fits holds:
     ///
     ///  - while a scenario was running, or after one failed: red
@@ -3639,10 +3632,16 @@ impl Features {
     ///    green, unless the run owed a manifest, which is then not placed
     ///    (`unplaced-manifest`), or no scenario was to run (`copy-stopped`).
     ///
+    /// ONE RUN FOR EACH PROCESS. A second call of `run()` in one process is
+    /// refused (`second-run`, exit status 101). A call that would have come
+    /// after the first run ended is never made, and nothing says so.
+    ///
     /// The copy writes the manifest whole under a pending name beside its
     /// place, and the first process moves it in once the copy has ended as it
     /// said it would.
+    #[track_caller]
     pub fn run(self) -> ! {
+        let _first = supervise::only_run(std::panic::Location::caller());
         let argv: Vec<String> = std::env::args().skip(1).collect();
         // The supervised copy: its supervisor has read the arguments and the
         // settings, refused what they refuse, and printed the header. The copy
@@ -3721,8 +3720,8 @@ impl Features {
             // of a folder or a feature file whose check trial this call did
             // not run (a selection left it out) is printed here, once each,
             // in the order they were put on record (the folder's first, then
-            // the files' in their order); it is the same text `run_with` puts
-            // in its report. With no failed trial of THIS run the end names
+            // the files' in their order); it is the same text the unsupervised
+            // run puts in its report. With no failed trial of THIS run the end names
             // every refusal on record that no check trial showed, the ones
             // that step code caught too.
             refusal::say_at_the_end(report.conclusion.has_failed());
@@ -3765,78 +3764,11 @@ impl Features {
         end_of_copy(copy, code)
     }
 
-    /// Run the trials under `args` and apply the filter guard, without
-    /// exiting. Public so the guard itself is testable; normal callers use
-    /// `run()`.
-    ///
-    /// The guard: when a selection was given — a name filter, at least one
-    /// `--skip`, or both — and no scenario trial's body ran, the run is
-    /// refused, even though every trial that did run passed. The runner's own
-    /// check trials do not count as a run: a filter matching only "step
-    /// definitions are complete" would otherwise be the same vacuous green
-    /// one level up. The filter is matched against the trial's full name,
-    /// kind label included (`[skip] …`, `[unbound] …`). When the selection
-    /// matched only parked scenarios (`@skip`, or unbound) and left them
-    /// parked, the message says so instead. When every scenario it matched is
-    /// one this host cannot run (`need`), the message is `all-unmet` and names
-    /// the needs this host lacks.
-    ///
-    /// `--ignored` and `--include-ignored` get no exemption: under them a
-    /// parked scenario's body really runs and counts, so a selection that
-    /// still ran no scenario observed nothing and is refused like any other.
-    ///
-    /// No refusal is set when:
-    ///
-    ///  - `--list` was given: nothing runs, so nothing is claimed green; a
-    ///    selection that lists nothing gets a `note` instead;
-    ///  - a trial failed: the run is already red for a named reason, and
-    ///    "pick another target" would point the wrong way;
-    ///  - cargo-nextest runs the process (its `NEXTEST` or
-    ///    `NEXTEST_EXECUTION_MODE` variable is set) AND the filter is
-    ///    `--exact`, as nextest always passes it: nextest runs every trial in
-    ///    its own process, check trials included, so "this process ran no
-    ///    scenario" is its normal case. A leaked variable under an ordinary
-    ///    substring filter is still refused, and so is a process that reached
-    ///    only a scenario this host cannot run, without `--ignored` or
-    ///    `--include-ignored` (nextest starts one only when the check answered
-    ///    otherwise while it listed).
-    ///
-    /// The guard is per test target, because that is all one process can
-    /// see. `cargo test -- "<filter>"` hands the filter to EVERY target, so
-    /// with two runner targets the one that does not hold the scenario is
-    /// refused, and cargo stops there. The message says to name the target.
-    ///
-    /// A refusal of a feature file, or of a folder (names that collide, a
-    /// fault of a need), is on the process-wide record and fails its check
-    /// trial. When that trial did not run in this call (a selection left it
-    /// out) nobody has said the refusal: the report's `refusal` holds its text,
-    /// with the runner's prefix, one line per refusal, the folder's first and
-    /// then the files' in their order, and under any selection (`--list` and
-    /// `--ignored` too, and when another trial failed). It is then the
-    /// report's `refusal` and the filter guard's verdict is not: the narrowest
-    /// choice, since the run is red for the refusal and the guard's "pick
-    /// another target" would point the wrong way. The call does not print the
-    /// text; `run` does, once, at its end.
-    ///
-    /// A seam for testing the runner: the trials run in this process with no
-    /// supervisor, so an exit from a step ends the caller, and neither the run
-    /// manifest nor its pending file is written, whatever `.manifest()` asked
-    /// for. Only `run()` places a manifest.
-    pub fn run_with(self, args: &Arguments) -> RunReport {
-        let (mut report, _) = self.run_guarded(args, &Watch::new(None));
-        // A refusal on record whose check trial did not run in this call:
-        // the report says it, whatever the guard concluded.
-        if let Some(lines) = refusal::unshown_lines() {
-            report.refusal = Some(lines);
-        }
-        report
-    }
-
     fn run_guarded(
         self,
         args: &Arguments,
         watch: &Watch,
-    ) -> (RunReport, Option<Arc<ManifestRecorder>>) {
+    ) -> (report::RunReport, Option<Arc<ManifestRecorder>>) {
         let this = self.off_the_drives();
         let dir = this.dir.display().to_string();
         let owed = this.manifest.as_deref().map(place_path);
@@ -3963,18 +3895,19 @@ impl HostReport {
     }
 }
 
-/// Run the trials and apply the filter guard (see `Features::run_with`).
+/// Run the trials and apply the filter guard (see
+/// `Features::__unsupervised_run_with` in `seam.rs`, which documents it).
 fn guarded_report(
     args: &Arguments,
     watch: &Watch,
     trials: Vec<Trial>,
     dir: &str,
     host: HostReport,
-) -> RunReport {
+) -> report::RunReport {
     let listed = trials.iter().filter(|t| !args.is_filtered_out(t)).count();
     let conclusion = libtest_mimic::run(args, trials);
     let nextest = nextest_exact(args);
-    let mut report = RunReport {
+    let mut report = report::RunReport {
         conclusion,
         refusal: None,
         note: host.lines,
@@ -4066,39 +3999,46 @@ impl Selection {
     }
 }
 
-/// What `Features::run_with` concluded: libtest-mimic's counts, why the run
-/// must fail although no trial said so, and what fails nothing.
-pub struct RunReport {
-    pub conclusion: Conclusion,
-    /// Set in two cases where the run must fail although no trial said why. A
-    /// refusal that a step raised and caught (a pattern refused by a
-    /// `StepRegistry` of the step's own) is not one of them: nothing in the
-    /// report tells of it, and only `run` ends red for it.
-    ///
-    /// 1. A refusal of a feature file or of a folder (a character a reader
-    ///    cannot see, a file that is not UTF-8, names that collide, a need
-    ///    that is undeclared, unused, undecided, lacking on a host said to
-    ///    have everything, or declared twice with two answers, a tag that is
-    ///    nearly a need tag) is on
-    ///    the process-wide record and its failing check trial did not run in
-    ///    this call (a selection left it out: a name filter, `--skip`,
-    ///    `--exact`, `--ignored`, `--list`; or `--bench`, which runs none).
-    ///    The text is the refusal's, with the runner's prefix, one line per
-    ///    refusal: the folder's first, then the files' in their order. Set also
-    ///    when another trial failed. If the filter guard's verdict applies
-    ///    too, this is the one shown.
-    /// 2. Otherwise, a selection (a name filter, a `--skip`, or both) under
-    ///    which no scenario ran: the filter guard. The text names the filter
-    ///    and the skip patterns that were given, and the feature directory.
-    ///    Never set then when a trial failed, under `--list`, or under
-    ///    cargo-nextest with `--exact` (but see `run_with`). When every scenario the selection
-    ///    reached is one this host cannot run, it is the `all-unmet` text.
-    pub refusal: Option<String>,
-    /// Something to say that fails nothing: under `--list`, a selection that
-    /// lists nothing; otherwise the scenarios this host could not run, one
-    /// line each, with the needs it lacks (those the selection reached and
-    /// whose body did not run).
-    pub note: Option<String>,
+/// `RunReport` stands in a module of its own, so that its public name is in
+/// the crate only with the feature of the two functions that return it.
+mod report {
+    use libtest_mimic::Conclusion;
+
+    /// What `Features::__unsupervised_run_with` concluded: libtest-mimic's counts, why the run
+    /// must fail although no trial said so, and what fails nothing.
+    #[doc(hidden)]
+    pub struct RunReport {
+        pub conclusion: Conclusion,
+        /// Set in two cases where the run must fail although no trial said why. A
+        /// refusal that a step raised and caught (a pattern refused by a
+        /// `StepRegistry` of the step's own) is not one of them: nothing in the
+        /// report tells of it, and only `run` ends red for it.
+        ///
+        /// 1. A refusal of a feature file or of a folder (a character a reader
+        ///    cannot see, a file that is not UTF-8, names that collide, a need
+        ///    that is undeclared, unused, undecided, lacking on a host said to
+        ///    have everything, or declared twice with two answers, a tag that is
+        ///    nearly a need tag) is on
+        ///    the process-wide record and its failing check trial did not run in
+        ///    this call (a selection left it out: a name filter, `--skip`,
+        ///    `--exact`, `--ignored`, `--list`; or `--bench`, which runs none).
+        ///    The text is the refusal's, with the runner's prefix, one line per
+        ///    refusal: the folder's first, then the files' in their order. Set also
+        ///    when another trial failed. If the filter guard's verdict applies
+        ///    too, this is the one shown.
+        /// 2. Otherwise, a selection (a name filter, a `--skip`, or both) under
+        ///    which no scenario ran: the filter guard. The text names the filter
+        ///    and the skip patterns that were given, and the feature directory.
+        ///    Never set then when a trial failed, under `--list`, or under
+        ///    cargo-nextest with `--exact` (but see `__unsupervised_run_with`). When every scenario the selection
+        ///    reached is one this host cannot run, it is the `all-unmet` text.
+        pub refusal: Option<String>,
+        /// Something to say that fails nothing: under `--list`, a selection that
+        /// lists nothing; otherwise the scenarios this host could not run, one
+        /// line each, with the needs it lacks (those the selection reached and
+        /// whose body did not run).
+        pub note: Option<String>,
+    }
 }
 
 /// The refusal for a second name filter, or None. The harness takes ONE

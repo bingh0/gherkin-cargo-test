@@ -85,6 +85,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --lib --bins -- -D warnings
       - run: cargo fmt --check
       # The probe is a package of its own (tools/probe), so it is checked by itself.
       - run: cargo clippy --manifest-path tools/probe/Cargo.toml --target-dir target/probe -- -D warnings

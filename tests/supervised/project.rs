@@ -1,10 +1,10 @@
 // A project made for a proof of the supervised copy, and its runs: this binary
 // again, started in the project's folder as the project's test target. Shared
-// by tests/supervised-copy.rs and tests/features-0.13.rs, each of which calls
-// `child_mode` first in its `main` and has the module `evidence`, which
-// remembers every run for the message of a case that fails.
+// by tests/supervised-copy.rs, tests/features-0.13.rs, tests/host-needs.rs and
+// tests/platform-proofs.rs. Each has the module `evidence`, which remembers
+// every run for the message of a case that fails.
 
-// Each of the two uses a part of it.
+// Each of them uses a part of it.
 #![allow(dead_code)]
 
 use std::fs;
@@ -47,6 +47,14 @@ pub fn act(action: &str) {
     match verb {
         "nothing" => {}
         "fail" => panic!("it fails"),
+        // Long enough for a thread of `main` to act while the scenario runs.
+        // It says when it is over, so that a line can be seen to come after.
+        "doze" => {
+            std::thread::sleep(Duration::from_millis(rest.parse().expect("a time")));
+            eprintln!("dozed");
+        }
+        // A second call of `run()`, from a step.
+        "again" => again(),
         "exit" => exit(rest.parse().expect("an exit code")),
         // Two scenarios that run at once; the one that names a code ends the
         // process, the other waits for it.
@@ -223,6 +231,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The line of `again` that calls `run()`.
+pub const AGAIN_LINE: u32 = line!() + 6;
+
+/// A run of the folder `again`: the second call of `run()` where one has been
+/// made already in this process.
+pub fn again() -> ! {
+    let again = Features::new("again");
+    again.feature::<Sound>("asked", steps).run()
+}
+
 /// A test target of a project: the feature files of `features`, each bound.
 pub fn child_mode() {
     let Ok(mode) = std::env::var(CHILD_VAR) else {
@@ -264,6 +282,63 @@ pub fn child_mode() {
     if mode.contains("manifest") {
         features = features.manifest(MANIFEST);
     }
+    // The roads to a second `run()` in one process.
+    if mode.contains("again-check") {
+        features = features.need("thing", "the check calls run()", || again());
+    }
+    if mode.contains("again-load") {
+        features = features.feature("zz-late", |_: &mut StepRegistry<()>| again());
+    }
+    if mode.contains("again-caught") {
+        // What the first call panicked with is caught, and `run()` is called
+        // again.
+        let _ = catch_unwind(AssertUnwindSafe(move || features.run()));
+        if mode.contains("swallow") {
+            let _: std::thread::Result<()> = catch_unwind(|| again());
+            exit(0)
+        }
+        again()
+    }
+    if mode.contains("again-while-unwinding") {
+        // The first call panics. The panic's hook starts a thread that calls
+        // `run()` and gives it time to wait, before the first call unwinds.
+        let once = std::sync::Once::new();
+        std::panic::set_hook(Box::new(move |_| {
+            once.call_once(|| {
+                std::thread::spawn(|| again());
+                std::thread::sleep(Duration::from_millis(500));
+            })
+        }));
+        let _ = catch_unwind(AssertUnwindSafe(move || features.run()));
+        loop {
+            std::thread::park()
+        }
+    }
+    // A thread that calls `run()` a while after it starts: in both processes,
+    // or in the first one only.
+    let first_only = mode.contains("again-first-process");
+    if mode.contains("again-thread")
+        || (first_only && std::env::var_os("GCT_SUPERVISED_RUN").is_none())
+    {
+        let after = std::env::var("GCT_AGAIN_AFTER").expect("how long after");
+        let after = Duration::from_millis(after.parse().expect("a time"));
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            again()
+        });
+    }
+    // One `run()`, on a thread that is joined.
+    if mode.contains("on-a-thread") {
+        std::thread::spawn(|| again())
+            .join()
+            .expect("it never ends");
+    }
+    // The unsupervised seam over the folder `again`, and then the one `run()`.
+    if mode.contains("seam-then-run") {
+        let args = libtest_mimic::Arguments::from_args();
+        let first = Features::new("again").feature::<Sound>("asked", steps);
+        assert!(!first.__unsupervised_run_with(&args).conclusion.has_failed());
+    }
     if mode.contains("orphan") {
         features = features.feature::<Sound>("nobody", steps);
     }
@@ -273,9 +348,9 @@ pub fn child_mode() {
     if mode.contains("wip") {
         features = features.wip_scenarios("counter", ["held"]);
     }
-    if mode.contains("seam") {
+    if mode.contains("seam") && !mode.contains("seam-then-run") {
         let args = libtest_mimic::Arguments::from_args();
-        let report = features.run_with(&args);
+        let report = features.__unsupervised_run_with(&args);
         for line in report.refusal.iter().chain(&report.note) {
             eprintln!("{line}");
         }
@@ -651,6 +726,16 @@ impl Ran {
             .collect()
     }
 
+    /// A run of the unsupervised seam without the line of its call, which is
+    /// said once: what is left compares with a run of `run()`.
+    #[track_caller]
+    pub fn without_the_seams_line(mut self) -> Ran {
+        let line = format!("{PREFIX}{}\n", unsupervised("__unsupervised_run_with"));
+        assert_eq!(self.stderr.matches(&line).count(), 1, "{}", self.stderr);
+        self.stderr = self.stderr.replace(&line, "");
+        self
+    }
+
     #[track_caller]
     pub fn is(&self, code: i32, said: &[&str]) {
         assert_eq!(
@@ -661,6 +746,12 @@ impl Ran {
             self.stderr
         );
     }
+}
+
+/// What a call of one of the two unsupervised functions says, without the
+/// prefix.
+pub fn unsupervised(function: &str) -> String {
+    format!("{function} was called: this part of the run is not supervised. Nothing judges how it ends, and it places no manifest. Only run() gives a verdict.")
 }
 
 /// A run whose copy fills the pipe of its standard output to `fill` bytes
