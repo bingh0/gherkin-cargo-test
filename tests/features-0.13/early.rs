@@ -24,9 +24,6 @@ const ENDED_EARLY: &str = "error[early-exit]: the process ended early, with code
 enum How {
     #[default]
     Plain,
-    /// The exit comes from a thread while the last check trial runs: tried
-    /// until it came before the copy's own end.
-    AfterTheLast,
     /// The exit comes from a thread while the harness is held at the outcome
     /// of this scenario: it has ended, every trial before it has ended, and no
     /// later trial has started. The runner's check trials come first, so at
@@ -90,10 +87,6 @@ impl W {
         self.before = self.project().files();
         let ran = match self.how {
             How::Plain => self.project().run(self.mode(), &self.args),
-            How::AfterTheLast => {
-                let older = self.earlier.clone();
-                until_the_exit_came_first(self.project(), self.mode(), older.as_deref())
-            }
             How::AtOutcomeOf(title) => {
                 let p = self.project();
                 until_the_exit_came_after(p, title, || p.command(self.mode(), &IN_ORDER))
@@ -431,9 +424,12 @@ pub fn manifest_steps(reg: &mut StepRegistry<W>) {
     reg.define_exact(
         "something ends the process with the success code 0 after the last scenario and before the manifest of this run is in its real place",
         |ctx, _, _| {
-            ctx.world.suite(&[(SHOWN, "nothing"), (SAVED, "later 0")]);
-            ctx.world.project().add_a_long_last_check();
-            ctx.world.how = How::AfterTheLast;
+            // Only the placing is left: the last scenario is the last trial,
+            // and every check of the runner's own has ended. With a check
+            // still due such an exit is `early-exit` (the owner, 2026-12-30),
+            // which says nothing of a manifest.
+            ctx.world.suite(&[(SHOWN, "nothing"), (SAVED, "stall 0")]);
+            ctx.world.how = How::AtOutcomeOf(SAVED);
         },
     );
     reg.define_exact(

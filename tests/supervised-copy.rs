@@ -132,8 +132,10 @@ fn an_exit_with_0_after_the_last_scenario() {
     // which the next trial had started, shows that case and is taken again.
     until_the_exit_came_before(&p, "plain", "The ledger :: parked")
         .is(101, &[&early_short(BEFORE_EVERY_CHECK)]);
-    // The same with a manifest asked for: red, that line alone (D134).
-    until_the_exit_came_first(&p, "manifest", Some(OLDER)).is(101, &[UNPLACED]);
+    // The same with a manifest asked for: a check was still due, so the same
+    // line, and nothing is placed.
+    until_the_exit_came_before(&p, "manifest", "The ledger :: parked")
+        .is(101, &[&early_short(BEFORE_EVERY_CHECK)]);
     assert_eq!(p.read(MANIFEST), OLDER);
     assert_eq!(p.left_in_tmp(), Vec::<String>::new());
 
@@ -317,10 +319,10 @@ fn an_exit_with_0_before_the_runners_checks_ran() {
     );
     let args: Vec<&str> = IN_ORDER.iter().chain(&["--ignored"]).copied().collect();
     until_the_exit_came_after(&parked, "saved", || parked.command("plain", &args)).is(0, &[]);
-    // A manifest asked for: that line alone, whatever check was due (D134).
+    // A manifest asked for and a check still due: cut before every check, and
+    // that is the line.
     p.write(MANIFEST, OLDER);
-    until_the_exit_came_after(&p, "saved", || p.command("manifest", &IN_ORDER))
-        .is(101, &[UNPLACED]);
+    until_the_exit_came_after(&p, "saved", || p.command("manifest", &IN_ORDER)).is(101, &[&check]);
     // A run that is not full owes no manifest (D134), also one that leaves
     // out only the parked scenario and its check: the exit is judged as if
     // none was asked for.
@@ -353,6 +355,14 @@ fn an_exit_with_0_before_the_runners_checks_ran() {
     // The same with a manifest asked for: red (D134).
     until_the_exit_came_after(&clean, "saved", || clean.command("manifest", &IN_ORDER))
         .is(101, &[UNPLACED]);
+    // The border, over the same project: a second feature file adds a check
+    // that is still due at that exit, and the line is that of a cut run.
+    clean.write(
+        "features/ledger.feature",
+        &p.read("features/ledger.feature"),
+    );
+    until_the_exit_came_after(&clean, "saved", || clean.command("manifest", &IN_ORDER))
+        .is(101, &[&check]);
 
     // A check that had failed and one that had not run: the line names the
     // one that failed.

@@ -523,10 +523,20 @@ const LAST_BOUND: Duration = Duration::from_secs(5);
 /// The thread of the copy that found that the run's file cannot be written.
 static LOST: Mutex<Option<ThreadId>> = Mutex::new(None);
 
-/// The words of `copy-report-failed`: here and nowhere else.
+/// The words of `copy-report-failed` for a copy that cannot write its report:
+/// here and nowhere else.
 fn report_failed(reason: &str) -> String {
     format!(
         "the supervised copy cannot write its report to the run's file in the system's temporary folder: {}. The run is red: what is not reported cannot be judged. Make sure that this process can write there (a full disk or a limit on file size prevents it), and run again.",
+        one_line(reason)
+    )
+}
+
+/// The words of `copy-report-failed` for a report that the first process
+/// cannot read: here and nowhere else.
+fn report_unread(reason: &str) -> String {
+    format!(
+        "the report of the supervised copy cannot be read: {}. The run is red: what is not reported cannot be judged.",
         one_line(reason)
     )
 }
@@ -965,20 +975,21 @@ fn judge(report: &Report, ended: Ended) -> Verdict {
     if !every_scenario_ended {
         return early_exit(BEFORE_EVERY_SCENARIO.to_string(), REMOVE);
     }
-    // Every scenario ended and passed (D103). Where a manifest was asked for
-    // and is not placed, the run is red with that line alone (D134; map
-    // question 19), whatever check was still due.
-    if report.owed.is_some() || report.withheld.is_some() {
-        return unplaced(report);
-    }
-    // D176 (the owner, 2026-12-24, on a condition; unit X):
-    // a clean run is one in which every scenario passed AND every check
-    // trial that the selection lets run has ended. A check that had not run
-    // can be the one that would have failed, so an exit that leaves it out
-    // is no green run. The owner approved the clause and its short ending on
-    // 2026-12-25.
+    // Every scenario ended and passed (D103). D176 (the owner, 2026-12-24, on
+    // a condition; unit X): a clean run is one in which every scenario passed
+    // AND every check trial that the selection lets run has ended. A check
+    // that had not run can be the one that would have failed, so an exit that
+    // leaves it out is no green run. The owner approved the clause and its
+    // short ending on 2026-12-25. Asked before the manifest (the owner,
+    // 2026-12-30): a run in which a check was still due was cut short,
+    // whatever it owed.
     if report.checks_ended < report.checks {
         return early_exit(BEFORE_EVERY_CHECK.to_string(), REMOVE);
+    }
+    // Every check ended too, so only the placing was left. Where a manifest
+    // was asked for and is not placed, the run is red (D134; map question 19).
+    if report.owed.is_some() || report.withheld.is_some() {
+        return unplaced(report);
     }
     // No scenario was to run, so none that passed makes the run green: an
     // exit before the runner said it had finished is red (the owner,
@@ -1007,6 +1018,37 @@ fn unplaced(report: &Report) -> Verdict {
                 .unwrap_or("")
         ),
     )
+}
+
+/// The verdict over what the run's file held, or over the error that reading
+/// it gave, with the report that was judged. `second` is a second call of
+/// `run()` that this process saw.
+fn judge_read(
+    read: std::io::Result<Vec<u8>>,
+    second: Option<String>,
+    ended: Ended,
+) -> (Report, Verdict) {
+    let (mut report, unread) = match read {
+        Ok(bytes) => (read_report(&bytes), None),
+        Err(e) => (Report::default(), Some(e)),
+    };
+    report.second_run = report.second_run.or(second);
+    // The owner, 2026-12-30: a report that cannot be read is
+    // `copy-report-failed`, the copy's own failure code kept (D18).
+    // Two ends stand as before, decided narrowly: a signal's line is true and
+    // names the cause, and a second call of `run()` that this process saw
+    // needs no report.
+    let verdict = match (unread, ended) {
+        (Some(e), Ended::Code(code)) if report.second_run.is_none() => {
+            let lost = red(RefusalName::CopyReportFailed, report_unread(&e.to_string()));
+            Verdict {
+                code: if code == 0 { RED } else { code },
+                ..lost
+            }
+        }
+        _ => judge(&report, ended),
+    };
+    (report, verdict)
 }
 
 // --- The supervisor ---------------------------------------------------------------
@@ -1198,13 +1240,10 @@ pub(crate) fn supervise(what: &[String; 3]) -> ! {
     let mut bytes = Vec::new();
     let read = file
         .seek(SeekFrom::Start(0))
-        .and_then(|_| file.read_to_end(&mut bytes));
-    // A file that cannot be read says nothing, and a run that said nothing is
-    // red.
-    let mut report = read.map_or_else(|_| Report::default(), |_| read_report(&bytes));
-    // A second call that only this process saw.
-    report.second_run = report.second_run.or_else(|| runs().second.clone());
-    let mut verdict = judge(&report, Ended::of(status));
+        .and_then(|_| file.read_to_end(&mut bytes))
+        .map(|_| bytes);
+    let second = runs().second.clone();
+    let (report, mut verdict) = judge_read(read, second, Ended::of(status));
     if verdict.place {
         if let Some(written) = &report.written {
             if let Err(fault) = placing::place(&written.real, &written.text, &run_id) {

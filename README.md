@@ -577,22 +577,28 @@ A second call of `run()` comes before every row but the first two:
 `error[second-run]`, exit status 101, however else the copy ended
 ([One run for each process](#one-run-for-each-process)). Where the copy cannot
 report the call, it says that line itself, and then ends as at
-`copy-report-failed`.
+`copy-report-failed`. Where the supervising process cannot read the report, it
+knows only of a second call that it saw itself.
 
 | How the copy ended: the first row that fits | The run |
 |---|---|
 | it could not start | red, exit status 101, and no scenario ran: `error[copy-start-failed]` |
 | the system does not say how it ended | red, 101: `error[copy-end-unknown]`, with the system's reason; no manifest is placed |
 | stopped by a signal | red, 101: `error[copy-stopped]`, with the signal's number |
+| in any other way, and the supervising process cannot read the report of the copy | red, 101, or the copy's own code where that is not 0: `error[copy-report-failed]`, with the system's reason; no manifest is placed |
 | with another code than 0, before it finished | red, with that code: `error[copy-stopped]` |
 | with code 0 while a scenario was running, or after a scenario failed | red, 101: `error[early-exit]`, naming every scenario that was running, or else the scenario that failed first (on several threads, the first failure the copy reported) |
 | with code 0 when none was running and none had failed, and a check of the runner's own had failed | red, 101: `error[early-exit]`, "after the runner's own check … had failed", naming the check that failed first (on several threads, the first reported) |
 | with code 0 in a run that was red already: a named refusal, or a fault of a file or of the folder, is on record and no check has shown it failing, or the copy was about to end with another code | red, 101: `error[copy-stopped]`, "ended with code 0" |
 | with code 0 before it had counted its tests: `main`, a definer or the check of a need ended it | red, 101: `error[copy-stopped]`, "ended with code 0" |
 | with code 0 between two scenarios or before the first, when not every scenario that was to run had run | red, 101: `error[early-exit]`, "before every scenario had run" |
-| with code 0 when every scenario that was to run had passed, and a check of the runner's own that was to run had not ended | red, 101: `error[early-exit]`, "before every check of the runner had run". Where the run owed a manifest: `error[unplaced-manifest]`, and that line alone |
+| with code 0 when every scenario that was to run had passed, and a check of the runner's own that was to run had not ended | red, 101: `error[early-exit]`, "before every check of the runner had run", also where the run owed a manifest |
 | with code 0 when no scenario was to run, every check of the runner's own that was to run had ended, and the run owed no manifest | red, 101: `error[copy-stopped]`, "ended with code 0" |
 | with code 0 when every scenario that was to run had passed, and every such check had ended | green, with no line. Red when the run owed a manifest, which is then not placed (`error[unplaced-manifest]`) |
+
+A run cut with code 0 and not red already, in which a scenario or a check of
+the runner's own was still due, says `early-exit`; `unplaced-manifest` is for a
+run in which only the placing was left.
 
 The line comes from the supervising process, after the copy's own output
 (a copy that refuses to run says `copy-start-failed` itself):
@@ -810,8 +816,9 @@ detached.**
   A killed run, a failed placing, an exit or a refusal that a left-over thread
   makes after the copy wrote it, a second call of `run()` that comes after the
   copy wrote it, an end of the copy that the system does not report
-  (`copy-end-unknown`), or a last report that cannot be written
-  (`copy-report-failed`) leaves `<manifest>.pending`. A run that is killed, or
+  (`copy-end-unknown`), a last report that cannot be written, or a report that
+  the supervising process cannot read (`copy-report-failed`, both) leaves
+  `<manifest>.pending`. A run that is killed, or
   ended by another of its threads (with an exit or a second call of `run()`),
   while it writes one of its files can leave `<manifest>.pending.<id>`, where
   `<id>` tells runs apart and is no secret (it comes from the hash seed that
@@ -845,9 +852,10 @@ detached.**
   removed.
 - **An early end places nothing.** A copy that ends before it has said that it
   finished places nothing, whatever its rows read, and the older manifest stays.
-  Where every scenario had passed, nothing else had made the run red, and an
-  exit with code 0 came before the manifest was placed, the run is red:
-  `error[unplaced-manifest]`.
+  Where every scenario had passed, every check of the runner's own had ended,
+  nothing else had made the run red, and an exit with code 0 came before the
+  manifest was placed, the run is red: `error[unplaced-manifest]`. With a check
+  still to end it is `error[early-exit]`.
 - **A named refusal withholds it.** After any [named refusal](#named-refusals)
   in the process but two, or a [fault of a file or of the
   folder](#faults-of-a-file-or-of-the-folder), no manifest of that process is
@@ -1183,7 +1191,8 @@ that existed in 0.12.0 have no name and keep their words, but for the end of one
 filter line, which now reads "no scenario ran".
 
 Under `run()` every named refusal turns the run red, with exit status 101
-(`copy-stopped` keeps the copy's own code when that is not 0). The one
+(`copy-stopped`, and `copy-report-failed` where the first process cannot read
+the report, keep the copy's own code when that is not 0). The one
 exception is `all-unmet` under `--list`, and under `--bench` with no name
 filter and no `--skip` (the last item below). How it arrives depends on where
 the fault is:
@@ -1219,7 +1228,8 @@ the fault is:
   thread or that takes that long), the copy is aborted: `copy-stopped` names
   that end (on Windows the exit status is then the abort's code), and the line
   of `copy-report-failed` may be missing. The cases in which this does not
-  hold are under [Known limits](#known-limits).
+  hold are under [Known limits](#known-limits). The supervising process says
+  `copy-report-failed` too, at the end, when it cannot read the run's file.
 - **Under a selection that leaves the failing test out** (a name filter,
   `--skip`, `--exact`, `--ignored`, `--list`) or under `--bench`, which runs
   no test: the refusal is printed once at the end of the run, and the exit
@@ -1247,13 +1257,13 @@ the fault is:
 | `near-miss-need-tag` | a word on a tag line looks like a need tag and is not one (`@need:sandbox`, `@needs`, `needs:sandbox`) | write `@needs:` and the name; put each tag after its own `@` |
 | `host-lacks-need` | `.every_need_met()` was called and a check answered `false` | give the host what it lacks, or remove the call |
 | `all-unmet` | no scenario of the folder can run and at least one needs what this host lacks, or every scenario a selection reached does | run on a host that has the need, or choose other scenarios |
-| `early-exit` | the process ended with code 0 while a scenario was running, after one failed, after a check of the runner's own failed, before every scenario had run, or before every check of the runner's own had run | remove the exit call or, where a scenario was running, let the step panic |
+| `early-exit` | the process ended with code 0 while a scenario was running, after one failed, after a check of the runner's own failed, before every scenario had run, or before every check of the runner's own had run, also where a manifest was asked for | remove the exit call or, where a scenario was running, let the step panic |
 | `copy-stopped` | the process that runs the scenarios ended before it finished: another exit code, a signal, an exit with 0 in a run that was red already (after a named refusal that no check has shown, for example), before its tests were counted or when no scenario was to run and no check of the runner's own was left to run | find what ended it; the output above may show it |
 | `copy-start-failed` | the second process could not start the run: it reached `run()` in another working folder than the first, was about to run something else (the feature files, the manifest's place or the names given), cannot read its working folder, or cannot take the run's file; the temporary folder is inside the project or cannot be written, `GCT_SUPERVISED_RUN` was removed, too many runs started at once, or runs started each other more than 8 deep | fix the cause the message names |
 | `copy-end-unknown` | the second process ran, and the system does not say how it ended | on Unix, do not start the test binary with the signal SIGCHLD ignored, and let no code in `main` wait for a process it did not start |
-| `copy-report-failed` | the second process cannot write its report to the run's file in the system's temporary folder | make sure that the process can write there; a full disk or a limit on file size prevents it |
+| `copy-report-failed` | the second process cannot write its report to the run's file in the system's temporary folder, or the first process cannot read that report | make sure that the processes can write and read there; a full disk or a limit on file size prevents writing |
 | `unmet-scenario` | `--ignored` or `--include-ignored` started a scenario that needs what this host lacks; it fails, and nothing of it ran | run it on a host that has the need, or leave the flag out |
-| `unplaced-manifest` | every scenario that was to run passed, the run [owed a manifest](#a-supervised-run), and it ended before the manifest was placed | let the process end by itself after the last scenario |
+| `unplaced-manifest` | every scenario that was to run passed, every check of the runner's own that was to run had ended, the run [owed a manifest](#a-supervised-run), and it ended before the manifest was placed: only the placing was left | let the process end by itself after the last scenario |
 | `manifest-placing-failed` | the finished manifest could not be moved into its place, or it is in its place and the run's pending file could not be removed | make the manifest's path a file in a folder that exists and can be written; in the second case remove the file the line names |
 | `foreign-pending-file` | a file named `<manifest>.pending` that the runner did not write | move or remove it |
 | `second-run` | `run()` was called a second time in one process | call `run()` once, as the last act of `main`; give each feature folder a test target of its own |
@@ -1402,9 +1412,10 @@ adds nothing against deliberate deception.
   finished (its manifest is then placed), the run can be green over a refusal
   whose report was the lost one.
 - Where the supervising process cannot read the run's file after the second
-  process has ended, the run is red (`copy-stopped`, with the second
-  process's code when that is not 0) and no manifest is placed. The line says
-  that the second process ended before it finished, which can be untrue.
+  process has ended, what that process did is not judged: the run is red
+  (`copy-report-failed`, with the second process's code when that is not 0) and
+  no manifest is placed, also where every scenario had passed. A second process
+  that a signal stopped is `copy-stopped`, as ever.
 - An interrupt or a kill that reaches both processes ends them with no line
   from the runner. The run is not green: the system records how the test
   process ended. A signal sent to the supervising process alone leaves the
@@ -1466,8 +1477,9 @@ adds nothing against deliberate deception.
 
 - A refusal, and a
   [fault of a file or of the folder](#faults-of-a-file-or-of-the-folder), ends
-  the test target with exit status 101 (`copy-stopped` keeps the second
-  process's own code when that is not 0) under every selection, `--list`
+  the test target with exit status 101 (`copy-stopped`, and `copy-report-failed`
+  where the first process cannot read the report, keep the second process's own
+  code when that is not 0) under every selection, `--list`
   included, so cargo-nextest cannot list a target that has one. `all-unmet`
   does not stop a listing, and `unused-need` is judged in a full run only.
 - A name that begins with `.` is not left out: the lock link an editor keeps
@@ -1741,7 +1753,7 @@ different, and those are deliberate.
 | no analog | **the `harness` module**: `patience`, `wait_for`, `wait_for_some`, `absence_window`, `absent_for`, `absent_until`, `harness_error`, `Features::patience_default`, reading `ABDD_TIME_SCALE` and an optional file named by `ABDD_MACHINE_ENV`; a `cause: patience` / `cause: harness` line after the role line and one header line on stderr | harness helpers, not Gherkin: projects on this runner each wrote their own waiting code and got the same things wrong. gnt would ship them as a `./harness` export and use the same two cause words; until then this row stands |
 | **an early end is judged inside the process** (0.13.0): the runner's own check at the end of the process on Node, at the end of the test file on Deno, and the check `gnt-bun-test` on Bun | **a second process judges it**: `run()` starts the test binary again and runs the scenarios in that copy ([A supervised run](#a-supervised-run)). The code before `run()` runs twice, and `GCT_SUPERVISED_RUN` must stay in the environment. `copy-stopped`, `copy-start-failed`, `copy-end-unknown`, `copy-report-failed`, `second-run` and `unmet-scenario` are names of this runner only | the Rust standard library gives a process no code to run at its own exit, and no process sees the signal that kills it |
 | `early-exit` names the scenario that was running | names **every** scenario that was running, in the order they started (`while these scenarios were running: "A :: one"; "A :: two"`) | the Rust harness runs tests on several threads at once |
-| an exit with code 0 with no scenario running and none failed, "before every scenario had run" or "before every check of the runner had run", is red (`early-exit`) where the runner can tell a whole run from a selected one: on Node, and on Bun through its check. A selected run in which a scenario ran is not judged, nor is Deno, nor Bun without the check | **red in every run, a selected one too**, with the same name and words (`unplaced-manifest` where only a check had not ended and the run owed a manifest): only the scenarios and the checks that the selection lets run count | the supervising process is told, before the first test starts, how many scenarios and how many checks the run is to run |
+| an exit with code 0 with no scenario running and none failed, "before every scenario had run" or "before every check of the runner had run", is red (`early-exit`) where the runner can tell a whole run from a selected one: on Node, and on Bun through its check. A selected run in which a scenario ran is not judged, nor is Deno, nor Bun without the check | **red in every run, a selected one too**, with the same name and words (`unplaced-manifest` where only the placing of a manifest was left): only the scenarios and the checks that the selection lets run count | the supervising process is told, before the first test starts, how many scenarios and how many checks the run is to run |
 | the manifest is placed by the process that ran the scenarios (Node, Deno, vitest with the reporter), or by the check (Bun) | placed by **the supervising process**, after the copy has ended | only a process that outlives the run can know how it ended |
 | a refusal that a step raised from a registry of its own, and caught, leaves the manifest placed on a red run (Node, Deno, vitest without the reporter). A refusal that step code caught is said again at the end of the run; one case of its own (`caught-refusal-green`: Node, Deno, vitest) ends green with no line | **that refusal withholds the manifest**; the run is red. A refusal that step code caught is said again at the end of `run()` when no trial failed. | one record for the process. `run()` never returns, so a process has one manifest; cargo runs each test target as its own process, so two targets never share a record |
 | no `--list` flag of its own | **`--list` of a target with a named refusal (`all-unmet` and `unused-need` apart), or with a feature file or folder at fault, prints it and ends with exit status 101**, so cargo-nextest cannot list such a target | a list of tests that will not run as listed is not a clean answer |
@@ -1749,7 +1761,7 @@ different, and those are deliberate.
 | a test name that begins with another title in brackets (`[skip] Pay :: refund` beside `Pay :: refund`) is accepted | **refused as `duplicate-test-name`** where the words in brackets are one of the four labels, `unbound`, `unmet`, `skip` and `todo` | the runner puts these labels before a test's name, and cargo-nextest then runs one of two equal names in place of both |
 | `need(name, explanation, check)` passed in `needs`; a check that answers anything but `true` or `false` is refused at run time (`undecided-need`); `everyNeedMet` takes only `true` (`malformed-needs`) | **`.need(name, explanation, check)` with `check: Fn() -> bool`**, and `.every_need_met()` with no argument: any other answer does not compile. `undecided-need` is left for a check that panics; `malformed-needs` cannot occur | the compiler does the refusing |
 | the faults of need tags: the run stops at the first refusal; a filter that reached unmet and parked scenarios only is `all-unmet`, counted over the folder | `unused-need` is also said beside `undeclared-need`; such a filter gets the line "matched only ignored scenarios in `<dir>`; no scenario ran", and `all-unmet` counts the scenarios the selection reached | built apart; the shared scenarios fix neither |
-| an exit with code 0 right after the last scenario, where a manifest was asked for: on Node and Deno the manifest is placed during the exit and the run is green | **red** (`unplaced-manifest`); the older manifest stays | the supervising process places a manifest only for a copy that said it had finished |
+| an exit with code 0 right after the last scenario, where a manifest was asked for: on Node and Deno the manifest is placed during the exit and the run is green | **red** (`unplaced-manifest`, or `early-exit` while a check of the runner's own is still to end); the older manifest stays | the supervising process places a manifest only for a copy that said it had finished |
 | two calls of the runner in one process: each has its own verdict and its own manifest | **one run for each process**: a second `run()` is refused (`second-run`), and a refusal withholds the manifest of the process | one supervised copy, one verdict |
 | a project's own runner or wrapper, bound with `bindRunner`, is judged like any other call | **shut out**: only `run()` gives a verdict. The functions that run scenarios with nothing supervising are hidden, behind the cargo feature [`unsupervised-test-seam`](#the-feature-unsupervised-test-seam) | the JavaScript runner judges inside the test process; here the judge is a second process that only `run()` starts |
 | an exit with code 0 while the steps are being defined is red: `early-exit`, "before every scenario had run" | red: `copy-stopped`, for any exit with code 0 before the tests are counted (`main`, a definer, the check of a need) | the supervising process does not know yet what was to run |

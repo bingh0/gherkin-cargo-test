@@ -3732,11 +3732,12 @@ impl Features {
     ///  - a copy that ended early with another code than 0 keeps that code, and
     ///    one that a signal stopped is red (`copy-stopped`);
     ///  - a copy whose end the system does not tell is red
-    ///    (`copy-end-unknown`), and so is one that cannot write its report
-    ///    (`copy-report-failed`).
+    ///    (`copy-end-unknown`), and so is one that cannot write its report, or
+    ///    whose report the first process cannot read (`copy-report-failed`).
     ///
     /// A second call of `run()` comes before all of this (see below), but for a
-    /// copy that cannot start and one whose end the system does not tell.
+    /// copy that cannot start and one whose end the system does not tell; where
+    /// the report cannot be read, only a call the first process saw is known.
     ///
     /// Of a copy that something ended with code 0, the first that fits holds:
     ///
@@ -3749,9 +3750,11 @@ impl Features {
     ///    it): red (`copy-stopped`);
     ///  - before every scenario that was to run had run: red (`early-exit`);
     ///  - before a check trial of the runner's own that the selection lets run
-    ///    had ended: red (`early-exit`, or `unplaced-manifest` where the run
-    ///    owed a manifest: `.manifest()` asked for one, and the run is a full
-    ///    run);
+    ///    had ended: red (`early-exit`), also where the run owed a manifest
+    ///    (`.manifest()` asked for one, and the run is a full run). A run cut
+    ///    with code 0 and not red already, in which a scenario or a check of
+    ///    the runner's own was still due, says `early-exit`;
+    ///    `unplaced-manifest` is for a run in which only the placing was left;
     ///  - when every such scenario had passed and every such check had ended:
     ///    green, unless the run owed a manifest, which is then not placed
     ///    (`unplaced-manifest`), or no scenario was to run (`copy-stopped`).

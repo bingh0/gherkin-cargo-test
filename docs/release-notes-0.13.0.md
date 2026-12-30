@@ -70,7 +70,8 @@ does not cover work the step detached.
 - **A run with nothing to run, cut short, is red.** When no scenario was to run
   and something ends the copy with exit code 0 before it has finished, the run
   is red: `copy-stopped`, or `early-exit` where a check of the runner's own had
-  failed or had not run, or `unplaced-manifest` where the run owed a manifest.
+  failed or had not run, or `unplaced-manifest` where only the placing of a
+  manifest was left.
 - **Host needs.** A scenario that a host cannot run is tagged
   `@needs:<name>`; the project declares the need once with
   `.need(name, explanation, check)`. The scenario is not run there, keeps its
@@ -92,10 +93,8 @@ does not cover work the step detached.
 
 Measured before this release, by reading and by running the checks over the
 files. Then the two suites of the first project below were run on a copy,
-with 0.12.0 and with an earlier build of 0.13.0 (2026-12-24, before the last
-changes to how an early end is judged): all 948 tests ended the same way, and
-both manifests were the same byte for byte. Two tests failed once on
-a port that was in use, and passed when they were run again.
+with 0.12.0 and with 0.13.0-rc.1: all 948 tests ended the same way, and both
+manifests were the same byte for byte.
 
 - **Patterns.** The 258 patterns in the step code of one project that uses
   the runner: none is refused. In this repository the only patterns refused
@@ -162,9 +161,10 @@ What turns red, and the fix:
   runner's own failed, before every scenario has run, or before every check of
   the runner's own has run: `early-exit`, exit status 101. Where a definer, the
   check of a need or the second process's `main` makes the exit, or a refusal is
-  on record that no check has shown, the name is `copy-stopped`; where every
-  scenario had passed, no check had failed and the run owed a manifest, it is
-  `unplaced-manifest`. All are red, 101. In 0.12.0 such a run
+  on record that no check has shown, the name is `copy-stopped`. Any other run
+  cut with code 0 in which a scenario or a check of the runner's own was still
+  due says `early-exit`; `unplaced-manifest` is for a run in which only the
+  placing was left. All are red, 101. In 0.12.0 such a run
   was green. Fix: remove the exit call, or let the step panic.
 - **A definer, or the check of a need, that ends the process with code 0**:
   `copy-stopped`, 101. So is a `main` that does it in the second process only.
@@ -172,7 +172,9 @@ What turns red, and the fix:
   both processes make before `run()` is still green and unseen: write
   `fn main() -> !` and do not end the process there.
 - **Code that ends the process with code 0 after the last scenario** of a full
-  run with `.manifest(...)`: `unplaced-manifest`, 101; the older manifest stays.
+  run with `.manifest(...)`: red, 101, and the older manifest stays. It is
+  `early-exit` while a check of the runner's own is still to run, and
+  `unplaced-manifest` once every one has ended.
   Without a manifest such a run stays green once the runner's own checks have
   ended, unless it had no scenario to run (`copy-stopped`). Fix: let the process
   end by itself.
@@ -260,7 +262,7 @@ What turns red, and the fix:
 - Add `*.ndjson.pending` and `*.ndjson.pending.*` to `.gitignore`. A run that
   was killed, whose manifest could not be placed, whose copy's end the system
   did not report (`copy-end-unknown`), whose last report could not be written
-  (`copy-report-failed`), or that a second call of `run()`, or an exit or a
+  or whose report the first process could not read (`copy-report-failed`), or that a second call of `run()`, or an exit or a
   refusal of a left-over thread, ended or turned red after the pending file was
   written, leaves `<manifest>.pending` beside the manifest; a run killed, or
   ended by another of its threads, while it writes can leave
@@ -324,6 +326,10 @@ place while the run's own pending file could not be removed: "the manifest was
 placed, and its pending file could not be removed: `<reason>`. The run is red.
 Remove that file, make sure this process can remove files in its folder, and
 run again."
+
+`copy-report-failed` has a second message, from the first process, which cannot
+read the report: "the report of the supervised copy cannot be read:
+`<reason>`. The run is red: what is not reported cannot be judged."
 
 `undeclared-need` has a second message too, as the failing test of a scenario
 whose tag names the need, so one run can show that name more than once: "this
@@ -399,7 +405,8 @@ own, and caught, withholds the manifest, which the JavaScript runner places on
 Node, Deno and vitest without the reporter; `--list` of a target with a refusal
 other than `all-unmet` and `unused-need`, or with a feature file or folder at
 fault, ends with exit status 101; an exit with code 0 right after the last
-scenario of a run that asked for a manifest is red here (`unplaced-manifest`)
+scenario of a run that asked for a manifest is red here (`unplaced-manifest`, or
+`early-exit` while a check of the runner's own is still to run)
 and green in the JavaScript runner on Node and Deno, which place it; a selected
 run cut short after one of its scenarios passed is red here and green there; a
 step that starts work and does not wait for it is green here and red there; an
@@ -461,8 +468,9 @@ names that are printed.
   where scenarios are unrun). "before every check of the runner had run": an
   exit with code 0 when every scenario that was to run had passed and nothing
   is on record, before a check of the runner's own that the run was to run had
-  ended. Where the run owed a manifest (one was asked for, and the run is a
-  full run), that second case is printed as `unplaced-manifest` alone. "after
+  ended, also where the run owed a manifest (one was asked for, and the run is
+  a full run): `unplaced-manifest` is for a run in which only the placing was
+  left. "after
   the runner's own check "`<check name>`" had failed": an exit with code 0 with
   no scenario running or failed and a check of the runner's own failed; where
   several failed, the first is named.
@@ -515,10 +523,9 @@ The README states every limit in one place:
   process only is not refused.
 - With cargo-nextest's variable set, a file of another program under the
   manifest's pending name is not refused.
-- A lost report, a starved system or a second `run()` that holds the lock of
-  standard error can hang a run; in one moment of a lost report a run can be
-  green over a refusal. A run's file that cannot be read is called
-  `copy-stopped`.
+- A lost report on a starved system, or a second `run()` that holds the lock
+  of standard error, can hang a run; in one moment of a lost report a run can
+  be green over a refusal.
 - `--list` of a test target with a refusal other than `all-unmet` and
   `unused-need`, or with a feature file or folder at fault, ends with exit
   status 101, so cargo-nextest cannot list such a target.

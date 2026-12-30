@@ -1184,14 +1184,13 @@ fn other_d71_steps(reg: &mut StepRegistry<OtherRow>) {
                 }
                 "a full run that ends with no manifest in place where one was asked for" => {
                     ("unplaced-manifest", || {
+                        // Only the placing is left: the exit comes at the
+                        // outcome of the last scenario, the last trial.
                         let p =
-                            project::Project::new(&[("shown", "nothing"), ("saved", "later 0")])
-                                .with_a_long_last_check();
-                        all_of(project::until_the_exit_came_first(
-                            &p,
-                            "manifest",
-                            Some(project::OLDER),
-                        ))
+                            project::Project::new(&[("shown", "nothing"), ("saved", "stall 0")]);
+                        all_of(project::until_the_exit_came_after(&p, "saved", || {
+                            p.command("manifest", &project::IN_ORDER)
+                        }))
                     })
                 }
                 "a file under a pending file's name that does not carry the runner's mark" => {

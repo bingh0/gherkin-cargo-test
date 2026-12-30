@@ -83,9 +83,13 @@ fn the_verdict_of_every_way_a_copy_can_end() {
         ("nothing to run at all, manifest owed", "plan 0 features/m.ndjson\n".into(), code(0), 101, UNPLACED.into(), false),
         ("nothing to run at all, manifest written", format!("plan 0 features/m.ndjson\n{written}finished 0\n"), code(0), 0, String::new(), true),
         ("nothing to run at all, and it said so", "plan 0\nchecks 0\nfinished 0\n".into(), code(0), 0, String::new(), false),
-        // D134 first: where a manifest was asked for, that line alone.
-        ("a check due had not run, manifest owed", checked.replace("plan 2", "plan 2 features/m.ndjson"), code(0), 101, UNPLACED.into(), false),
-        ("a check due had not run, manifest withheld", format!("{checked}withheld features/m.ndjson\n"), code(0), 101, UNPLACED.into(), false),
+        // The border, over one report: with a check still due the run was cut
+        // before every check (`early-exit`), with a manifest owed or withheld
+        // too; with every check ended only the placing was left.
+        ("a check due had not run, manifest owed", checked.replace("plan 2", "plan 2 features/m.ndjson"), code(0), 101, before_checks.clone(), false),
+        ("every check ended, manifest owed", format!("{}check-ended\n", checked.replace("plan 2", "plan 2 features/m.ndjson")), code(0), 101, UNPLACED.into(), false),
+        ("a check due had not run, manifest withheld", format!("{checked}withheld features/m.ndjson\n"), code(0), 101, before_checks.clone(), false),
+        ("every check ended, manifest withheld", format!("{checked}check-ended\nwithheld features/m.ndjson\n"), code(0), 101, UNPLACED.into(), false),
         // The copy that ends as it said it would has run every check.
         ("finished green, its checks ended", format!("{checked}check-ended\nfinished 0\n"), code(0), 0, String::new(), false),
         // Between two scenarios: nothing running, none failed, some not run.
@@ -301,6 +305,47 @@ fn a_second_run_is_judged_before_everything_else() {
             }
         );
     }
+}
+
+/// A report that the first process cannot read is red under
+/// `copy-report-failed`, whatever the copy did, and places nothing (the
+/// owner, 2026-12-30). No broken disk is needed: the judgement takes what the
+/// read gave.
+#[test]
+fn a_report_that_cannot_be_read_is_red_under_its_own_name() {
+    let unread = || Err(std::io::Error::other("it is\ngone"));
+    let line = "error[copy-report-failed]: the report of the supervised copy cannot be read: it is\\ngone. The run is red: what is not reported cannot be judged.";
+    // The copy's own failure code is kept (D18); its 0 is not a success here.
+    for (ended, code) in [(0, 101), (101, 101), (3, 3)] {
+        let (report, verdict) = judge_read(unread(), None, Ended::Code(ended));
+        let want = Verdict {
+            code,
+            line: Some(line.to_string()),
+            place: false,
+        };
+        assert_eq!((verdict, report.written), (want, None), "code {ended}");
+    }
+    // A signal keeps its own line: it is true there and names the cause.
+    let (_, verdict) = judge_read(unread(), None, Ended::Signal(Some(9)));
+    assert_eq!(
+        verdict.line,
+        Some(format!(
+            "{STOPPED}was stopped by signal 9 before it finished. The run is red.{FIND}"
+        ))
+    );
+    assert_eq!(verdict.code, 101);
+    // A second call of `run()` that this process saw needs no report, and
+    // comes before everything else.
+    let second = Some("the line".to_string());
+    let (_, verdict) = judge_read(unread(), second.clone(), Ended::Code(0));
+    assert_eq!(verdict.line, second);
+    // A report that can be read is judged by what it says.
+    let bytes = format!("{FILE_HEAD} id digest\nplan 0\nfinished 0\n").into_bytes();
+    let (report, verdict) = judge_read(Ok(bytes), None, Ended::Code(0));
+    assert_eq!(
+        (report.to_run, verdict.code, verdict.line),
+        (Some(0), 0, None)
+    );
 }
 
 /// The two forms of `early-exit` about what had not run yet, whole: the text

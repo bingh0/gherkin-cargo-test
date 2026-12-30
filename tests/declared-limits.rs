@@ -596,6 +596,28 @@ fn the_readme_says(words: &str) {
 
 // --- The cases -----------------------------------------------------------------
 
+/// README, "Known limits", An early end: a report that the first process cannot
+/// read. Only the sentence: the fault is not staged here; the judgement over it
+/// is held by a unit test of the supervisor.
+fn the_readme_says_what_a_report_that_cannot_be_read_is() {
+    the_readme_says(
+        "what that process did is not judged: the run is red (`copy-report-failed`, with the \
+         second process's code when that is not 0) and no manifest is placed",
+    );
+}
+
+/// README, "Named refusals" and "Known limits", Refusals: the two names that
+/// keep the second process's own code, in both places that list them. Only the
+/// sentences: the code kept is held by a unit test of the supervisor.
+fn the_readme_names_both_lines_that_keep_the_copys_code() {
+    for owner in ["copy's", "second process's"] {
+        the_readme_says(&format!(
+            "with exit status 101 (`copy-stopped`, and `copy-report-failed` where the first \
+             process cannot read the report, keep the {owner} own code when that is not 0)"
+        ));
+    }
+}
+
 /// README, "Known limits", Threads; D23. The JavaScript runner's
 /// `pending-timer` has this as its nearest Rust form.
 fn a_thread_still_running_at_the_end_is_not_seen() {
@@ -1440,6 +1462,14 @@ fn main() {
         (
             "the readme says that a placed manifest does not rule out a lost refusal",
             the_readme_says_that_a_placed_manifest_does_not_rule_out_a_lost_refusal,
+        ),
+        (
+            "the README says what a report that cannot be read is",
+            the_readme_says_what_a_report_that_cannot_be_read_is,
+        ),
+        (
+            "the README names both lines that keep the copy's code",
+            the_readme_names_both_lines_that_keep_the_copys_code,
         ),
     ];
     // The device that is always full is Linux's.
