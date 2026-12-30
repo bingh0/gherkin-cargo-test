@@ -674,3 +674,22 @@ fn no_line_of_the_runner_unwinds() {
     left.sort();
     assert_eq!(found, left);
 }
+
+/// The two unsupervised functions stay hidden from the docs (ruled by the owner
+/// on 2026-12-29). No run shows it, so their source is read.
+#[test]
+fn the_two_unsupervised_functions_stay_hidden() {
+    let lines: Vec<&str> = include_str!("../seam.rs").lines().map(str::trim).collect();
+    for function in ["__unsupervised_build_trials", "__unsupervised_run_with"] {
+        let head = format!("pub fn {function}(");
+        let at = lines.iter().position(|l| l.starts_with(&head));
+        let at = at.unwrap_or_else(|| panic!("no {function}"));
+        // What stands on it: its attributes and its doc.
+        let hidden = lines[..at]
+            .iter()
+            .rev()
+            .take_while(|l| l.starts_with("#[") || l.starts_with("//"))
+            .any(|l| *l == "#[doc(hidden)]");
+        assert!(hidden, "{function} has no #[doc(hidden)]");
+    }
+}

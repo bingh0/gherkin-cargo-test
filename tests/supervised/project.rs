@@ -48,6 +48,7 @@ pub fn act(action: &str) {
     match verb {
         "nothing" => {}
         "fail" => panic!("it fails"),
+        "fail-lines" => panic!("it fails\nthe second line of the failure"),
         // Long enough for a thread of `main` to act while the scenario runs.
         // It says when it is over, so that a line can be seen to come after.
         "doze" => {
@@ -498,6 +499,12 @@ pub fn child_mode() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // The same binary and variables, other arguments.
     if mode.contains("args-first") && !args.iter().any(|a| a == "warmup") {
+        run_first(&own, |c| {
+            c.args(["warmup", "--list"]);
+        });
+    }
+    // As many arguments, other words.
+    if mode.contains("words-first") && !args.iter().any(|a| a == "--list") {
         run_first(&own, |c| {
             c.args(["warmup", "--list"]);
         });

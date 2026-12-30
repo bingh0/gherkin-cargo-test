@@ -868,6 +868,24 @@ fn a_check_that_moves_hides_no_fault_of_a_file() {
     }
 }
 
+/// D77: a check that moves the working folder, over files with no fault, loses
+/// no lacking need of a host said to have everything.
+fn a_check_that_moves_leaves_the_lacking_need_of_a_host_said_to_have_everything() {
+    let s = two("moves features").say(&["every"]);
+    for (what, args) in SELECTIONS {
+        let ran = s.run(args);
+        assert_eq!(
+            (ran.code, times(&ran, "error[host-lacks-need]")),
+            (Some(101), 1),
+            "{what}: {}{}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(s.ran(), [""; 0], "{what}");
+        assert_eq!(s.manifest_text(), OLDER, "{what}");
+    }
+}
+
 /// D48, D50: nextest starts a process for a scenario only when its listing
 /// showed no `[unmet]`; a check that then answers no must not end it with 0.
 fn a_nextest_process_whose_scenario_is_unmet_after_all_is_red() {
@@ -1353,6 +1371,7 @@ fn main() {
         build_trials_gives_the_trials_of_a_full_run,
         a_host_said_to_have_everything_hides_no_fault_of_a_file,
         a_check_that_moves_hides_no_fault_of_a_file,
+        a_check_that_moves_leaves_the_lacking_need_of_a_host_said_to_have_everything,
         a_nextest_process_whose_scenario_is_unmet_after_all_is_red,
         a_need_that_answers_twice_differently_in_one_process_is_refused,
         of_two_faults_of_tags_in_one_file_the_first_line_is_refused,

@@ -7,6 +7,9 @@
 //  - the feature of the two unsupervised functions: a project that does not
 //    ask for it has neither, every target of this repository is built here,
 //    and the unpacked crate is right with and without it.
+//
+// And one proof that needs a project compiled for it: the place of a call in a
+// source file whose name holds a line feed.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -286,5 +289,61 @@ fn a_project_has_the_two_functions_only_when_it_asks_for_them() {
             assert_eq!(out.status.code(), Some(0), "{case}: {said}");
         }
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A project whose second call of `run()` stands in a file with a line feed in
+/// its name.
+#[cfg(unix)]
+const ODD_MAIN: &str = r#"use gherkin_cargo_test::{Features, StepRegistry};
+
+#[path = "odd\nname.rs"]
+mod odd;
+
+fn main() {
+    Features::new("features")
+        .feature("a", |_: &mut StepRegistry<()>| odd::again())
+        .run();
+}
+"#;
+
+#[cfg(unix)]
+const ODD_CALL: &str = r#"pub fn again() {
+    gherkin_cargo_test::Features::new("features").run();
+}
+"#;
+
+/// The line of a second call is one line, whatever the place holds: it crosses
+/// from the copy to the supervising process as one line of the report. Only a
+/// compiled file can give a call such a place, and Windows cannot name one.
+#[cfg(unix)]
+#[test]
+fn a_second_run_from_a_file_with_a_line_feed_in_its_name_is_one_whole_line() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join(format!("gct-odd-name-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for folder in ["src", "tests", "features"] {
+        fs::create_dir_all(dir.join(folder)).expect("make the project");
+    }
+    fs::write(dir.join("src/lib.rs"), "").expect("write the library");
+    fs::write(dir.join("tests/calls.rs"), ODD_MAIN).expect("write the calls");
+    fs::write(dir.join("tests/odd\nname.rs"), ODD_CALL).expect("write the module");
+    fs::write(dir.join("tests/names.rs"), "fn main() {}\n").expect("write the other target");
+    fs::write(
+        dir.join("features/a.feature"),
+        "Feature: A\n\n  Scenario: one\n    Then it holds\n",
+    )
+    .expect("write the feature");
+    fs::copy(repo.join("Cargo.lock"), dir.join("Cargo.lock")).expect("copy the lock file");
+    project(&dir, repo, "");
+    let out = cargo(&dir, &repo.join("target/odd-name"))
+        .args(["test", "--test", "calls", "--offline", "--color", "never"])
+        .env_remove("RUST_BACKTRACE")
+        .output()
+        .expect("run cargo");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(101), "{said}");
+    let line = "gherkin-cargo-test: tests/odd\\nname.rs:2: error[second-run]: run() was called a second time in this process. One process gives one verdict, so the run is red. Call run() once, as the last act of main, and give each feature folder a test target of its own.";
+    assert_eq!(said.lines().filter(|l| *l == line).count(), 1, "{said}");
     let _ = fs::remove_dir_all(&dir);
 }

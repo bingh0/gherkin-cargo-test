@@ -130,8 +130,12 @@ fn child_mode() {
             }),
         // The same with every scenario unmet and one file that is refused.
         // The folder by a relative path, or by an absolute one.
-        "definer-moves-unmet" | "definer-moves-absolute" => {
-            let mut dir = out.join("features-definer-unmet");
+        "definer-moves-unmet" | "definer-moves-absolute" | "definer-moves-all-unmet" => {
+            let mut dir = out.join(if case == "definer-moves-all-unmet" {
+                "features-definer-all-unmet"
+            } else {
+                "features-definer-unmet"
+            });
             if case == "definer-moves-absolute" {
                 dir = std::env::current_dir().expect("cwd").join(dir);
             }
@@ -559,6 +563,23 @@ fn main() {
             c.code == Some(101)
                 && c.stdout.contains("error[near-miss-need-tag]")
                 && !c.stdout.contains("error[all-unmet]"),
+            format!("code={:?} said:\n{}{}", c.code, c.stdout, c.stderr),
+        );
+
+        // No file is refused: after the move each is still read, so the run in
+        // which no scenario ran is red and places nothing.
+        feature(
+            &out("features-definer-all-unmet"),
+            "a.feature",
+            "Feature: a\n  @needs:absent\n  Scenario: first\n    Given a bound step\n",
+        );
+        let m = out("definer-moves-all-unmet.ndjson");
+        let _ = fs::remove_file(&m);
+        let c = run("definer-moves-all-unmet", &m, &[], &[]);
+        check(
+            &mut failures,
+            "a run with every scenario unmet is still red after a definer moved",
+            c.code == Some(101) && c.stdout.contains("error[all-unmet]") && !m.exists(),
             format!("code={:?} said:\n{}{}", c.code, c.stdout, c.stderr),
         );
 

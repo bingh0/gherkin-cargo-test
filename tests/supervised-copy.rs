@@ -872,18 +872,25 @@ fn a_panic_outside_the_steps() {
 }
 
 /// A run that `main` starts before its own, which differs from it only in its
-/// arguments, only in its binary, or only in the name of one variable, does not
+/// arguments (their number, or their words alone), only in its binary, or only
+/// in the name of one variable, does not
 /// take the run's file. Windows takes two names that differ in letter case only
 /// for one, so no process can be told apart by them there.
 fn a_run_started_first_is_not_the_copy() {
-    let mut modes = vec!["args-first", "other-first", "name-first"];
+    let mut modes = vec!["args-first", "words-first", "other-first", "name-first"];
     if cfg!(unix) {
         modes.extend(["case-first", "case-instead"]);
     }
     for mode in modes {
         let p = Project::new(&THREE);
         fs::copy(std::env::current_exe().unwrap(), p.dir.join("other-binary")).unwrap();
-        p.run(mode, &[]).is(0, &[]);
+        // As many words as the run started first is given, and other ones.
+        let args: &[&str] = if mode == "words-first" {
+            &["--test-threads", "2"]
+        } else {
+            &[]
+        };
+        p.run(mode, args).is(0, &[]);
         let said = p.read("inner.txt");
         assert!(said.starts_with("code Some(0)\n"), "{mode}: {said}");
         assert_eq!(p.left_in_tmp(), Vec::<String>::new());
@@ -1340,6 +1347,31 @@ fn a_report_lost_while_the_copy_is_ending_leaves_the_run_red() {
         Ran::of(cmd.output().expect("run env")).is(101, &[NO_REPORT, end]);
         assert_eq!(p.read(MANIFEST), OLDER, "{step} {mode}");
     }
+}
+
+/// The line of a `@todo` scenario quotes the first line of its failure, and no
+/// later one.
+fn a_todo_line_quotes_the_first_line_of_the_failure() {
+    let p = Project::new(&[("one", "nothing")]);
+    p.write(
+        "features/owed.feature",
+        "Feature: Owed\n\n  @todo\n  Scenario: owed\n    Given it does \"fail-lines\"\n",
+    );
+    let ran = p.run("plain", &[]);
+    ran.is(0, &[]);
+    let line = "@todo \"Owed :: owed\" fails as declared — gating nothing until it passes: step `Given it does \"fail-lines\"` (feature line 5) failed: it fails";
+    let quoted: Vec<&str> = ran
+        .stderr
+        .lines()
+        .skip_while(|l| !l.contains("fails as declared"))
+        .collect();
+    assert_eq!(quoted.first(), Some(&line), "{}", ran.stderr);
+    // The panic hook prints the whole failure before the line: not after it.
+    assert!(
+        !quoted.iter().any(|l| l.contains("the second line")),
+        "{}",
+        ran.stderr
+    );
 }
 
 /// The line of a `@todo` scenario that fails as declared is printed inside its
@@ -3688,6 +3720,10 @@ fn main() {
         (
             "the helper gives up on a pipe held after the child has ended",
             the_helper_gives_up_on_a_pipe_held_after_the_child_has_ended,
+        ),
+        (
+            "a todo line quotes the first line of the failure",
+            a_todo_line_quotes_the_first_line_of_the_failure,
         ),
     ];
     #[cfg(target_os = "linux")]

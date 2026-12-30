@@ -825,3 +825,42 @@ fn the_public_text_of_early_exit_holds_the_words_of_the_judge() {
     );
     assert!(read("docs/release-notes-0.13.0.md").contains(&row), "{row}");
 }
+
+/// The digests hold the words of the arguments, not only their number: two
+/// processes of this binary with as many arguments and other words differ.
+#[test]
+fn other_words_of_as_many_arguments_give_other_digests() {
+    const SAY: &str = "GCT_SAY_DIGESTS";
+    let exe = std::env::current_exe().unwrap();
+    if std::env::var_os(SAY).is_some() {
+        // On one test thread the harness writes this test's name first, on the
+        // same line: the mark holds words that no test name can hold.
+        println!("\nthe digests: {} {} end", kindred(&exe), identity(&exe));
+        return;
+    }
+    let digests = |word: &str| {
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "supervise::tests::other_words_of_as_many_arguments_give_other_digests",
+                "--nocapture",
+                "--skip",
+                word,
+            ])
+            .env(SAY, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let tail = said
+            .split_once("the digests: ")
+            .expect("the child's line")
+            .1;
+        let line = tail.split_once(" end").expect("the child's line").0;
+        let (kin, me) = line.split_once(' ').expect("two digests");
+        (kin.to_string(), me.to_string())
+    };
+    let (one, two) = (digests("aaa"), digests("bbb"));
+    assert_ne!(one.0, two.0, "kindred");
+    assert_ne!(one.1, two.1, "identity");
+    assert_eq!(digests("aaa"), one, "the same words, the same digests");
+}
