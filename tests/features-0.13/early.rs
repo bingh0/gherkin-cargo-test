@@ -337,7 +337,7 @@ pub fn early_steps(reg: &mut StepRegistry<W>) {
             assert_eq!(said.len(), 1, "{said:?}");
             assert!(
                 said[0].starts_with("error[copy-start-failed]: the supervised copy of ")
-                    && said[0].contains(" could not start: ")
+                    && said[0].contains(" could not start the run: ")
                     // The system's own error.
                     && said[0].contains("(os error "),
                 "{said:?}"

@@ -122,15 +122,20 @@ fn catch_before_the_run() {
     assert!(caught.is_err(), "the loose pattern is refused");
 }
 
-/// `main` takes its paths from the working folder, then moves by an absolute
-/// path, before `run()`.
-fn takes_paths_then_moves() -> ! {
-    let here = std::env::current_dir().expect("the working folder");
-    let to = std::env::var_os("GCT_MOVE_TO").expect("where to");
+/// `main` takes a value for its steps from the working folder, then moves by
+/// an absolute path, before `run()`.
+fn takes_a_value_then_moves() -> ! {
+    let value = fs::read_to_string("value.txt").expect("the value");
+    let to = PathBuf::from(std::env::var_os("GCT_MOVE_TO").expect("where to"));
+    let package = to.parent().expect("the package").to_path_buf();
     std::env::set_current_dir(to).expect("change the folder");
-    Features::new(here.join("features"))
-        .feature("limits", steps)
-        .manifest(here.join(MANIFEST))
+    Features::new(package.join("features"))
+        .feature("limits", move |r: &mut StepRegistry<World>| {
+            r.define_exact("the value is the other folder's", move |_, _, _| {
+                assert_eq!(value, "other");
+            });
+        })
+        .manifest(package.join(MANIFEST))
         .run()
 }
 
@@ -225,7 +230,7 @@ fn child(case: &str) -> ! {
             catch_before_the_run();
             features().run()
         }
-        "takes-paths-then-moves" => takes_paths_then_moves(),
+        "takes-a-value-then-moves" => takes_a_value_then_moves(),
         // A `main` that runs one folder after another.
         "loop-over-folders" => {
             #[allow(clippy::never_loop, unreachable_code)]
@@ -341,16 +346,10 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
         "Feature: Inner\n  Scenario: wrong\n    Then it is wrong\n",
     )
     .expect("write the inner feature");
-    // Where `takes-paths-then-moves` goes: `inner`, with a feature of the same
-    // name, or `bare`, with none.
-    if mode == "takes-paths-then-moves" {
-        fs::create_dir(dir.join("inner/features")).expect("make the folder");
-        fs::create_dir(dir.join("bare")).expect("make the folder");
-        fs::write(
-            dir.join("inner/features/limits.feature"),
-            format!("Feature: Limits\n  Scenario: from elsewhere\n    Then {NOTHING}\n"),
-        )
-        .expect("write the feature");
+    // Where `takes-a-value-then-moves` goes: `inner`, with another value.
+    if mode == "takes-a-value-then-moves" {
+        fs::write(dir.join("value.txt"), "package").expect("write the value");
+        fs::write(dir.join("inner/value.txt"), "other").expect("write the value");
     }
     let mut cmd = Command::new(std::env::current_exe().expect("own path"));
     // Nothing inherited that changes what a run does or prints.
@@ -378,15 +377,7 @@ fn run(name: &str, mode: &str, scenarios: &str, args: &[&str]) -> Ran {
         .args(args)
         .current_dir(&dir)
         .env(CHILD_VAR, mode)
-        // `bare` for the case of that name.
-        .env(
-            "GCT_MOVE_TO",
-            dir.join(if name == "moves-bare" {
-                "bare"
-            } else {
-                "inner"
-            }),
-        )
+        .env("GCT_MOVE_TO", dir.join("inner"))
         .stdin(Stdio::null())
         .output()
         .expect("start the child");
@@ -692,36 +683,16 @@ fn a_failed_trial_of_another_run_does_not_silence_the_refusal() {
     }
 }
 
-/// README, "Known limits", The manifest: a path that `main` took from the
-/// working folder before it moved by an absolute path is taken from the new
-/// folder in the copy. Both processes reach `run()` in one folder, so nothing
-/// is refused.
-fn a_path_taken_before_an_absolute_move_is_taken_from_the_new_folder() {
-    let package = scenario("from the package", NOTHING);
-    let ran = run("moves", "takes-paths-then-moves", &package, &[]);
+/// README, "A supervised run": the two processes compare the feature files,
+/// the manifest's place and the names given, and no value held by a step. A
+/// value that `main` took for its steps from the working folder before it
+/// moved is taken from the new folder in the copy, and nothing is refused.
+fn a_value_for_the_steps_taken_before_a_move_is_not_seen() {
+    let other = scenario("the value", "the value is the other folder's");
+    let ran = run("moves", "takes-a-value-then-moves", &other, &[]);
     ran.ends(0);
     ran.names_no_refusal();
-    assert!(
-        ran.stdout.contains("Limits :: from elsewhere")
-            && !ran.stdout.contains("Limits :: from the package"),
-        "{}",
-        ran.all()
-    );
-    assert!(
-        ran.dir.join("inner").join(MANIFEST).exists(),
-        "{}",
-        ran.all()
-    );
-    assert!(!ran.dir.join(MANIFEST).exists(), "{}", ran.all());
-
-    // Where the new folder has no such feature folder, the run is red.
-    let ran = run("moves-bare", "takes-paths-then-moves", &package, &[]);
-    ran.ends(101);
-    assert!(
-        ran.all().contains("feature directory") && ran.all().contains("does not exist"),
-        "{}",
-        ran.all()
-    );
+    assert!(ran.stdout.contains("Limits :: the value"), "{}", ran.all());
 }
 
 /// README, "Known limits", The manifest: the `parses` check of a broken file
@@ -877,8 +848,8 @@ fn main() {
             a_failed_trial_of_another_run_does_not_silence_the_refusal,
         ),
         (
-            "a path taken before an absolute move is taken from the new folder",
-            a_path_taken_before_an_absolute_move_is_taken_from_the_new_folder,
+            "a value for the steps taken before a move is not seen",
+            a_value_for_the_steps_taken_before_a_move_is_not_seen,
         ),
         (
             "a broken file is green when its check is skipped",

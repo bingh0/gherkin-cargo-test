@@ -263,6 +263,12 @@ pub fn child_mode() {
         .collect();
     names.sort();
     names.retain(|name| name != "zz-late");
+    // This `main` moves away after it has listed: the listing is of the folder
+    // it was started in, so it names its one feature by hand, the same in both
+    // processes (unit P: a run whose two processes differ is refused).
+    if mode.contains("moves-absolute") {
+        names = vec!["inner".to_string()];
+    }
     for name in &names {
         features = if mode.contains("bad-world") {
             features.feature::<FirstFails>(name, steps)

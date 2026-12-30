@@ -2122,7 +2122,7 @@ fn a_working_folder_that_cannot_be_read() {
             && ran.stdout.is_empty()
             && said.len() == 1
             && said[0].starts_with("error[copy-start-failed]: ")
-            && said[0].contains(" could not start: the working folder cannot be read: "),
+            && said[0].contains(" could not start the run: the working folder cannot be read: "),
         || {
             format!(
                 "the run is not refused for a working folder that cannot be read: exit status {:?}, said {said:?}, standard output:\n{}",

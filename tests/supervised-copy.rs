@@ -10,6 +10,7 @@
 use std::fs;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::process::{exit, Stdio};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,8 @@ mod evidence;
 #[path = "supervised/project.rs"]
 mod project;
 
-use evidence::Child;
+use evidence::{Child, Command};
+use gherkin_cargo_test::{Features, StepRegistry};
 use project::*;
 
 // --- The cases -------------------------------------------------------------------
@@ -528,7 +530,7 @@ fn a_killed_supervisor() {
 #[track_caller]
 fn refused(p: &Project, ran: Ran, why: &str) {
     let start = "error[copy-start-failed]: the supervised copy of ";
-    let end = " No scenario ran; the runner never runs without supervision. Fix the cause named and run again.";
+    let end = " This run ran no scenario; the runner never runs without supervision. Fix the cause named and run again.";
     assert_eq!(ran.code, Some(101), "{}", ran.stderr);
     assert_eq!(ran.stdout, "", "no trial ran");
     let said = ran.said();
@@ -553,7 +555,7 @@ fn a_copy_that_cannot_start() {
         refused(
             &p,
             ran,
-            " could not start: Permission denied (os error 13).",
+            " could not start the run: Permission denied (os error 13).",
         );
     }
     // The run's file cannot be made.
@@ -683,7 +685,7 @@ fn copies_without_end() {
     let ran = p.run("new-name", &[]);
     assert_eq!(ran.code, Some(101));
     assert!(
-        ran.said()[0].contains("could not start: 8 supervised runs are nested already"),
+        ran.said()[0].contains("could not start the run: 8 supervised runs are nested already"),
         "{:?}",
         ran.said()
     );
@@ -702,7 +704,7 @@ fn copies_without_end() {
     assert!(said[0].starts_with("patience x2 "), "{said:?}");
     assert!(
         first.is_some_and(|line| line.starts_with("error[copy-start-failed]: ")
-            && line.contains("could not start: 8 supervised runs are nested already")),
+            && line.contains("could not start the run: 8 supervised runs are nested already")),
         "{said:?}"
     );
 
@@ -711,7 +713,8 @@ fn copies_without_end() {
     let ran = p.run("clear-env", &[]);
     assert_eq!(ran.code, Some(101), "{}", ran.stderr);
     assert!(
-        ran.said()[0].contains("could not start: 32 runs of this binary with these arguments"),
+        ran.said()[0]
+            .contains("could not start the run: 32 runs of this binary with these arguments"),
         "{:?}",
         ran.said().first()
     );
@@ -1239,21 +1242,34 @@ fn a_project_with_two_folders_down() -> Project {
     p
 }
 
+const CAUSE_OF_A_MOVE: &str = " could not start the run: it reached run() in the working folder ";
+
 /// The run is refused for the working folder its copy reached `run()` in: one
 /// line, no scenario, nothing written. Gives the folder the line names.
 fn moved_again(p: &Project, ran: &Ran) -> String {
-    let start = "error[copy-start-failed]: the supervised copy of ";
-    let cause = " could not start: it reached run() in the working folder ";
-    let end = ", not the folder the first process was in. The code before run() runs in both processes: change the working folder to one that does not depend on the working folder, or change it in a definer or a step. No scenario ran; the runner never runs without supervision. Fix the cause named and run again.";
+    moved_again_of(p, ran, &own_name())
+}
+
+/// The name of this test binary's file, as the line names it.
+fn own_name() -> String {
+    let exe = std::env::current_exe().expect("own path");
+    exe.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// `moved_again` for a run of the binary of this name.
+#[track_caller]
+fn moved_again_of(p: &Project, ran: &Ran, name: &str) -> String {
+    let start = format!("error[copy-start-failed]: the supervised copy of {name}{CAUSE_OF_A_MOVE}");
+    let end = ", not the folder the first process was in. The code before run() runs in both processes, and the second one starts in the folder the first one had reached. Let main take every path it uses, and the folder it changes to, from env!(\"CARGO_MANIFEST_DIR\") or from another fixed path, and none from the working folder. This run ran no scenario; the runner never runs without supervision. Fix the cause named and run again.";
     assert_eq!(ran.code, Some(101), "{}", ran.stderr);
     assert_eq!(ran.stdout, "", "no scenario's name, no trial");
     assert_eq!(ran.stderr.lines().count(), 1, "{}", ran.stderr);
     let said = ran.said();
     assert!(
-        said.len() == 1 && said[0].starts_with(start) && said[0].ends_with(end),
+        said.len() == 1 && said[0].starts_with(&start) && said[0].ends_with(end),
         "{said:?}"
     );
-    let folder = said[0].split_once(cause).expect("the cause").1;
+    let folder = &said[0][start.len()..];
     // The first process logged its start here. That the copy, which started
     // in the folder `main` had moved to, got as far as `run()` shows in the
     // line, which names the folder it then moved to.
@@ -1352,17 +1368,17 @@ fn a_move_into_a_folder_with_a_line_feed_in_its_name() {
     assert!(shown.ends_with("/a\\nb/a\\nb"), "{shown}");
 }
 
-/// Nor does a line feed in the path of the binary, which the same line names.
+/// Nor does a line feed in the name of the binary's file, which the same line
+/// names, without the folders that lead to it.
 #[cfg(unix)]
-fn a_move_by_a_binary_in_a_folder_with_a_line_feed_in_its_name() {
+fn a_move_by_a_binary_with_a_line_feed_in_its_name() {
     let p = a_project_with_two_folders_down();
     let folder = p.dir.with_file_name("bin\nfolder");
     fs::create_dir(&folder).unwrap();
-    let exe = folder.join("binary");
+    let exe = folder.join("a\nbinary");
     fs::copy(std::env::current_exe().unwrap(), &exe).expect("copy the binary");
     let ran = run_fresh(&mut p.command_of(&exe, "manifest moves-relative", &[]));
-    moved_again(&p, &ran);
-    assert!(ran.stderr.contains("bin\\nfolder/binary"), "{}", ran.stderr);
+    moved_again_of(&p, &ran, "a\\nbinary");
 }
 
 /// The declared cost: a folder that each process makes afresh is another one in
@@ -1426,10 +1442,629 @@ fn a_working_folder_that_cannot_be_read() {
     assert!(
         said.len() == 1
             && said[0].starts_with("error[copy-start-failed]: ")
-            && said[0].contains(" could not start: the working folder cannot be read: "),
+            && said[0].contains(" could not start the run: the working folder cannot be read: "),
         "{}",
         ran.stderr
     );
+}
+
+// --- The two processes run the same thing (unit P) --------------------------------
+
+/// The variable that says which folder the `main` of `differ_mode` runs.
+const FOLDER_VAR: &str = "GCT_FOLDER";
+
+/// The definer of `differ_mode`, which leaves a trace in the package.
+fn traced(reg: &mut StepRegistry<()>) {
+    let package = PathBuf::from(std::env::var_os("GCT_PACKAGE").expect("the package"));
+    fs::write(package.join(DEFINER_TRACE), "").expect("leave a trace");
+    steps(reg);
+}
+
+/// A `main` whose two processes can come to `run()` with different things, one
+/// way for each mode that begins `differ-`. Every definer leaves a trace.
+fn differ_mode() {
+    let Ok(mode) = std::env::var(CHILD_VAR) else {
+        return;
+    };
+    let Some(way) = mode.strip_prefix("differ-") else {
+        return;
+    };
+    let here = std::env::current_dir().expect("the working folder");
+    let copy = std::env::var_os("GCT_SUPERVISED_RUN").is_some();
+    let var = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    // Two paths that depend on nothing `main` does.
+    let fixed = || var("GCT_PACKAGE").join("features");
+    let manifest = || var("GCT_PACKAGE").join(MANIFEST);
+    let away = || std::env::set_current_dir(var("GCT_PACKAGE").join("other")).expect("move");
+    // A folder of this process's own, with a feature file of this text.
+    let fresh = |text: String| {
+        let folder = var("GCT_PACKAGE").with_file_name(format!("fresh-{}", std::process::id()));
+        fs::create_dir_all(&folder).expect("a fresh folder");
+        fs::write(folder.join("counter.feature"), text).expect("write the feature");
+        folder
+    };
+    let bound = |dir: PathBuf| Features::new(dir).feature("counter", traced);
+    let features = match way {
+        // The folder taken from the working folder, then an absolute move.
+        "abs" => {
+            let dir = here.join("features");
+            away();
+            bound(dir).manifest(MANIFEST)
+        }
+        // The same by a relative move that the copy cannot make again.
+        "relignore" => {
+            let dir = here.join("features");
+            let _ = std::env::set_current_dir("sub");
+            bound(dir).manifest(MANIFEST)
+        }
+        // Only the manifest's path, or both paths with the same bytes in both
+        // folders.
+        "manonly" => {
+            let manifest = here.join(MANIFEST);
+            away();
+            bound(fixed()).manifest(manifest)
+        }
+        "samefiles" => {
+            let (dir, manifest) = (here.join("features"), here.join(MANIFEST));
+            away();
+            bound(dir).manifest(manifest)
+        }
+        // Names chosen by a file of the working folder.
+        "wipscenarios" | "need" | "feature" => {
+            let chosen = here.join("chosen").exists();
+            away();
+            let features = bound(fixed()).manifest(manifest());
+            match way {
+                "wipscenarios" => {
+                    features.wip_scenarios("counter", [if chosen { "one" } else { "two" }])
+                }
+                "need" => {
+                    let why = if chosen {
+                        "One reason stands here."
+                    } else {
+                        "Another reason stands here."
+                    };
+                    features.need("absent", why, || true)
+                }
+                _ if chosen => features.feature("second", traced),
+                _ => features,
+            }
+        }
+        // The same text under another file name.
+        "rename" => {
+            if copy {
+                let file = fixed().join("counter.feature");
+                fs::rename(file, fixed().join("renamed.feature")).expect("rename");
+            }
+            bound(fixed()).manifest(manifest())
+        }
+        "wip" | "every" => {
+            let chosen = here.join("chosen").exists();
+            away();
+            let mut features = bound(fixed()).manifest(manifest());
+            if way == "every" {
+                features = features.need("absent", "no host has it", || false);
+            }
+            match (way, chosen) {
+                ("wip", true) => features.wip("counter"),
+                ("every", true) => features.every_need_met(),
+                _ => features,
+            }
+        }
+        // All three at once.
+        "all" => {
+            let (dir, given) = (here.join("features"), here.join(MANIFEST));
+            let chosen = here.join("chosen").exists();
+            away();
+            let features = bound(dir).manifest(given);
+            if chosen {
+                features.wip("counter")
+            } else {
+                features
+            }
+        }
+        // A text that is not the same from one start to the next, and one that
+        // is, each in a folder of this process's own.
+        "freshtime" => bound(fresh(format!(
+            "Feature: The counter\n  # {}\n  Scenario: one\n    Given it does \"nothing\"\n",
+            std::process::id()
+        ))),
+        "freshsame" => bound(fresh(
+            "Feature: The counter\n  Scenario: fresh\n    Given it does \"nothing\"\n".into(),
+        )),
+        "freshman" => {
+            let folder = var("GCT_PACKAGE").with_file_name(format!("man-{}", std::process::id()));
+            fs::create_dir_all(&folder).expect("a fresh folder");
+            bound(fixed()).manifest(folder.join("run-manifest.ndjson"))
+        }
+        // A file saved between the two readings: the copy's `main` stands for
+        // the editor.
+        "race" => {
+            if copy {
+                let file = fixed().join("counter.feature");
+                let text = fs::read_to_string(&file).expect("read");
+                fs::write(file, text + "# saved\n").expect("save");
+            }
+            bound(fixed()).manifest(manifest())
+        }
+        // A file that can be read in the first process only.
+        "unreadable" => {
+            let extra = fixed().join("extra.feature");
+            if copy {
+                fs::remove_file(&extra).expect("remove");
+                fs::create_dir(&extra).expect("a folder of its name");
+            }
+            bound(fixed()).manifest(manifest())
+        }
+        // The manifest's path, the same as written, leads elsewhere in the
+        // copy: the folder that holds it is a link, or the file is.
+        #[cfg(unix)]
+        "linkfolder" | "linkfile" | "linknew" | "linkdangling" => {
+            let package = var("GCT_PACKAGE");
+            let (link, to) = match way {
+                "linkfile" => (
+                    package.join("link.ndjson"),
+                    package.join("other/features/run-manifest.ndjson"),
+                ),
+                // A link that leads nowhere, beside the package.
+                "linkdangling" => (
+                    package.with_file_name("dangling"),
+                    package.with_file_name("gone-in-the-copy"),
+                ),
+                _ => (package.join("link"), package.join("other/features")),
+            };
+            if copy {
+                fs::remove_file(&link).expect("remove the link");
+                std::os::unix::fs::symlink(to, &link).expect("link again");
+            }
+            let manifest = match way {
+                "linkfile" => link,
+                // In a folder that is not there when the processes compare.
+                "linknew" => link.join("new/run-manifest.ndjson"),
+                _ => link.join("run-manifest.ndjson"),
+            };
+            bound(fixed()).manifest(manifest)
+        }
+        // A link that leads nowhere through another link, which the copy
+        // turns elsewhere; in "linkup" its target climbs out of that other one.
+        #[cfg(unix)]
+        "linkchain" | "linkup" => {
+            let package = var("GCT_PACKAGE");
+            if copy {
+                let link = package.join("dirlink");
+                fs::remove_file(&link).expect("remove the link");
+                std::os::unix::fs::symlink(package.join("sub/features"), link).expect("link again");
+            }
+            bound(fixed()).manifest(package.join("dangling/run-manifest.ndjson"))
+        }
+        // One place by two spellings, in a folder that a definer makes.
+        #[cfg(unix)]
+        "samenew" => {
+            let package = var("GCT_PACKAGE");
+            let folder = if copy {
+                "link/new"
+            } else {
+                "other/features/new"
+            };
+            let made = package.join("other/features/new");
+            Features::new(fixed())
+                .feature("counter", move |reg: &mut StepRegistry<()>| {
+                    fs::create_dir_all(&made).expect("make the folder");
+                    traced(reg)
+                })
+                .manifest(package.join(folder).join("run-manifest.ndjson"))
+        }
+        // One place by a link that leads nowhere and climbs out of another
+        // one, and by its own spelling; a definer makes the folder.
+        #[cfg(unix)]
+        "sameup" => {
+            let package = var("GCT_PACKAGE");
+            let manifest = if copy { "other/new" } else { "dangling" };
+            let made = package.join("other/new");
+            Features::new(fixed())
+                .feature("counter", move |reg: &mut StepRegistry<()>| {
+                    fs::create_dir_all(&made).expect("make the folder");
+                    traced(reg)
+                })
+                .manifest(package.join(manifest).join("run-manifest.ndjson"))
+        }
+        // The manifest itself is a link whose target climbs out of a link:
+        // the writer takes that `..` from the target's text, so turning the
+        // inner link elsewhere in the copy moves nothing.
+        #[cfg(unix)]
+        "upfile" => {
+            let package = var("GCT_PACKAGE");
+            if copy {
+                let link = package.join("dirlink");
+                fs::remove_file(&link).expect("remove the link");
+                std::os::unix::fs::symlink(package.join("sub/features"), link).expect("link again");
+            }
+            bound(fixed()).manifest(package.join("link.ndjson"))
+        }
+        // The same names, given in another order by each process.
+        "order" => {
+            let mut names = ["counter", "second"];
+            let mut titles = ["held", "also held"];
+            if copy {
+                names.reverse();
+                titles.reverse();
+            }
+            names.iter().fold(
+                Features::new(fixed()).wip_scenarios("counter", titles),
+                |f, name| f.feature(name, traced),
+            )
+        }
+        // Decision 13: in the second process only, `main` starts its own test
+        // binary over another folder, and then ends or goes on.
+        "d13-ends" | "d13-goes-on" => {
+            let folder = var(FOLDER_VAR);
+            // The second process only: its variable names the depth.
+            let second = std::env::var("GCT_SUPERVISED_RUN").is_ok_and(|v| v.starts_with("1:"));
+            if second && folder.as_os_str() == "features" {
+                let out = Command::new(std::env::current_exe().expect("own path"))
+                    .args(std::env::args_os().skip(1))
+                    .env(FOLDER_VAR, "smoke")
+                    .output()
+                    .expect("start the inner run");
+                keep_inner(&out);
+                if way == "d13-ends" {
+                    std::process::exit(0);
+                }
+            }
+            bound(folder).manifest(MANIFEST)
+        }
+        // The same in every process: each copy hands its run's file to what it
+        // starts. With a variable under a new name, the started run is its own.
+        "self-every" | "self-cured" => {
+            let folder = var(FOLDER_VAR);
+            if folder.as_os_str() == "features" {
+                let mut inner = Command::new(std::env::current_exe().expect("own path"));
+                inner.args(std::env::args_os().skip(1));
+                inner.env(FOLDER_VAR, "smoke");
+                if way == "self-cured" {
+                    inner.env("SUITE_STARTED", "1");
+                }
+                // Its lines stand in the output of this run, in their order.
+                inner.status().expect("start the inner run");
+            }
+            bound(folder).manifest(MANIFEST)
+        }
+        _ => panic!("no way {way}"),
+    };
+    features.run()
+}
+
+/// The package of the cases below: `features` holds a broken scenario and an
+/// older manifest, `other/features` and `sub/features` a passing one.
+fn a_project_with_other_folders() -> Project {
+    let p = Project::new(&[("one", "fail")]);
+    p.write(MANIFEST, OLDER);
+    for folder in ["other/features", "sub/features"] {
+        fs::create_dir_all(p.dir.join(folder)).unwrap();
+        p.write(
+            &format!("{folder}/counter.feature"),
+            &feature_text("Other", &[("in the other folder", "nothing")]),
+        );
+        p.write(&format!("{folder}/run-manifest.ndjson"), OLDER);
+    }
+    p
+}
+
+fn differing(p: &Project, way: &str, args: &[&str]) -> Command {
+    let mut cmd = p.command(&format!("differ-{way}"), args);
+    cmd.env("GCT_PACKAGE", &p.dir);
+    cmd
+}
+
+const FILES: &str = "the feature files (their names or their text)";
+const PLACE: &str = "the manifest's place";
+const NAMES: &str =
+    "the names given to .feature, .wip, .wip_scenarios or .need, or .every_need_met";
+
+/// The run is refused because its two processes differ in `parts`: one line,
+/// no definer, no scenario, nothing written.
+#[track_caller]
+fn not_the_same(p: &Project, ran: &Ran, parts: &[&str]) {
+    let line = format!(
+        "error[copy-start-failed]: the supervised copy of {} could not start the run: it was about to run something else than the first process. Not the same: {}. The code before run() runs in both processes. Let main take every path it uses from env!(\"CARGO_MANIFEST_DIR\") or from another fixed path, and none from the working folder, and write no feature file whose text changes from one start to the next. If a feature file was saved while the run started, run again. This run ran no scenario; the runner never runs without supervision. Fix the cause named and run again.",
+        own_name(),
+        parts.join("; ")
+    );
+    assert_eq!(ran.code, Some(101), "{}{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.stdout, "", "no scenario's name, no trial");
+    assert_eq!(ran.stderr.lines().count(), 1, "{}", ran.stderr);
+    let said = ran.said();
+    assert_eq!(said, [line.as_str()]);
+    for (name, text) in p.files() {
+        assert!(!name.ends_with(".pending"), "{name}");
+        assert!(!name.ends_with(DEFINER_TRACE), "a definer ran: {name}");
+        if name.ends_with(".ndjson") {
+            assert_eq!(text, OLDER, "{name}");
+        }
+    }
+    assert_eq!(p.left_in_tmp(), Vec::<String>::new());
+}
+
+/// Decision 2 of 2026-12-29: each way a `main` can bring the second process to
+/// something else than the first one meant, one row of the judgement each.
+fn a_run_whose_two_processes_differ() {
+    // The way, the files of the package's own it needs, the parts named.
+    let table: [(&str, &[&str], &[&str]); 15] = [
+        ("abs", &[], &[FILES]),
+        ("relignore", &[], &[FILES]),
+        ("manonly", &[], &[PLACE]),
+        ("samefiles", &[], &[PLACE]),
+        ("wip", &["chosen"], &[NAMES]),
+        ("every", &["other/chosen"], &[NAMES]),
+        ("wipscenarios", &["other/chosen"], &[NAMES]),
+        ("need", &["other/chosen"], &[NAMES]),
+        ("feature", &["other/chosen"], &[NAMES]),
+        ("rename", &[], &[FILES]),
+        ("freshtime", &[], &[FILES]),
+        ("freshman", &[], &[PLACE]),
+        ("race", &[], &[FILES]),
+        ("unreadable", &["features/extra.feature"], &[FILES]),
+        ("all", &["other/chosen"], &[FILES, PLACE, NAMES]),
+    ];
+    for (way, extra, parts) in table {
+        let p = a_project_with_other_folders();
+        for file in extra {
+            p.write(file, "Feature: Extra\n");
+        }
+        if way == "samefiles" {
+            p.write(
+                "other/features/counter.feature",
+                &p.read("features/counter.feature"),
+            );
+        }
+        let ran = Ran::of(differing(&p, way, &[]).output().unwrap());
+        eprintln!("case: {way}");
+        not_the_same(&p, &ran, parts);
+    }
+}
+
+/// The manifest's REAL place is compared: a link on the way to it, or at it,
+/// that leads elsewhere in the copy.
+#[cfg(unix)]
+fn a_manifest_place_that_moves_behind_a_link() {
+    for (way, link, to) in [
+        ("linkfolder", "link", "features"),
+        ("linkfile", "link.ndjson", MANIFEST),
+        ("linknew", "link", "features"),
+        ("linkdangling", "../dangling", "../gone-at-first"),
+    ] {
+        let p = a_project_with_other_folders();
+        std::os::unix::fs::symlink(p.dir.join(to), p.dir.join(link)).unwrap();
+        let ran = Ran::of(differing(&p, way, &[]).output().unwrap());
+        eprintln!("case: {way}");
+        not_the_same(&p, &ran, &[PLACE]);
+    }
+    for (way, via) in [("linkchain", "dirlink/new"), ("linkup", "dirlink/../new")] {
+        let p = a_project_with_other_folders();
+        std::os::unix::fs::symlink(p.dir.join("other/features"), p.dir.join("dirlink")).unwrap();
+        std::os::unix::fs::symlink(via, p.dir.join("dangling")).unwrap();
+        let ran = Ran::of(differing(&p, way, &[]).output().unwrap());
+        eprintln!("case: {way}");
+        // A link that leads nowhere cannot be read as a file of the project.
+        fs::remove_file(p.dir.join("dangling")).unwrap();
+        not_the_same(&p, &ran, &[PLACE]);
+    }
+    let p = Project::new(&[("one", "nothing")]);
+    fs::create_dir_all(p.dir.join("other/features")).unwrap();
+    std::os::unix::fs::symlink(p.dir.join("other/features"), p.dir.join("link")).unwrap();
+    let ran = Ran::of(differing(&p, "samenew", &[]).output().unwrap());
+    ran.is(0, &[]);
+    // A row names its file from the manifest's folder.
+    assert_eq!(
+        p.read("other/features/new/run-manifest.ndjson"),
+        rows(&[("one", "passed")]).replace("counter.feature", "../../features/counter.feature")
+    );
+}
+
+/// A pipe with a feature file's name holds no first process: it reaches the
+/// refusals of the start, as it did before it read any feature file.
+#[cfg(unix)]
+fn a_pipe_for_a_feature_file_holds_no_first_process() {
+    let p = Project::new(&[("one", "nothing")]);
+    let pipe = p.dir.join("features/pipe.feature");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.expect("mkfifo").success());
+    fs::create_dir(p.dir.join("tmp")).unwrap();
+    let mut cmd = p.command("plain", &[]);
+    cmd.env("TMPDIR", p.dir.join("tmp"));
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start a run");
+    let began = Instant::now();
+    while child.try_wait().expect("ask for the run").is_none() {
+        if began.elapsed() > Duration::from_secs(20) {
+            child.kill().expect("end the run");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ran = Ran::of(child.wait_with_output().expect("read the run"));
+    // Gone before anything reads the project's files, which a pipe would hold.
+    fs::remove_file(&pipe).unwrap();
+    assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("copy-start-failed") && ran.stderr.contains("is inside the project"),
+        "{}",
+        ran.stderr
+    );
+}
+
+/// The place compared is the place the manifest would go: a `..` in a link's
+/// target is taken as the system takes it in a folder of the path, and as the
+/// writer takes it at the manifest.
+#[cfg(unix)]
+fn a_manifest_place_is_compared_where_it_would_go() {
+    for (way, link, to, placed) in [
+        (
+            "sameup",
+            "dangling",
+            "dirlink/../new",
+            "other/new/run-manifest.ndjson",
+        ),
+        (
+            "upfile",
+            "link.ndjson",
+            "dirlink/../placed.ndjson",
+            "placed.ndjson",
+        ),
+    ] {
+        let p = Project::new(&[("one", "nothing")]);
+        for folder in ["other/features", "sub/features"] {
+            fs::create_dir_all(p.dir.join(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink(p.dir.join("other/features"), p.dir.join("dirlink")).unwrap();
+        std::os::unix::fs::symlink(to, p.dir.join(link)).unwrap();
+        let ran = Ran::of(differing(&p, way, &[]).output().unwrap());
+        eprintln!("case: {way}");
+        ran.is(0, &[]);
+        assert!(p.read(placed).contains("\"one\""), "{}", p.read(placed));
+    }
+}
+
+/// What is not a difference: a folder of its own in each process with the same
+/// text, and the same names given in another order.
+fn two_processes_that_differ_in_nothing_that_is_run() {
+    let p = a_project_with_other_folders();
+    let ran = Ran::of(differing(&p, "freshsame", &[]).output().unwrap());
+    ran.is(0, &[]);
+    assert!(
+        ran.stdout.contains("The counter :: fresh"),
+        "{}",
+        ran.stdout
+    );
+
+    let p = Project::new(&[("one", "nothing")]);
+    p.write(
+        "features/second.feature",
+        &feature_text("Second", &[("two", "nothing")]),
+    );
+    // The two `wip` titles match no scenario; the check that says so is one
+    // that the name filter leaves out.
+    let ran = Ran::of(differing(&p, "order", &["two"]).output().unwrap());
+    ran.is(0, &[]);
+    assert!(ran.stdout.contains("Second :: two"), "{}", ran.stdout);
+
+    // A file that neither process can read is not a difference: the run says
+    // what is wrong with it, as before.
+    let p = Project::new(&[("one", "nothing")]);
+    fs::create_dir(p.dir.join("features/folder.feature")).unwrap();
+    let ran = p.run("plain", &[]);
+    assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+    assert!(ran.stdout.contains("The counter :: one"), "{}", ran.stdout);
+    assert!(!ran.stderr.contains("copy-start-failed"), "{}", ran.stderr);
+}
+
+/// A selection changes nothing in what is compared; nor does cargo-nextest's
+/// one process for each trial (imitated).
+fn a_difference_is_refused_under_every_selection() {
+    for args in [
+        &["--list"][..],
+        &["one"],
+        &["--skip", "one"],
+        &["--exact", "The counter :: one"],
+        &["--ignored"],
+    ] {
+        let p = a_project_with_other_folders();
+        let ran = Ran::of(differing(&p, "abs", args).output().unwrap());
+        not_the_same(&p, &ran, &[FILES]);
+    }
+    let p = a_project_with_other_folders();
+    let mut cmd = differing(&p, "abs", &["--exact", "The counter :: one", "--nocapture"]);
+    let ran = Ran::of(cmd.env("NEXTEST", "1").output().unwrap());
+    not_the_same(&p, &ran, &[FILES]);
+}
+
+/// Decision 13, declared: a `main` that, in the second process only, starts its
+/// own test binary. Over other feature files the started run is refused, and
+/// the run is red whether `main` then ends or goes on. Over the same files its
+/// report is taken for the run's own, and the run is green.
+fn a_main_that_starts_itself_in_the_second_process_only() {
+    for (way, same, code) in [
+        ("d13-ends", false, 101),
+        ("d13-goes-on", false, 101),
+        ("d13-ends", true, 0),
+    ] {
+        let p = a_project_with_other_folders();
+        p.write(
+            "features/counter.feature",
+            &feature_text("The counter", &[("one", "nothing")]),
+        );
+        fs::create_dir(p.dir.join("smoke")).unwrap();
+        let text = if same {
+            p.read("features/counter.feature")
+        } else {
+            feature_text("Smoke", &[("small", "nothing")])
+        };
+        p.write("smoke/counter.feature", &text);
+        let mut cmd = differing(&p, way, &[]);
+        let ran = Ran::of(cmd.env(FOLDER_VAR, "features").output().unwrap());
+        assert_eq!(ran.code, Some(code), "{way} {same}: {}", ran.stderr);
+        let inner = p.read("inner.txt");
+        assert_eq!(
+            inner.contains("Not the same: the feature files"),
+            !same,
+            "{inner}"
+        );
+        if same {
+            // Green, and the manifest placed is the started process's.
+            let placed = p.read(MANIFEST);
+            assert!(placed.contains("../smoke/counter.feature"), "{placed}");
+        } else {
+            let said = ran.said();
+            assert!(
+                said.len() == 1 && said[0].starts_with("error[copy-stopped]: "),
+                "{}",
+                ran.stderr
+            );
+            // Where `main` goes on, the second process finds no run file and
+            // supervises a third, which places the manifest on a red run.
+            assert_eq!(
+                p.read(MANIFEST) == OLDER,
+                way == "d13-ends",
+                "{}",
+                p.read(MANIFEST)
+            );
+        }
+    }
+}
+
+/// The README's limit for a `main` that starts its own binary in EVERY
+/// process: red after 8 supervised runs, the first refusal is the started
+/// process's; with a variable under a new name on that start, green.
+fn a_main_that_starts_itself_in_every_process() {
+    for (way, code) in [("self-every", 101), ("self-cured", 0)] {
+        let p = Project::new(&[("one", "nothing")]);
+        fs::create_dir(p.dir.join("smoke")).unwrap();
+        p.write(
+            "smoke/counter.feature",
+            &feature_text("Smoke", &[("small", "nothing")]),
+        );
+        let mut cmd = differing(&p, way, &[]);
+        let ran = Ran::of(cmd.env(FOLDER_VAR, "features").output().unwrap());
+        assert_eq!(ran.code, Some(code), "{way}: {}", ran.stderr);
+        let refusals: Vec<&str> = ran
+            .stderr
+            .lines()
+            .filter(|l| l.contains("error[copy-start-failed]"))
+            .collect();
+        if code == 0 {
+            assert_eq!(refusals, Vec::<&str>::new(), "{way}");
+        } else {
+            assert!(
+                refusals[0].contains("Not the same: the feature files"),
+                "{refusals:?}"
+            );
+            let last = refusals.last().unwrap();
+            assert!(last.contains("runs are nested already"), "{refusals:?}");
+        }
+    }
 }
 
 /// The output without the time a run took.
@@ -2328,6 +2963,7 @@ fn one_run_is_not_refused() {
 
 fn main() {
     stuck_mode();
+    differ_mode();
     child_mode();
     evidence::on_panic();
     let only = std::env::args().skip(1).find(|a| !a.starts_with('-'));
@@ -2425,6 +3061,26 @@ fn main() {
         ),
         ("a move by an absolute path", a_move_by_an_absolute_path),
         (
+            "a run whose two processes differ",
+            a_run_whose_two_processes_differ,
+        ),
+        (
+            "two processes that differ in nothing that is run",
+            two_processes_that_differ_in_nothing_that_is_run,
+        ),
+        (
+            "a difference is refused under every selection",
+            a_difference_is_refused_under_every_selection,
+        ),
+        (
+            "a main that starts itself in the second process only",
+            a_main_that_starts_itself_in_the_second_process_only,
+        ),
+        (
+            "a main that starts itself in every process",
+            a_main_that_starts_itself_in_every_process,
+        ),
+        (
             "a move that depends on the working folder",
             a_move_that_depends_on_the_working_folder,
         ),
@@ -2483,8 +3139,20 @@ fn main() {
             a_move_into_a_folder_with_a_line_feed_in_its_name as fn(),
         ),
         (
-            "a move by a binary in a folder with a line feed in its name",
-            a_move_by_a_binary_in_a_folder_with_a_line_feed_in_its_name,
+            "a move by a binary with a line feed in its name",
+            a_move_by_a_binary_with_a_line_feed_in_its_name,
+        ),
+        (
+            "a manifest place that moves behind a link",
+            a_manifest_place_that_moves_behind_a_link,
+        ),
+        (
+            "a manifest place is compared where it would go",
+            a_manifest_place_is_compared_where_it_would_go,
+        ),
+        (
+            "a pipe for a feature file holds no first process",
+            a_pipe_for_a_feature_file_holds_no_first_process,
         ),
         ("a copy stopped by a signal", a_copy_stopped_by_a_signal),
         (

@@ -332,6 +332,7 @@ fn the_copy_reports_the_checks_that_are_due_and_each_that_ends() {
         file,
         run_id: placing::new_run_id(),
         folder: String::new(),
+        what: Default::default(),
         next: AtomicU64::new(1),
     };
     copy.plan(2, 3, Some("features/m.ndjson"), None).unwrap();
@@ -371,6 +372,7 @@ fn the_plan_and_its_checks_are_one_write() {
         file: File::from(OwnedFd::from(ours)),
         run_id: placing::new_run_id(),
         folder: String::new(),
+        what: Default::default(),
         next: AtomicU64::new(1),
     };
     let one_write = |owed, withheld| {
@@ -399,6 +401,7 @@ fn a_report_that_cannot_be_written_is_an_error() {
         file: File::open(&path).unwrap(),
         run_id: placing::new_run_id(),
         folder: String::new(),
+        what: Default::default(),
         next: AtomicU64::new(1),
     };
     let start = copy.start("F :: a");
@@ -474,6 +477,7 @@ fn a_check_trial_reports_its_end_and_its_failure() {
         file,
         run_id: placing::new_run_id(),
         folder: String::new(),
+        what: Default::default(),
         next: AtomicU64::new(1),
     }));
     let watch = crate::Watch::new(Some(copy));
@@ -518,6 +522,7 @@ fn a_check_whose_end_cannot_be_reported_fails() {
         file: File::open(&path).unwrap(),
         run_id: placing::new_run_id(),
         folder: String::new(),
+        what: Default::default(),
         next: AtomicU64::new(1),
     }));
     let planned = crate::Watch::new(Some(copy)).check("passes", || Ok(()));
@@ -532,16 +537,19 @@ fn a_check_whose_end_cannot_be_reported_fails() {
 }
 
 /// The first line is for this process only when it names it and holds the
-/// folder's word; a line without that word (another build's) is for none.
+/// folder's word and the three of what is run; a line that lacks one (another
+/// build's) is for none.
 #[test]
 fn the_first_line_holds_the_folder_of_the_first_process() {
     let exe = std::env::current_exe().unwrap();
     let me = identity(&exe);
     let read = |words: &str| read_head(format!("{FILE_HEAD} {words}\nplan 1\n").as_bytes());
-    let want = Some(("id".to_string(), "folder".to_string()));
-    assert_eq!(read(&format!("id {me} kin folder")), want);
+    let what = ["f", "p", "n"].map(str::to_string);
+    let want = Some(("id".to_string(), "folder".to_string(), what));
+    assert_eq!(read(&format!("id {me} kin folder f p n")), want);
+    assert_eq!(read(&format!("id {me} kin folder f p")), None);
     assert_eq!(read(&format!("id {me} kin")), None);
-    assert_eq!(read("id other kin folder"), None);
+    assert_eq!(read("id other kin folder f p n"), None);
 }
 
 /// The run's file holds the folder as a digest: nothing of the machine in
@@ -553,14 +561,16 @@ fn the_folder_is_held_as_one_word_that_does_not_show_it() {
     assert!(word.bytes().all(|b| b.is_ascii_hexdigit()), "{word}");
 }
 
-/// The writer of the first line uses that digest.
+/// The writer of the first line uses that digest, and then holds what this
+/// process is about to run.
 #[test]
 fn the_runs_file_ends_its_first_line_with_the_folders_digest() {
-    let (_file, path, _) = make_the_file(&std::env::current_exe().unwrap()).unwrap();
+    let what = ["f", "p", "n"].map(str::to_string);
+    let (_file, path, _) = make_the_file(&std::env::current_exe().unwrap(), &what).unwrap();
     let text = fs::read_to_string(&path).unwrap();
     fs::remove_file(&path).unwrap();
     let word = folder_digest(&working_folder().unwrap());
-    assert!(text.ends_with(&format!(" {word}\n")), "{text}");
+    assert!(text.ends_with(&format!(" {word} f p n\n")), "{text}");
 }
 
 /// One line, also where the manifest's place holds a line feed.

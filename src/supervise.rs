@@ -43,11 +43,13 @@
 //! the binary and the arguments alone). A process id is never used: inside a
 //! process namespace two processes can have the same one.
 //!
-//! The first line's last word is a digest of the canonical working folder the
-//! first process was in at `run()`. A copy that comes to `run()` in another one
-//! runs nothing (`Copy::in_the_first_folder`). It is a word of the file and not
-//! a second variable: a variable would change the names the copy is known by,
-//! and every process a step starts would inherit it.
+//! The first line ends with four more digests: of the canonical working folder
+//! the first process was in at `run()`, and of what it was about to run (the
+//! feature files, the manifest's place, the names given). A copy that comes to
+//! `run()` in another folder, or with another of those three, runs nothing
+//! (`Copy::in_the_first_folder`, `Copy::runs_the_same`). They are words of the
+//! file and not a second variable: a variable would change the names the copy
+//! is known by, and every process a step starts would inherit it.
 //!
 //! The lines after the first, each written with a single call, the first three
 //! with one call for all:
@@ -202,6 +204,8 @@ pub(crate) struct Copy {
     run_id: String,
     /// The digest of the working folder the first process was in at `run()`.
     folder: String,
+    /// What the first process was about to run: one digest for each of `PARTS`.
+    what: [String; 3],
     next: AtomicU64,
 }
 
@@ -246,7 +250,7 @@ fn take_the_file() -> Result<Option<Copy>, String> {
     };
     let mut head = Vec::new();
     file.read_to_end(&mut head).map_err(fault)?;
-    let Some((run_id, folder)) = read_head(&head) else {
+    let Some((run_id, folder, what)) = read_head(&head) else {
         return Ok(None);
     };
     match fs::remove_file(&path) {
@@ -254,6 +258,7 @@ fn take_the_file() -> Result<Option<Copy>, String> {
             file,
             run_id,
             folder,
+            what,
             next: AtomicU64::new(1),
         })),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -261,16 +266,17 @@ fn take_the_file() -> Result<Option<Copy>, String> {
     }
 }
 
-/// The run id and the folder's digest in the first line, when that line is for
-/// this process. NOT SETTLED BY THE CONTRACT: a line with no folder word (only
-/// another build of the runner writes one) is for no process, like any other
-/// line the runner does not write.
-fn read_head(head: &[u8]) -> Option<(String, String)> {
+/// The run id, the folder's digest and the three of `PARTS` in the first line,
+/// when that line is for this process. NOT SETTLED BY THE CONTRACT: a line
+/// that lacks one of these words (only another build of the runner writes one)
+/// is for no process, like any other line the runner does not write.
+fn read_head(head: &[u8]) -> Option<(String, String, [String; 3])> {
     let line = std::str::from_utf8(head).ok()?.lines().next()?;
     let mut words = line.strip_prefix(FILE_HEAD)?.split_whitespace();
     let (run_id, who, folder) = (words.next()?, words.next()?, words.nth(1)?);
+    let what = [words.next()?, words.next()?, words.next()?].map(str::to_string);
     let me = identity(&std::env::current_exe().ok()?);
-    (who == me).then(|| (run_id.to_string(), folder.to_string()))
+    (who == me).then(|| (run_id.to_string(), folder.to_string(), what))
 }
 
 /// The working folder in its canonical form: a folder reached through a link,
@@ -328,7 +334,36 @@ fn digest(exe: &Path, more: impl Iterator<Item = (u8, OsString)>) -> String {
     crate::sha256::hex(&text)
 }
 
+/// What the two processes compare, as the line names each part
+/// (`Features::about_to_run` gives their digests in this order).
+const PARTS: [&str; 3] = [
+    "the feature files (their names or their text)",
+    "the manifest's place",
+    "the names given to .feature, .wip, .wip_scenarios or .need, or .every_need_met",
+];
+
 impl Copy {
+    /// Whether this copy is about to run what the first process was; when not,
+    /// the line is said here, naming each part that differs. The code before
+    /// `run()` runs in both processes, and may have brought this one elsewhere.
+    pub(crate) fn runs_the_same(&self, mine: &[String; 3]) -> bool {
+        let differ: Vec<&str> = PARTS
+            .iter()
+            .zip(self.what.iter().zip(mine))
+            .filter(|(_, (theirs, mine))| theirs != mine)
+            .map(|(part, _)| *part)
+            .collect();
+        if differ.is_empty() {
+            return true;
+        }
+        // The words of this cause are a DRAFT for the owner.
+        say_start_failed(&format!(
+            "it was about to run something else than the first process. Not the same: {}. The code before run() runs in both processes. Let main take every path it uses from env!(\"CARGO_MANIFEST_DIR\") or from another fixed path, and none from the working folder, and write no feature file whose text changes from one start to the next. If a feature file was saved while the run started, run again",
+            differ.join("; ")
+        ));
+        false
+    }
+
     /// Whether this copy came to `run()` in the folder the first process was
     /// in; when not, the line is said here. The copy starts in the folder the
     /// first process had at `run()`, and its `main` runs again, so a `main`
@@ -338,13 +373,13 @@ impl Copy {
     pub(crate) fn in_the_first_folder(&self) -> bool {
         let why = match working_folder() {
             Ok(real) if folder_digest(&real) == self.folder => return true,
-            // The words of this cause are NOT YET APPROVED BY THE OWNER: listed
-            // in the hand-over of unit R2. The folder is shown as the system
-            // names it, not in the canonical form (verbatim on Windows).
+            // The words of this cause and of the frame are the owner's
+            // (2026-12-29). The folder is shown as the system names it, not in
+            // the canonical form (verbatim on Windows).
             Ok(real) => {
                 let shown = std::env::current_dir().unwrap_or(real);
                 format!(
-                    "it reached run() in the working folder {}, not the folder the first process was in. The code before run() runs in both processes: change the working folder to one that does not depend on the working folder, or change it in a definer or a step",
+                    "it reached run() in the working folder {}, not the folder the first process was in. The code before run() runs in both processes, and the second one starts in the folder the first one had reached. Let main take every path it uses, and the folder it changes to, from env!(\"CARGO_MANIFEST_DIR\") or from another fixed path, and none from the working folder",
                     one_line(&crate::place_text_of(&shown))
                 )
             }
@@ -900,16 +935,20 @@ fn start_failed(why: &str) -> ! {
 }
 
 fn say_start_failed(why: &str) {
+    // The binary by its file name only (decision 18 of 2026-12-29), for every
+    // cause of this name: a path relative to the folder the copy moved to leads
+    // nowhere from where the reader stands.
     let exe = std::env::current_exe()
-        .map(|p| crate::place_path(&p))
-        .unwrap_or_else(|_| "this test binary".to_string());
-    // The binary's path and the cause may name folders, whose names may hold a
-    // line feed: one line all the same.
+        .ok()
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "this test binary".to_string());
+    // The file's name and the cause may hold a line feed: one line all the
+    // same.
     say(
         RefusalName::CopyStartFailed,
         &Place::Unplaced,
         &one_line(&format!(
-            "the supervised copy of {exe} could not start: {why}. No scenario ran; the runner never runs without supervision. Fix the cause named and run again."
+            "the supervised copy of {exe} could not start the run: {why}. This run ran no scenario; the runner never runs without supervision. Fix the cause named and run again."
         )),
     );
 }
@@ -974,8 +1013,9 @@ fn keep_fresh(file: &File, path: PathBuf) {
     });
 }
 
-/// Make the run's file, with its first line. Gives the file and its path.
-fn make_the_file(exe: &Path) -> Result<(File, PathBuf, String), String> {
+/// Make the run's file, with its first line, which holds what this process is
+/// about to run. Gives the file, its path and the run id.
+fn make_the_file(exe: &Path, what: &[String; 3]) -> Result<(File, PathBuf, String), String> {
     let temp = std::env::temp_dir();
     let fault = |e: std::io::Error| {
         format!(
@@ -1023,9 +1063,10 @@ fn make_the_file(exe: &Path) -> Result<(File, PathBuf, String), String> {
         .open(&path)
         .map_err(fault)?;
     let head = format!(
-        "{FILE_HEAD} {run_id} {} {kin} {}\n",
+        "{FILE_HEAD} {run_id} {} {kin} {} {}\n",
         identity(exe),
-        folder_digest(&cwd)
+        folder_digest(&cwd),
+        what.join(" ")
     );
     if let Err(e) = file.write_all(head.as_bytes()) {
         let _ = fs::remove_file(&path);
@@ -1037,7 +1078,7 @@ fn make_the_file(exe: &Path) -> Result<(File, PathBuf, String), String> {
 /// Start the copy, wait for it, judge it, place its manifest, and end this
 /// process with the run's code. Called by `Features::run` in every process
 /// that is not a copy.
-pub(crate) fn supervise() -> ! {
+pub(crate) fn supervise(what: &[String; 3]) -> ! {
     let depth = run_var().map_or(0, |(depth, _)| depth).saturating_add(1);
     if depth > MOST_NESTED {
         start_failed(&format!(
@@ -1047,7 +1088,8 @@ pub(crate) fn supervise() -> ! {
         ));
     }
     let exe = std::env::current_exe().unwrap_or_else(|e| start_failed(&e.to_string()));
-    let (mut file, path, run_id) = make_the_file(&exe).unwrap_or_else(|why| start_failed(&why));
+    let (mut file, path, run_id) =
+        make_the_file(&exe, what).unwrap_or_else(|why| start_failed(&why));
     // The three standard streams are inherited.
     let spawned = Command::new(&exe)
         .args(std::env::args_os().skip(1))

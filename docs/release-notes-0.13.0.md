@@ -46,7 +46,8 @@ does not cover work the step detached.
   file; relative feature folders and manifest paths are resolved once, when the
   run builds its trials; and a placed manifest whose pending file cannot be
   removed is no longer reported as not placed. And a run whose second process
-  reaches `run()` in another working folder than the first is refused. On
+  reaches `run()` in another working folder than the first, or is about to run
+  other feature files, another manifest's place or other names, is refused. On
   Windows a manifest whose name is not valid Unicode is placed under that very
   name, and two environment variables whose names differ in letter case only no
   longer end a green run red.
@@ -143,34 +144,36 @@ What turns red, and the fix:
   creates a folder that must not exist) fails the second time. Fix: move it
   into a step, or into a definer (the function given to `.feature`): both run
   in the copy only.
-- **A `main` that changes the working folder** before `run()` now runs that
-  change twice: the second process starts in the folder the first had changed
-  to. When the two processes reach `run()` in different folders (a relative
-  path or a path joined to `current_dir()` that can be followed twice, a
-  temporary folder made afresh by each), the run is refused with
-  `copy-start-failed` and no scenario runs. Where the second change fails and
-  `main` panics or exits, the run is red with `copy-stopped`. Fix: change the
-  folder first of all, and to one fixed folder, the same in both processes (a
-  path under `env!("CARGO_MANIFEST_DIR")`, for example). A temporary folder
-  needs one path for both processes, made with `create_dir_all`, not a new name
-  for each: two runs at once then share it. Or change it in a definer or a
-  step. A definer or a step runs after `run()` has listed the feature folder,
-  so then give the feature folder and the manifest as paths from the package
-  folder. A definer runs once for each feature and a step once for each
-  scenario that has it: change the folder there only to one that comes out the
-  same each time.
-- **A `main` that takes a path from the working folder and then changes to an
-  absolute folder** before `run()` (`current_dir().join("features")`, then
-  `set_current_dir`) gets the path from the new folder in the second process.
-  Nothing is refused: the run reads and writes there, and can be green over
-  other feature files; where there is no such feature folder, it is red (the
-  feature directory does not exist). The same holds for anything else `main`
-  takes from the working folder before the move, such as a file it reads to
-  choose a `.wip` entry or a need's answer. Fix: take the paths from
+- **A `main` whose two processes run different things** is refused. The second
+  process starts in the folder `main` had at `run()`, and `main` runs again
+  there. Where it then comes to `run()` in another working folder, or with
+  other feature files (their names or their text), another place of the
+  manifest, or other names given to `.feature`, `.wip`, `.wip_scenarios`,
+  `.need` or `.every_need_met()`, the run is red with `copy-start-failed` and
+  no scenario runs. A `main` that moves by a path that depends on the working
+  folder, or that takes a path from the working folder and then moves, meets
+  this; so does one that writes a time or a random value into a feature file,
+  or gives each process a manifest path of its own. A run in which a feature
+  file is saved between the first process's reading and the second's comparison
+  is refused too: run it again. A file saved after the second process has
+  compared is not compared: that process reads the files more than once, and a
+  file changed in that time can get past the checks over all the files (names
+  that collide, need tags). The feature folder's place is not compared: another
+  folder with the same files is run, and the manifest's rows name it. Fix: let
+  `main` take
+  every path it uses, and the folder it changes to, from
+  `env!("CARGO_MANIFEST_DIR")` or from another fixed path, and none from the
+  working folder. Where the second change of folder fails and `main` panics or
+  exits, the run is red with `copy-stopped`.
+- **A value `main` takes for its steps** from the working folder before it
+  moves (a program's path, a settings file) is not compared: the second process
+  takes it from the new folder, and nothing is refused. Fix: take it from
   `env!("CARGO_MANIFEST_DIR")`.
 - **A `main` that clears the environment** before `run()` must keep the
   variable `GCT_SUPERVISED_RUN`. Without it each copy starts another copy, and
-  the run is refused with `copy-start-failed` after 32 of them.
+  the run is refused with `copy-start-failed` after 32 of them. A `main` that
+  also gives each process a new temporary folder, or removes the runner's files
+  from it, starts copies without end.
 - **A temporary folder inside the project** (`TMPDIR` set to a folder of the
   package, for example): `copy-start-failed`, and no scenario runs. Fix: set
   the temporary folder outside the project.
@@ -233,7 +236,7 @@ fills in. The message says what to do, in its last sentences.
 | `all-unmet` | no scenario ran in "`<dir>`"`< under the name filter "<filter>">`: `<count>` scenario(s) need what this host lacks (`<needs>`)`< and the rest are skipped>`. A run in which nothing ran is never green. Run it on a host that has `<needs>`, or choose other scenarios. |
 | `early-exit` | the process ended early, with code 0, `<while the scenario "<test name>" was running / while these scenarios were running: "<test name>"; "<test name>" / after the scenario "<test name>" had failed / before every scenario had run / before every check of the runner had run>`. The run is red. `<Remove the exit call, or let the step throw. (the first three forms) / Remove the exit call. (the two forms that begin "before every")>` |
 | `copy-stopped` | the supervised copy `<was stopped by signal <number> / ended with code <code>>` before it finished. The run is red`< with code <code>>`. A step may have ended the process, or something outside stopped it, such as a job's time limit: find which in the output above. |
-| `copy-start-failed` | the supervised copy of `<test binary>` could not start: `<why>`. No scenario ran; the runner never runs without supervision. Fix the cause named and run again. |
+| `copy-start-failed` | the supervised copy of `<test binary>` could not start the run: `<why>`. This run ran no scenario; the runner never runs without supervision. Fix the cause named and run again. |
 | `unplaced-manifest` | the run ended before its manifest `<path>` was placed. Where a manifest was asked for and none is placed, the run cannot be green. Let the process end by itself after the last scenario. |
 | `manifest-placing-failed` | the manifest could not be placed when the process ended: `<reason>`. The run is red. Make the manifest's path one this process can write, a file in a folder that exists, and run again. |
 | `foreign-pending-file` | this file has the name of the manifest's pending file and does not carry the runner's mark, so the runner does not touch it and writes no manifest. Move or remove it. |
@@ -366,10 +369,12 @@ names that are printed.
   the run was to run had ended. Where the run owed a manifest (one was asked
   for, and the run is a full run), that second case is
   printed as `unplaced-manifest` alone.
-- `copy-start-failed`: every reason after "could not start: " that is not a
-  system error was worded in the build: the temporary folder inside the
-  project, too many runs waiting, more than 8 runs nested, and `run()` reached
-  in another working folder than the first process's.
+- `copy-start-failed`: the frame, "could not start the run: `<why>`. This run
+  ran no scenario; ...", and the reason for `run()` reached in another working
+  folder than the first process's were approved by the owner on 2026-12-29.
+  These reasons were worded in the build and are not yet approved: "it was
+  about to run something else than the first process", the temporary folder
+  inside the project, too many runs waiting, and more than 8 runs nested.
 - `early-exit`: the form for several scenarios running at once (each test name
   in quotes, joined by "; "); after a failure, the scenario named is the one
   that failed last.

@@ -2088,6 +2088,57 @@ fn place_path_from(cwd: &Path, p: &Path) -> String {
     place_text_of(&relative_to(cwd, &absolute_beside(cwd, p)))
 }
 
+/// The kind of an error, for a digest: the same fault is the same kind in both
+/// processes, whatever its words.
+fn error_kind(e: &std::io::Error) -> Vec<u8> {
+    format!("{:?}", e.kind()).into_bytes()
+}
+
+/// Where a placing at `place` would go, also where a folder of the path is not
+/// there yet: a link at the manifest is followed as `placing::real_place`
+/// follows one, then each part as the system follows it, also through a link
+/// that leads nowhere (its target's parts take its place, another link or a
+/// `..` among them), and what exists is named as the file system names it. A
+/// part that cannot be resolved stays as written; the run's end says why.
+/// `place` is absolute and has no `..`.
+fn real_ahead(place: &Path) -> PathBuf {
+    let place = placing::real_place(place).unwrap_or_else(|_| place.to_path_buf());
+    // The parts still to take, the next one last.
+    let parts = |path: &Path| -> Vec<std::ffi::OsString> {
+        let parts = path.components().rev();
+        parts.map(|c| c.as_os_str().to_os_string()).collect()
+    };
+    let mut ahead = parts(&place);
+    let mut real = PathBuf::new();
+    // As many links as `placing::real_place` follows: a loop stays as written.
+    let mut links = 40;
+    while let Some(part) = ahead.pop() {
+        match Path::new(&part).components().next() {
+            Some(std::path::Component::Normal(_)) => real.push(&part),
+            Some(std::path::Component::ParentDir) => {
+                real.pop();
+                continue;
+            }
+            Some(std::path::Component::CurDir) | None => continue,
+            // A root or a drive: a target that is absolute starts over.
+            Some(_) => {
+                real.push(&part);
+                continue;
+            }
+        }
+        if let Ok(found) = fs::canonicalize(&real) {
+            real = found;
+        } else if let Ok(target) = fs::read_link(&real) {
+            if links > 0 {
+                links -= 1;
+                real.pop();
+                ahead.extend(parts(&target));
+            }
+        }
+    }
+    real
+}
+
 /// The text of a place path already made relative where it could be.
 fn place_text_of(rel: &Path) -> String {
     if rel.is_absolute() {
@@ -3253,6 +3304,82 @@ impl Features {
         self
     }
 
+    /// What this call is about to run, as three digests, in the order of
+    /// `supervise::PARTS`: the feature files (their names and bytes), the
+    /// manifest's real place, and the names given. Each process works them out
+    /// from the call as it stands in it, before any scenario, and the copy
+    /// runs nothing where one differs. No time is compared, no answer of a
+    /// need's check, and no value held by a definer, a step or a check.
+    fn about_to_run(&self) -> [String; 3] {
+        let digest = |words: &[Vec<u8>]| {
+            let mut text = Vec::new();
+            for word in words {
+                // The length first: no word can pass for two.
+                text.extend_from_slice(&(word.len() as u64).to_le_bytes());
+                text.extend_from_slice(word);
+            }
+            sha256::hex(&text)
+        };
+        let bytes = |word: &[u8]| word.to_vec();
+        let mut files = Vec::new();
+        match fs::read_dir(off_the_drive(self.dir.clone())) {
+            Ok(listing) => {
+                let mut paths: Vec<PathBuf> = listing
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().is_some_and(|x| x == "feature"))
+                    .collect();
+                paths.sort();
+                for path in paths {
+                    // The file's name alone: a folder of each process's own
+                    // with the same files is no difference.
+                    let name = path.file_name().unwrap_or_default();
+                    files.push(bytes(name.as_encoded_bytes()));
+                    // A pipe or a device is not read: it could hold the
+                    // first process before the refusals of the start, or
+                    // never end. A folder of such a name is read, for the
+                    // kind of its error.
+                    if fs::metadata(&path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+                        files.push(bytes(b"not a file"));
+                        continue;
+                    }
+                    match fs::read(&path) {
+                        Ok(text) => files.extend([bytes(b"read"), bytes(&text)]),
+                        Err(e) => files.extend([bytes(b"not read"), error_kind(&e)]),
+                    }
+                }
+            }
+            // The build says it; here both processes must only agree.
+            Err(e) => files.extend([bytes(b"no folder"), error_kind(&e)]),
+        }
+
+        let manifest: Vec<Vec<u8>> = self
+            .manifest
+            .iter()
+            .map(|given| {
+                let path = lexical_absolute(&off_the_drive(given.clone()));
+                let real = real_ahead(&path);
+                bytes(real.as_os_str().as_encoded_bytes())
+            })
+            .collect();
+
+        // Sorted: a `main` may give the same names in another order in each
+        // process (from a `HashMap`, say), and runs the same thing.
+        let mut given: Vec<[&str; 3]> = Vec::new();
+        given.extend(self.entries.iter().map(|(b, _)| ["feature", b, ""]));
+        given.extend(self.wip.iter().map(|b| ["wip", b, ""]));
+        for (base, titles) in &self.wip_scenarios {
+            given.extend(titles.iter().map(|t| ["wip_scenarios", base, t]));
+        }
+        given.extend(self.needs.iter().map(|n| ["need", &n.name, &n.explanation]));
+        if self.every_need_met {
+            given.push(["every_need_met", "", ""]);
+        }
+        given.sort_unstable();
+        let names: Vec<Vec<u8>> = given.concat().iter().map(|w| bytes(w.as_bytes())).collect();
+
+        [digest(&files), digest(&manifest), digest(&names)]
+    }
+
     /// The trials, with what watches each SCENARIO trial when its body
     /// runs (a counter, and the supervised copy's reports), and the manifest's
     /// recorder when this process is a supervised copy that was asked for one.
@@ -3595,18 +3722,18 @@ impl Features {
     /// scenario: it starts this same binary again, with the same arguments,
     /// environment and standard streams, and that copy runs the trials. So the
     /// code before `run()` in a target's `main` runs twice, once in each
-    /// process. Both must reach `run()` in the same working folder, or nothing
-    /// runs (`copy-start-failed`). So a `main` that changes it does so first of
-    /// all, and to one fixed folder, the same in both processes (a path under
-    /// `env!("CARGO_MANIFEST_DIR")`, for example; for a temporary folder, one
-    /// path for both, made with `create_dir_all`, not a new name for each). Or
-    /// change it in a definer or a step, and then give the feature folder and
-    /// the manifest as paths from the package folder. A second relative change
-    /// that finds no folder fails in `main` itself instead (`copy-stopped`). A
-    /// path that `main` takes from the working folder before it changes to an
-    /// absolute folder is taken from that folder in the copy, and nothing is
-    /// refused: take it from `env!("CARGO_MANIFEST_DIR")`. The first process
-    /// then judges how the copy ended:
+    /// process. Both must reach `run()` in the same working folder, with the
+    /// same feature files (names and text), the same place of the manifest and
+    /// the same names given (`.feature`, `.wip`, `.wip_scenarios`, `.need`,
+    /// `every_need_met`), or nothing runs (`copy-start-failed`). So let `main`
+    /// take every path it uses, and the folder it changes to, from
+    /// `env!("CARGO_MANIFEST_DIR")` or from another fixed path, and none from
+    /// the working folder. A second relative change that finds no folder fails
+    /// in `main` itself instead (`copy-stopped`). A value that `main` takes
+    /// for its steps from the working folder before it moves is not compared.
+    /// A definer and a step run in the copy only; where one changes the
+    /// working folder, give the feature folder and the manifest as paths from
+    /// the package folder. The first process then judges how the copy ended:
     ///
     ///  - a copy that cannot start is red and nothing runs
     ///    (`copy-start-failed`). Nothing turns the supervision off;
@@ -3669,7 +3796,7 @@ impl Features {
             refusal::say_at_the_end(false);
             std::process::exit(101);
         }
-        supervise::supervise()
+        supervise::supervise(&self.about_to_run())
     }
 
     /// The run itself, in the supervised copy.
@@ -3677,7 +3804,8 @@ impl Features {
         // Before anything is built: a copy in another folder than the first
         // process's reads and writes nothing of it. The supervisor adds no
         // line: the copy ends as it says.
-        if !copy.in_the_first_folder() {
+        // The folder is judged first; only then is anything of it read.
+        if !copy.in_the_first_folder() || !copy.runs_the_same(&self.about_to_run()) {
             end_of_copy(copy, 101);
         }
         let args = Arguments::from_args();
@@ -4291,7 +4419,7 @@ mod second_filter_unit {
 
 #[cfg(test)]
 mod name_check_unit {
-    use super::{name_collision, off_the_drive, place_path, readable_features};
+    use super::{name_collision, off_the_drive, place_path, readable_features, Features};
     use std::path::{Component, Path, PathBuf, Prefix};
 
     #[test]
@@ -4408,6 +4536,64 @@ mod name_check_unit {
                 p
             })
             .collect()
+    }
+
+    /// The comparison's digest of the files is over the files in the order of
+    /// their names, whatever order the file system lists them in (ext4 by a
+    /// hash, tmpfs the newest first; NTFS and APFS by name, where this cannot
+    /// fail). Else a folder of each process's own could be refused.
+    #[test]
+    fn the_files_are_compared_in_the_order_of_their_names() {
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"].map(|n| format!("{n}.feature"));
+        let given: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "x")).collect();
+        let dir = folder("order", &given)[0].parent().unwrap().to_path_buf();
+        let mut text = Vec::new();
+        for name in &names {
+            for word in [name.as_str(), "read", "x"] {
+                text.extend_from_slice(&(word.len() as u64).to_le_bytes());
+                text.extend_from_slice(word.as_bytes());
+            }
+        }
+        let files = Features::new(&dir).about_to_run()[0].clone();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, crate::sha256::hex(&text));
+    }
+
+    /// Two lists of words that join to the same bytes are not one: each word
+    /// is compared with its length.
+    #[test]
+    fn two_lists_of_names_that_join_to_the_same_text_differ() {
+        let names = |name: &str, explanation: &str| {
+            let features = Features::new("features").need(name, explanation, || true);
+            features.about_to_run()[2].clone()
+        };
+        assert_ne!(names("join-ab", "c d"), names("join-a", "bc d"));
+    }
+
+    /// Each word of a given name is compared, the name of the call among them.
+    #[test]
+    fn a_name_given_otherwise_differs() {
+        fn step(_: &mut crate::StepRegistry<()>) {}
+        let of = |f: Features| f.about_to_run()[2].clone();
+        let new = || Features::new("features");
+        let need = |name: &str| of(new().need(name, "One reason.", || true));
+        assert_ne!(need("sandbox"), need("gpu"));
+        let parked = |base: &str| of(new().wip_scenarios(base, ["s"]));
+        assert_ne!(parked("a"), parked("b"));
+        let given = |bound: &str, wip: &str| of(new().feature(bound, step).wip(wip));
+        assert_ne!(given("a", "b"), given("b", "a"));
+    }
+
+    /// No folder and an empty one differ, though both list no file: the check
+    /// that says which is one that a selection can leave out.
+    #[test]
+    fn no_folder_and_an_empty_one_differ() {
+        let dir = std::env::temp_dir().join(format!("gct-no-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let of = |dir: PathBuf| Features::new(dir).about_to_run()[0].clone();
+        let (empty, none) = (of(dir.clone()), of(dir.join("none")));
+        std::fs::remove_dir(&dir).unwrap();
+        assert_ne!(empty, none);
     }
 
     /// A file this release refuses (an invisible character, a byte-order mark
