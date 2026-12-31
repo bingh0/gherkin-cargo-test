@@ -33,13 +33,13 @@ libtest-mimic = "0.8"
 # scenarios with nothing supervising are in the build only with it. The name
 # cannot change once published.
 [features]
-unsupervised-test-seam = []
+__unsupervised = []
 
 # The crate on itself, so that `cargo test` here needs no flag. `cargo package`
 # drops this from the packaged manifest (it has no version), so each target
 # that calls one of the two functions names the feature as required.
 [dev-dependencies]
-gherkin-cargo-test = { path = ".", features = ["unsupervised-test-seam"] }
+gherkin-cargo-test = { path = ".", features = ["__unsupervised"] }
 
 # The crate's own acceptance layer: real .feature files run through the runner.
 [[test]]
@@ -51,7 +51,7 @@ harness = false
 [[test]]
 name = "guards-proof"
 harness = false
-required-features = ["unsupervised-test-seam"]
+required-features = ["__unsupervised"]
 
 # Executed proof of the run manifest: byte-exact accounts, the
 # write-on-complete rule, and the nextest refusal, each a run in a child
@@ -69,7 +69,7 @@ harness = false
 [[test]]
 name = "refusal-frame"
 harness = false
-required-features = ["unsupervised-test-seam"]
+required-features = ["__unsupervised"]
 
 # The 0.13.0 contract: scope/0.13/features run with the runner itself, the
 # scenarios not built here held in its debt register. A crate name cannot
@@ -78,7 +78,7 @@ required-features = ["unsupervised-test-seam"]
 name = "features-0-13"
 path = "tests/features-0.13.rs"
 harness = false
-required-features = ["unsupervised-test-seam"]
+required-features = ["__unsupervised"]
 
 # The tables of characters a reader cannot see, files that are not UTF-8 and
 # the byte-order mark (0.13.0): every row of the four tables vendored from the
@@ -88,7 +88,7 @@ required-features = ["unsupervised-test-seam"]
 [[test]]
 name = "invisible-characters"
 harness = false
-required-features = ["unsupervised-test-seam"]
+required-features = ["__unsupervised"]
 
 # Executed proof of the supervised copy and of the manifest's placing (0.13.0):
 # every way a run can end early, what a run leaves on disk, processes started
@@ -96,7 +96,7 @@ required-features = ["unsupervised-test-seam"]
 [[test]]
 name = "supervised-copy"
 harness = false
-required-features = ["unsupervised-test-seam"]
+required-features = ["__unsupervised"]
 
 # Executed proof of host needs (0.13.0): a declared need and its check, the
 # scenarios a host cannot run, and every red about a need, under every
@@ -104,7 +104,7 @@ required-features = ["unsupervised-test-seam"]
 [[test]]
 name = "host-needs"
 harness = false
-required-features = ["unsupervised-test-seam"]
+required-features = ["__unsupervised"]
 
 # What the README declares that the runner does not see or check, and what it
 # does in place of a refusal that only the JavaScript runner prints (0.13.0).
@@ -114,7 +114,7 @@ required-features = ["unsupervised-test-seam"]
 [[test]]
 name = "declared-limits"
 harness = false
-required-features = ["unsupervised-test-seam"]
+required-features = ["__unsupervised"]
 
 # What Windows and macOS were never asked (0.13.0): the items the hand-overs
 # list as not run there, each as a real run that CI makes on those systems.
@@ -123,4 +123,4 @@ required-features = ["unsupervised-test-seam"]
 [[test]]
 name = "platform-proofs"
 harness = false
-required-features = ["unsupervised-test-seam"]
+required-features = ["__unsupervised"]

@@ -85,7 +85,7 @@ fn of_the_scope_folder_the_crate_ships_the_feature_files_and_nothing_else() {
     assert_eq!(packed, features);
 }
 
-const SEAM: &str = "unsupervised-test-seam";
+const SEAM: &str = "__unsupervised";
 
 /// The test targets that call one of the two unsupervised functions.
 const CALLERS: [&str; 8] = [

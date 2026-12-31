@@ -260,7 +260,7 @@ pub(crate) fn mark_shown(text: &str) {
 /// texts stay unshown: `run` prints them once at its end (`print_unshown`).
 // For the unsupervised run alone, and for the unit tests of the crate, which
 // the packaged crate runs without the feature too.
-#[cfg(any(test, feature = "unsupervised-test-seam"))]
+#[cfg(any(test, feature = "__unsupervised"))]
 pub(crate) fn unshown_lines() -> Option<String> {
     let texts = unshown();
     if texts.is_empty() {

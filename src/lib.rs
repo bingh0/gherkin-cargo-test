@@ -124,12 +124,12 @@ mod names;
 mod needs;
 mod placing;
 mod refusal;
-#[cfg(feature = "unsupervised-test-seam")]
+#[cfg(feature = "__unsupervised")]
 mod seam;
 mod sha256;
 mod supervise;
 
-#[cfg(feature = "unsupervised-test-seam")]
+#[cfg(feature = "__unsupervised")]
 #[doc(hidden)]
 pub use report::RunReport;
 

@@ -3,7 +3,7 @@
 **Names are frozen, words are open.** This is a release candidate. A test period
 follows it, then the final release, 0.13.0. From this candidate on the names do
 not change: the short fixed names of the refusals, the variable
-`GCT_SUPERVISED_RUN` and the cargo feature `unsupervised-test-seam`. The words of
+`GCT_SUPERVISED_RUN` and the cargo feature `__unsupervised`. The words of
 the messages stay open until the final release, so a tool matches
 `error[<name>]` and never the words. The JavaScript runner, gherkin-node-test,
 has its release candidate at the same time.
@@ -173,7 +173,7 @@ What turns red, and the fix:
   `fn main() -> !` and do not end the process there.
 - **Code that ends the process with code 0 after the last scenario** of a full
   run with `.manifest(...)`: red, 101, and the older manifest stays. It is
-  `early-exit` while a check of the runner's own is still to run, and
+  `early-exit` while a check of the runner's own is still to end, and
   `unplaced-manifest` once every one has ended.
   Without a manifest such a run stays green once the runner's own checks have
   ended, unless it had no scenario to run (`copy-stopped`). Fix: let the process
@@ -239,7 +239,7 @@ What turns red, and the fix:
   it has ended ([A supervised run](../README.md#a-supervised-run)). The two
   functions are now `__unsupervised_run_with` and
   `__unsupervised_build_trials`, hidden, and in a build only with the cargo
-  feature `unsupervised-test-seam`. They are for the proofs of this crate:
+  feature `__unsupervised`. They are for the proofs of this crate:
   nothing they run is supervised. Cargo joins the features of a workspace, so
   one member's choice reaches the others.
 - **A second `run()` in one process** (from a definer, the check of a need, a
@@ -406,7 +406,7 @@ Node, Deno and vitest without the reporter; `--list` of a target with a refusal
 other than `all-unmet` and `unused-need`, or with a feature file or folder at
 fault, ends with exit status 101; an exit with code 0 right after the last
 scenario of a run that asked for a manifest is red here (`unplaced-manifest`, or
-`early-exit` while a check of the runner's own is still to run)
+`early-exit` while a check of the runner's own is still to end)
 and green in the JavaScript runner on Node and Deno, which place it; a selected
 run cut short after one of its scenarios passed is red here and green there; a
 step that starts work and does not wait for it is green here and red there; an

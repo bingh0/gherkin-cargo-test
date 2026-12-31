@@ -693,14 +693,15 @@ feature folder a test target of its own. In the first process a panic inside
 `run()` ends the process at once with status 101, so code of `main` after a
 `catch_unwind` around `run()` does not run.
 
-### The feature `unsupervised-test-seam`
+### The feature `__unsupervised`
 
-It is for the proofs of this crate, not for a project. It puts two hidden
-functions in the build, `__unsupervised_run_with` and
-`__unsupervised_build_trials`, which run or build the scenarios in the caller's
-own process. Nothing is supervised there: nothing judges how that part of the
-run ends, an ignored report is green over a failed scenario, and a manifest
-asked for is a panic. Each call prints a line on standard error:
+It is for the proofs of this crate, not for a project. The name begins with two
+underscores, which marks it as not for projects, and docs.rs does not list such
+a feature. It puts two hidden functions in the build, `__unsupervised_run_with`
+and `__unsupervised_build_trials`, which run or build the scenarios in the
+caller's own process. Nothing is supervised there: nothing judges how that part
+of the run ends, an ignored report is green over a failed scenario, and a
+manifest asked for is a panic. Each call prints a line on standard error:
 
 ```
 gherkin-cargo-test: __unsupervised_run_with was called: this part of the run is not supervised. Nothing judges how it ends, and it places no manifest. Only run() gives a verdict.
@@ -1660,7 +1661,7 @@ adds nothing against deliberate deception.
 - An older manifest that a red run left in place can read `passed` in every
   row: the file does not say that the latest run was red.
 - No mark in the manifest says that the test binary was built with the feature
-  [`unsupervised-test-seam`](#the-feature-unsupervised-test-seam). Cargo joins
+  [`__unsupervised`](#the-feature-__unsupervised). Cargo joins
   the features of a workspace, so one member's choice of it reaches the others.
 - A manifest row can name a file that is not there, where a folder on the way
   to the feature file has a name that is not Unicode.
@@ -1763,7 +1764,7 @@ different, and those are deliberate.
 | the faults of need tags: the run stops at the first refusal; a filter that reached unmet and parked scenarios only is `all-unmet`, counted over the folder | `unused-need` is also said beside `undeclared-need`; such a filter gets the line "matched only ignored scenarios in `<dir>`; no scenario ran", and `all-unmet` counts the scenarios the selection reached | built apart; the shared scenarios fix neither |
 | an exit with code 0 right after the last scenario, where a manifest was asked for: on Node and Deno the manifest is placed during the exit and the run is green | **red** (`unplaced-manifest`, or `early-exit` while a check of the runner's own is still to end); the older manifest stays | the supervising process places a manifest only for a copy that said it had finished |
 | two calls of the runner in one process: each has its own verdict and its own manifest | **one run for each process**: a second `run()` is refused (`second-run`), and a refusal withholds the manifest of the process | one supervised copy, one verdict |
-| a project's own runner or wrapper, bound with `bindRunner`, is judged like any other call | **shut out**: only `run()` gives a verdict. The functions that run scenarios with nothing supervising are hidden, behind the cargo feature [`unsupervised-test-seam`](#the-feature-unsupervised-test-seam) | the JavaScript runner judges inside the test process; here the judge is a second process that only `run()` starts |
+| a project's own runner or wrapper, bound with `bindRunner`, is judged like any other call | **shut out**: only `run()` gives a verdict. The functions that run scenarios with nothing supervising are hidden, behind the cargo feature [`__unsupervised`](#the-feature-__unsupervised) | the JavaScript runner judges inside the test process; here the judge is a second process that only `run()` starts |
 | an exit with code 0 while the steps are being defined is red: `early-exit`, "before every scenario had run" | red: `copy-stopped`, for any exit with code 0 before the tests are counted (`main`, a definer, the check of a need) | the supervising process does not know yet what was to run |
 | every scenario ran, one failed, and an exit comes before the runner's own checks: the manifest is placed, since a row reads `failed` | **not placed**, whatever its rows read; both runs are red | as above: the copy did not say that it had finished |
 | a selection in which no scenario ran, ended by an exit with code 0, prints the line of the name-filter guard (on Node; Deno and Bun without the check do not see it) | `copy-stopped` where no scenario was to run and no check of the runner's own was left to run (else `early-exit`), also for a `--list` or a `--bench` that was cut short | the supervising process sees that no scenario was to run, not why |
