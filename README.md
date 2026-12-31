@@ -9,6 +9,12 @@ linter** for projects whose runner is something else, with a `gct-lint`
 command to run it — see
 [the linter role](#the-linter-role--under-someone-elses-runner).
 
+> **0.13.0-rc.1 is in test.** It is a release candidate: Cargo takes it only
+> when it is named, `gherkin-cargo-test = "0.13.0-rc.1"`. What is new, and what
+> an upgrade changes:
+> [the release notes](https://github.com/bingh0/gherkin-cargo-test/blob/v0.13.0-rc.1/docs/release-notes-0.13.0.md).
+> This page describes 0.12.0, the last stable release.
+
 This is the Rust sibling of [gherkin-node-test] — same author, same grammar,
 same philosophy, ported guard-for-guard. The feature files are portable
 between the two: Gherkin is the language-neutral control layer.
@@ -18,7 +24,7 @@ between the two: Gherkin is the language-neutral control layer.
 
 ```toml
 [dev-dependencies]
-gherkin-cargo-test = "0.10"   # or just vendor src/lib.rs; it's one file
+gherkin-cargo-test = "0.12"
 
 [[test]]
 name = "features"
