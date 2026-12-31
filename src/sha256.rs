@@ -1,7 +1,7 @@
 //! SHA-256 (FIPS 180-4) for the pending file's first line, in the crate: the
-//! crate has two dependencies and says so in public. Working assumption 2 of
-//! scope/0.13/FIVE-QUESTIONS.md, accepted by the owner and not a ruling. It
-//! detects a file that is not whole; it guards no secret.
+//! crate has two dependencies and says so in public. A working assumption of
+//! this release, accepted by the owner and not a ruling. It detects a file
+//! that is not whole; it guards no secret.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

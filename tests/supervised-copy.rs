@@ -827,7 +827,7 @@ fn a_failed_check_then_an_exit_with_0() {
 #[cfg(target_os = "linux")]
 fn a_folder_fault_then_an_exit_with_0() {
     // Room for the trial's own lines, not for the report of the failure.
-    const AFTER_THE_CHECK: usize = 65536 - 90;
+    const AFTER_THE_CHECK: usize = 90;
     let p = Project::new(&THREE);
     fs::remove_file(p.dir.join("features/counter.feature")).unwrap();
     let ended = stopped("ended with code 0", "");
@@ -2821,7 +2821,7 @@ fn an_exit_with_0_in_a_run_with_nothing_to_run_is_red() {
         }
         // The check of the runner's own ran and passed, and no scenario was
         // to run: the exit after it, before the runner said so, is red.
-        let ran = blocked_at(&p, p.command(mode, &["step definitions"]), 65536 - 100);
+        let ran = blocked_at(&p, p.command(mode, &["step definitions"]), 100);
         let check = "counter :: step definitions are complete and unambiguous";
         assert!(
             ran.stdout.contains(check) && ran.stdout.contains("... ok"),
@@ -2844,6 +2844,35 @@ fn an_exit_with_0_in_a_run_with_nothing_to_run_is_red() {
         blocked_at_once(&parked, parked.command("manifest", args)).is(101, &[&ended]);
     }
     assert_eq!(p.left_in_tmp(), Vec::<String>::new());
+}
+
+/// The staged runs do not assume the size of a pipe: with one made small, as
+/// Linux gives it to a user whose pipes hold many pages, the harness is held at
+/// the same lines.
+#[cfg(target_os = "linux")]
+fn a_staged_run_fills_a_small_pipe_too() {
+    let p = Project::new(&[("one", "nothing")]);
+    let ended = stopped("ended with code 0", "");
+    let small = |filter: &str| {
+        let mut cmd = p.command("plain", &[filter]);
+        cmd.env("GCT_SMALL_PIPE", "1");
+        cmd
+    };
+    // The child says the size it filled from: without this line the pipe was
+    // not made small, and the case would prove nothing.
+    let shrunk = "the staged pipe holds 8192 bytes";
+    let ran = blocked_at_once(&p, small("zzz"));
+    assert!(ran.stderr.contains(shrunk), "{}", ran.stderr);
+    ran.is(101, &[&ended]);
+    let ran = blocked_at(&p, small("step definitions"), 100);
+    assert!(ran.stderr.contains(shrunk), "{}", ran.stderr);
+    let check = "counter :: step definitions are complete and unambiguous";
+    assert!(
+        ran.stdout.contains(check) && ran.stdout.contains("... ok"),
+        "{}",
+        ran.stdout
+    );
+    ran.is(101, &[&ended]);
 }
 
 /// M3: a run that ends by itself keeps its colour, whatever had nothing to
@@ -3740,6 +3769,11 @@ fn main() {
     cases.push((
         "an exit with 0 in a run with nothing to run is red",
         an_exit_with_0_in_a_run_with_nothing_to_run_is_red,
+    ));
+    #[cfg(target_os = "linux")]
+    cases.push((
+        "a staged run fills a small pipe too",
+        a_staged_run_fills_a_small_pipe_too,
     ));
     // Signals and these links are Unix's; on Windows a stopped copy is for the
     // CI round.

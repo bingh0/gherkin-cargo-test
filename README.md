@@ -9,6 +9,12 @@ every silence as a bug. About 10,000 lines of Rust in ten library files under
 `gct-lint` command to run it — see
 [the linter role](#the-linter-role--under-someone-elses-runner).
 
+> **This is 0.13.0-rc.1, a release candidate.** Its names are frozen; its
+> words can still change before 0.13.0. Cargo takes a release candidate only
+> when it is named: `gherkin-cargo-test = "0.13.0-rc.1"`. The last stable
+> release is 0.12.0. What is new, and what an upgrade changes:
+> [the release notes](https://github.com/bingh0/gherkin-cargo-test/blob/v0.13.0-rc.1/docs/release-notes-0.13.0.md).
+
 This is the Rust sibling of [gherkin-node-test] — same author, same grammar,
 same philosophy, ported guard-for-guard. The feature files are portable
 between the two: Gherkin is the language-neutral control layer.
@@ -1270,7 +1276,7 @@ the fault is:
 | `second-run` | `run()` was called a second time in one process | call `run()` once, as the last act of `main`; give each feature folder a test target of its own |
 
 The full message of each is in the [release notes of
-0.13.0](docs/release-notes-0.13.0.md#every-new-refusal-its-message-and-its-fix).
+0.13.0](https://github.com/bingh0/gherkin-cargo-test/blob/v0.13.0-rc.1/docs/release-notes-0.13.0.md#every-new-refusal-its-message-and-its-fix).
 
 ### Faults of a file or of the folder
 

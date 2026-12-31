@@ -10,8 +10,8 @@
 //! supervised: the two unsupervised functions (`seam.rs`) leave the trials to
 //! the caller's process.
 //!
-//! The run's file (working assumption 5 of scope/0.13/FIVE-QUESTIONS.md,
-//! accepted by the owner and not a ruling): one for each run, in the system's
+//! The run's file (a working assumption of this release, accepted by the
+//! owner and not a ruling): one for each run, in the system's
 //! temporary folder, named from the binary and the run id, made by the
 //! supervisor and named to the copy in one environment variable (`RUN_VAR`).
 //!

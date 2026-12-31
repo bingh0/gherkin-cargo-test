@@ -2,8 +2,8 @@
 //! (part A5 of the names proposal), and the move into the real place.
 //!
 //! The sequence is the JavaScript runner's, split between two processes as it
-//! is there for Bun (working assumption 3 of scope/0.13/FIVE-QUESTIONS.md,
-//! accepted by the owner and not a ruling):
+//! is there for Bun (a working assumption of this release, accepted by the
+//! owner and not a ruling):
 //!
 //!   1. The supervised COPY writes `M.pending` whole: under the transient name
 //!      first, then a rename (`write_pending`).

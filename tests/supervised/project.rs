@@ -556,13 +556,16 @@ pub fn child_mode() {
     if mode.contains("slow-main") && std::env::var_os("GCT_SUPERVISED_RUN").is_some() {
         wait_for(Path::new("go-on"));
     }
-    // The copy's standard output, filled to `GCT_FILL` bytes of a pipe nobody
-    // reads yet: the harness blocks at a known line, and a thread ends the
-    // process there with 0.
-    if let Ok(fill) = std::env::var("GCT_FILL") {
+    // The copy's standard output, filled until `GCT_ROOM` bytes are left in a
+    // pipe nobody reads yet: the harness blocks at a known line, and a thread
+    // ends the process there with 0.
+    #[cfg(target_os = "linux")]
+    if let Ok(room) = std::env::var("GCT_ROOM") {
         if std::env::var_os("GCT_SUPERVISED_RUN").is_some() {
+            let room: usize = room.parse().expect("a room");
+            let size = stdout_pipe_size(std::env::var_os("GCT_SMALL_PIPE").is_some());
             let mut out = std::io::stdout();
-            out.write_all(&vec![b'.'; fill.parse().expect("a size")])
+            out.write_all(&vec![b'.'; size - room])
                 .and_then(|()| out.flush())
                 .expect("fill the pipe");
             std::thread::spawn(|| {
@@ -894,20 +897,69 @@ pub fn unsupervised(function: &str) -> String {
     format!("{function} was called: this part of the run is not supervised. Nothing judges how it ends, and it places no manifest. Only run() gives a verdict.")
 }
 
-/// A run whose copy fills the pipe of its standard output to `fill` bytes
-/// (Linux: a pipe holds 65536) and ends with 0 where the harness then blocks.
-/// Nobody reads the pipe before the run has ended, so no load on the machine
-/// lets the harness go on.
-pub fn blocked_at(p: &Project, mut cmd: Command, fill: usize) -> Ran {
-    let mut ran = p.unread(cmd.env("GCT_FILL", fill.to_string()));
+/// How many bytes the pipe of standard output holds, asked of the system: it is
+/// not always 65536. Once the pipes of one user hold as many pages as
+/// `/proc/sys/fs/pipe-user-pages-soft` allows, Linux gives a new pipe a small
+/// buffer (pipe(7)), and a fill of a fixed size then never returns. With
+/// `small`, the pipe is first shrunk to 8192 bytes, and the size is said on the
+/// standard error for the case that asked to see. Panics, and so never guesses,
+/// if a call fails or the answer is not a pipe's size.
+#[cfg(target_os = "linux")]
+fn stdout_pipe_size(small: bool) -> usize {
+    use std::ffi::c_int;
+    // The one foreign call of these tests: the standard library links the C
+    // library on Linux, and has no call of its own for a pipe's size.
+    extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+    const F_SETPIPE_SZ: c_int = 1031;
+    const F_GETPIPE_SZ: c_int = 1032;
+    if small {
+        // SAFETY: takes and returns integers only; no memory is passed.
+        let set = unsafe { fcntl(1, F_SETPIPE_SZ, 8192 as c_int) };
+        // Not 8192 where a page is larger: the case would prove nothing.
+        assert_eq!(
+            set,
+            8192,
+            "shrink the pipe of standard output: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    // SAFETY: as above.
+    let got = unsafe { fcntl(1, F_GETPIPE_SZ) };
+    let size = usize::try_from(got).unwrap_or_else(|_| {
+        panic!(
+            "no size for the pipe of standard output: {}",
+            std::io::Error::last_os_error()
+        )
+    });
+    assert!(
+        size >= 4096 && size.is_power_of_two(),
+        "not the size of a pipe: {size}"
+    );
+    if small {
+        eprintln!("the staged pipe holds {size} bytes");
+    }
+    size
+}
+
+/// A run whose copy fills the pipe of its standard output until `room` bytes
+/// are left, and ends with 0 where the harness then blocks. The fill is taken
+/// from the size the system gives for that pipe, whatever it is, and nobody
+/// reads the pipe before the run has ended, so no load on the machine lets the
+/// harness go on past the room.
+#[cfg(target_os = "linux")]
+pub fn blocked_at(p: &Project, mut cmd: Command, room: usize) -> Ran {
+    let mut ran = p.unread(cmd.env("GCT_ROOM", room.to_string()));
     ran.stdout = ran.stdout.trim_start_matches('.').to_string();
     ran
 }
 
 /// The same with no room at all: the harness is held before its first line,
 /// so no trial has run and nothing is listed.
+#[cfg(target_os = "linux")]
 pub fn blocked_at_once(p: &Project, cmd: Command) -> Ran {
-    let ran = blocked_at(p, cmd, 65536);
+    let ran = blocked_at(p, cmd, 0);
     assert_eq!(ran.stdout, "", "not held before its first line");
     ran
 }

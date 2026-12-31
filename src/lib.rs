@@ -3877,8 +3877,8 @@ impl Features {
         // Every scenario and every check trial has ended: the manifest, if
         // this run owes one, is written whole beside its place. The supervisor
         // moves it in, if the copy then ends with the code it reports here
-        // (working assumption 3 of scope/0.13/FIVE-QUESTIONS.md, accepted by
-        // the owner and not a ruling).
+        // (a working assumption of this release, accepted by the owner and
+        // not a ruling).
         if let Some(r) = recorder {
             match r.account(report.conclusion.num_failed) {
                 Account::Whole(text) => {
