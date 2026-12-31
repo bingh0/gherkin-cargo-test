@@ -41,6 +41,8 @@ try {
     out.push(`OPLACEHOLDERS\t${o.placeholders.map(esc).join('\t')}`);
   }
   for (const n of p.narrative) out.push(`NARRATIVE\t${n.line}\t${n.inBody}\t${esc(n.text)}`);
+  // 0.13.0. A sibling older than 0.13.0 has no tagLines: every file with a tag then diverges.
+  for (const t of p.tagLines ?? []) out.push(`TAGLINE\t${t.line}\t${esc(t.tag)}`);
 } catch (e) {
   if (!(e instanceof GherkinSyntaxError)) throw e;
   out.length = 0;

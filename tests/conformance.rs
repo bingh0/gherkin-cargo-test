@@ -397,6 +397,19 @@ fn parses_cell_escapes() {
 }
 
 #[test]
+fn a_cell_loses_a_line_feed_made_by_the_escape_at_either_end() {
+    // JavaScript's own trim takes the line feed a `\n` escape makes off the
+    // ends of a cell (second-read finding 4.1).
+    let p = parse_feature(
+        "Feature: f\nScenario: s\n  Given t\n    | \\n a \\n | x\\ny |\n",
+        "f.feature",
+    )
+    .expect("parses");
+    let t = p.scenarios[0].steps[0].table.as_ref().expect("table");
+    assert_eq!(t[0], vec!["a", "x\ny"]);
+}
+
+#[test]
 fn keyword_prefix_is_not_a_step() {
     // "Butter…" must not parse as a But step; as the scenario's only line it
     // reads as narrative and the no-steps guard fires.
@@ -464,7 +477,9 @@ fn define_exact_escapes_metacharacters() {
 fn first_match_wins_and_ambiguity_is_detectable() {
     let mut reg: StepRegistry<()> = StepRegistry::new();
     reg.define(r"^a step$", |_, _, _| {});
-    reg.define(r"step", |_, _, _| {});
+    // Two whole-sentence patterns that both match "a step" (0.13.0 refuses
+    // a loose pattern such as `step` when it is defined).
+    reg.define(r"^a (step)$", |_, _, _| {});
     assert_eq!(reg.find("a step").expect("matches").0, 0);
     assert_eq!(reg.matching("a step").len(), 2);
 }
@@ -686,7 +701,9 @@ fn cleanup_error_alone_fails_the_scenario() {
 fn binding_guard_reports_ambiguity() {
     let mut reg: StepRegistry<()> = StepRegistry::new();
     reg.define(r"^a step$", |_, _, _| {});
-    reg.define(r"step", |_, _, _| {});
+    // Two whole-sentence patterns that both match "a step" (0.13.0 refuses
+    // a loose pattern such as `step` when it is defined).
+    reg.define(r"^a (step)$", |_, _, _| {});
     let p =
         parse_feature("Feature: f\nScenario: s\n  Given a step\n", "f.feature").expect("parses");
     let e = check_bindings(&p, &reg, "f", &Wip::No).expect_err("must fail");
@@ -1018,7 +1035,7 @@ fn undefined_and_ambiguous_failures_carry_no_role_line() {
     assert!(!e.contains("role:"), "got: {e}");
     let mut reg: StepRegistry<()> = StepRegistry::new();
     reg.define(r"^dup$", |_, _, _| {});
-    reg.define(r"dup", |_, _, _| {});
+    reg.define(r"^(dup)$", |_, _, _| {});
     let steps = steps_of("Feature: f\nScenario: s\n  Given dup\n");
     let e = execute_steps(&steps, &reg, ()).expect_err("must fail");
     assert!(!e.contains("role:"), "got: {e}");

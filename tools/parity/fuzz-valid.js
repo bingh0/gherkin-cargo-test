@@ -127,6 +127,7 @@ const nodeDump = (raw, name) => {
       out.push(`OPLACEHOLDERS\t${o.placeholders.map(esc).join('\t')}`);
     }
     for (const n of p.narrative) out.push(`NARRATIVE\t${n.line}\t${n.inBody}\t${esc(n.text)}`);
+    for (const t of p.tagLines ?? []) out.push(`TAGLINE\t${t.line}\t${esc(t.tag)}`);
     return out.join('\n');
   } catch (e) {
     if (!(e instanceof GherkinSyntaxError)) return `NODE-CRASH\t${e.constructor.name}: ${e.message}`;

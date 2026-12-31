@@ -1,0 +1,4 @@
+*.feature text eol=lf
+tests/fixtures/invisible-characters/* -text
+# bash reads a carriage return as part of a word, and CI runs these on Windows.
+*.sh text eol=lf

@@ -20,6 +20,7 @@
 //   OHEADER <c1> <c2> ...             the outline's Examples header columns
 //   OPLACEHOLDERS <p1> ...            referenced placeholder names (may be bare)
 //   NARRATIVE <line> <in_body> <text> a line the parser dropped as narrative
+//   TAGLINE <line> <tag>              every tag of the file with its line (0.13.0)
 //
 // With --lint, dumps lint_feature's findings instead (nothing for a clean
 // file) — finding TEXT is part of the parity contract with the node sibling;
@@ -117,6 +118,9 @@ fn main() {
             }
             for n in &p.narrative {
                 println!("NARRATIVE\t{}\t{}\t{}", n.line, n.in_body, esc(&n.text));
+            }
+            for t in &p.tag_lines {
+                println!("TAGLINE\t{}\t{}", t.line, esc(&t.tag));
             }
         }
     }

@@ -542,4 +542,141 @@ R['no-scenarios-background-only'] = `Feature: F
     Given a
 `;
 
+// --- 0.13.0: the byte-order mark, refused characters, need tags -----------------
+// Every character a reader cannot see is written as an escape, so that this
+// file itself holds none.
+const plain = (step) => `Feature: F
+  Scenario: S
+    Given ${step}
+    Then b
+`;
+A['bom-leading'] = `\uFEFF${plain('a')}`;
+R['bom-twice'] = `\uFEFF\uFEFF${plain('a')}`;
+R['bom-inside-a-step'] = plain('a\uFEFFb');
+R['invisible-no-break-space-in-step'] = plain('a\u00A0counter');
+R['invisible-zero-width-space-in-title'] = `Feature: F
+  Scenario: S\u200B
+    Given a
+    Then b
+`;
+R['invisible-escape-in-comment'] = `Feature: F
+  # a note \u001B[31m in red
+  Scenario: S
+    Given a
+    Then b
+`;
+R['invisible-right-to-left-override-in-cell'] = `Feature: F
+  Scenario: S
+    Given a table
+      | v        |
+      | \u202Eabc |
+    Then b
+`;
+R['invisible-next-line-at-line-edge'] = plain('a\u0085');
+R['invisible-line-separator'] = plain('a\u2028b');
+R['invisible-in-narrative'] = `Feature: F
+  As a\u00ADreader
+  Scenario: S
+    Given a
+    Then b
+`;
+R['invisible-above-feature'] = `\u2060Feature: F
+  Scenario: S
+    Given a
+    Then b
+`;
+R['invisible-tag-character'] = plain('a flag \uD83C\uDFF4\uDB40\uDC67');
+R['invisible-zero-width-joiner'] = plain('a family \uD83D\uDC68\u200D\uD83D\uDC69');
+A['variation-selector-accepted'] = plain('a heart \u2764\uFE0F');
+A['replacement-character-accepted'] = plain('a \uFFFD mark');
+A['tab-accepted'] = plain('a\tb');
+A['crlf-line-ends'] = 'Feature: F\r\n  Scenario: S\r\n    Given a\r\n    Then b\r\n';
+R['carriage-return-inside-a-line'] = plain('a\rb');
+
+const tagged = (tagLine) => `Feature: F
+  ${tagLine}
+  Scenario: S
+    Given a
+    Then b
+`;
+A['need-tag-on-scenario'] = tagged('@needs:sandbox');
+A['need-tag-on-feature'] = `@needs:sandbox
+Feature: F
+  Scenario: S
+    Given a
+    Then b
+`;
+A['need-tag-on-outline'] = `Feature: F
+  @needs:second-display
+  Scenario Outline: rows <x>
+    Given a
+    Then ok <x>
+    Examples:
+      | x |
+      | 1 |
+      | 2 |
+`;
+A['need-tags-two'] = tagged('@needs:sandbox @needs:second-display');
+A['need-tag-with-skip'] = tagged('@skip @needs:sandbox');
+A['need-tag-with-todo'] = tagged('@todo @needs:sandbox');
+A['need-tag-name-with-digits'] = tagged('@needs:gpu-2');
+R['need-near-miss-singular'] = tagged('@need:sandbox');
+R['need-near-miss-bare'] = tagged('@needs');
+R['need-near-miss-bare-singular'] = tagged('@need');
+R['need-near-miss-letter-case'] = tagged('@Needs:sandbox');
+R['need-near-miss-equals'] = tagged('@needs=sandbox');
+R['need-near-miss-brackets'] = tagged('@needs(sandbox)');
+R['need-near-miss-slash'] = tagged('@needs/sandbox');
+R['need-near-miss-dot'] = tagged('@needs.sandbox');
+R['need-near-miss-empty-name'] = tagged('@needs:');
+R['need-near-miss-capital-name'] = tagged('@needs:Sandbox');
+R['need-near-miss-name-begins-with-digit'] = tagged('@needs:2gpu');
+R['need-near-miss-word-with-no-at'] = tagged('@smoke needs:sandbox');
+R['need-near-miss-word-beside-a-need-tag'] = tagged('@needs:sandbox slow');
+A['need-like-hyphen'] = tagged('@needs-sandbox');
+A['need-like-other-word'] = tagged('@requires:sandbox');
+A['need-like-longer-word'] = tagged('@needsmore');
+
+// A-22 (ruled 2026-12-29): a word that begins with `#` on a tag line begins a
+// comment, and a word with no `@` before it refuses the file.
+A['tag-comment-after-one-tag'] = tagged('@smoke # @skip was here once');
+A['tag-comment-after-several-tags'] = tagged('@smoke @slow # a note');
+A['tag-comment-hash-alone'] = tagged('@smoke #');
+A['tag-comment-hash-glued-to-its-text'] = tagged('@smoke #@skip');
+A['tag-comment-after-a-need-tag'] = tagged('@needs:sandbox # note');
+A['tag-comment-holds-a-near-miss'] = tagged('@smoke # @Skip @needs needs:sandbox');
+A['tag-comment-on-feature-tag-line'] = `@smoke # @skip was here once
+Feature: F
+  Scenario: S
+    Given a
+    Then b
+`;
+A['tag-comment-crlf'] = 'Feature: F\r\n  @smoke # @skip\r\n  Scenario: S\r\n    Given a\r\n    Then b\r\n';
+A['tag-hash-inside-a-tag'] = tagged('@a#b @smoke# @slow');
+A['tag-bare-at'] = tagged('@smoke @');
+A['tag-at-hash-is-a-tag'] = tagged('@smoke @#');
+A['tag-comment-after-tabs'] = tagged('@smoke\t#\tnote');
+A['tag-comment-after-many-blanks'] = tagged('@smoke  @slow \t # note');
+A['tag-comment-on-a-second-tag-line'] = tagged('@a\n  @b # @skip');
+R['need-like-word-with-no-at-and-no-need-tag'] = tagged('@smoke Needs:sandbox');
+R['tag-line-word-at-the-end'] = tagged('@smoke review');
+R['tag-line-word-in-the-middle'] = tagged('@smoke slow @wide');
+R['tag-line-prose-that-begins-with-a-tag'] = tagged('@skip this one fails on Mondays');
+R['tag-line-word-before-a-comment'] = tagged('@smoke a#b # note');
+R['tag-line-near-miss-before-a-word'] = tagged('@smoke word needs:sandbox');
+R['tag-line-word-on-feature-tag-line'] = `@smoke review
+Feature: F
+  Scenario: S
+    Given a
+    Then b
+`;
+R['tag-line-word-that-begins-with-no-letter'] = tagged('@skip (see below)');
+R['tag-line-word-after-at-hash'] = tagged('@# note');
+R['tag-line-word-after-a-tab'] = tagged('@smoke\tslow');
+R['tag-line-word-before-a-commented-need'] = tagged('@smoke review # @needs:sandbox');
+R['tag-line-skip-near-miss-after-a-word'] = tagged('@smoke word @Skip');
+R['tag-line-need-near-miss-after-a-word'] = tagged('@smoke word @needs');
+R['tag-line-word-on-a-second-tag-line'] = tagged('@a\n  @skip review');
+R['tag-lines-two-faulty-first-wins'] = tagged('@smoke first\n  @needs:Sandbox');
+
 module.exports = { cases: { ...A, ...R } };

@@ -1,0 +1,12 @@
+# What the JavaScript runner prints for each case of host needs: its own output, taken on 2026-12-24 from its
+# 0.13.0 build (7a975d4) with node 26, one project for each case, the declaration at line 8 of its needs.js.
+# <case><tab><line>, without the marks of the test reporter around a line. Read by tests/features-0.13/host.rs (D40).
+unmet	gherkin-node-test: features/sandbox.feature:4: unmet: "Sandboxed runs :: a sandboxed run is confined" was not run on this host. It needs sandbox: These scenarios start a sandbox, and this host cannot make one.
+manifest	{"file":"sandbox.feature","title":"a sandboxed run is confined","status":"unmet"}
+an undeclared need	features/sandbox.feature:3: error[undeclared-need]: the tag @needs:sandbox names the need "sandbox", which the needs of "features" do not declare. Declare it there once, with a sentence and a check, or pass the existing declaration to "features", or remove the tag.
+an unused need	needs.js:8: error[unused-need]: the needs of "features" declare "administrator", and no scenario in "features" carries @needs:administrator. Remove it from the needs of "features", or tag the scenarios there that need it.
+a need with no explanation	needs.js:8: error[unexplained-need]: the need "sandbox" has no explanation. Explain it in a sentence, such as "These scenarios start a sandbox, and this host cannot make one."
+no scenario this host can run	gherkin-node-test: error[all-unmet]: no scenario ran in "features": 1 scenario(s) need what this host lacks (sandbox). A run in which nothing ran is never green. Run it on a host that has sandbox, or choose other scenarios.
+a name filter	gherkin-node-test: error[all-unmet]: no scenario ran in "features" under the name filter "a sandboxed run is confined": 1 scenario(s) need what this host lacks (sandbox) and the rest are skipped. A run in which nothing ran is never green. Run it on a host that has sandbox, or choose other scenarios.
+a check that raises an error	needs.js:8: error[undecided-need]: the check of the need "sandbox" raised an error: Error: no such tool. A need is never taken as present or lacking on a guess. Make the check answer true or false, at once and without waiting.
+missing step code	unbound steps would register as TODO (passing); bind them or add 'sandbox' to wip:
